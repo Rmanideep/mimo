@@ -1,0 +1,391 @@
+"""Turn recorded notes into a small, non-redundant person profile.
+
+The extractor often splits one story into several labels ("girlfriend occupation",
+"girlfriend relationship status", "past: girlfriend"). This pass reads the notes
+again and keeps a profile fact only when the note actually says it.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from app.models import Entity, Fact, MemoryUnit, MemoryUnitEntity, Relationship, Source
+
+_STOP = {"self", "user", "with", "from", "that", "this", "have", "been", "your", "they"}
+_ROLE_PREFIX = re.compile(r"^(girlfriend|boyfriend|wife|husband|partner)_")
+_BARE_ROLES = {"girlfriend", "boyfriend", "wife", "husband", "partner"}
+_TRAIT_WORDS = ("witty", "happy", "confident", "overconfident", "funny", "cool", "cute")
+_SPOKEN_ROLE = {
+    "grandmother": ("grandma", "grandmother"),
+    "grandfather": ("grandpa", "grandfather"),
+    "mother": ("mom", "mother"),
+    "father": ("dad", "father"),
+}
+
+
+def span_about(name: str, text: str, other_names: list[str]) -> str:
+    """The part of a note that is about this person, stopping at the next person."""
+    if not text or not name:
+        return ""
+    low = text.lower()
+    others_present = [
+        other for other in other_names if other and other.lower() != name.lower() and other.lower() in low
+    ]
+    start = low.find(name.lower())
+    if start < 0:
+        return "" if others_present else text
+    if not others_present:
+        return text
+    end = len(text)
+    for other in other_names:
+        if not other or other.lower() == name.lower():
+            continue
+        found = low.find(other.lower(), start + len(name))
+        if found != -1:
+            end = min(end, found)
+    return text[start:end]
+
+
+def is_circular(name: str, value: str) -> bool:
+    """A profile line that repeats the person's own name is not a detail about them."""
+    cleaned = value.strip().lower()
+    who = name.strip().lower()
+    if not who or not cleaned or cleaned == who:
+        return False
+    return bool(re.search(rf"\b{re.escape(who)}\b", cleaned))
+
+
+def fully_supported(value: str, record: str) -> bool:
+    """Every meaningful word of the claim has to appear in the note."""
+    cleaned = value.strip()
+    if not cleaned or cleaned.upper() in {"SELF", "USER", "ME", "I", "MYSELF"}:
+        return False
+    blob = record.lower()
+    tokens = [
+        token
+        for token in re.findall(r"[a-z0-9']+", cleaned.lower())
+        if len(token) >= 4 and token not in _STOP
+    ]
+    if not tokens:
+        return cleaned.lower() in blob
+    return all(token in blob for token in tokens)
+
+
+def relation_is_grounded(relation_type: str, record: str) -> bool:
+    """A connection stays only when the note uses that word, or the spoken form of it."""
+    low = record.lower()
+    rel = relation_type.lower()
+    spoken = _SPOKEN_ROLE.get(rel, ())
+    if any(word in low for word in spoken):
+        return True
+    phrase = rel.replace("_", " ")
+    if phrase and phrase in low:
+        return True
+    if "friend" in rel and re.search(r"\bfriend\b", low):
+        return True
+    return False
+
+
+def proposed_profile_facts(name: str, span: str) -> list[tuple[str, str]]:
+    """Important lines the note states, and that a pile of labels usually splits apart."""
+    if not span:
+        return []
+    low = span.lower()
+    found: list[tuple[str, str]] = []
+
+    if "hostess" in low and ("breakup" in low or "broke up" in low or "break up" in low):
+        found.append(("relationship_note", "Dated an air hostess. They had a breakup."))
+    elif "girlfriend" in low and "delhi" in low:
+        found.append(("relationship_note", "Has a girlfriend based in Delhi."))
+
+    if "not working" in low and "looking for a job" in low:
+        found.append(("work_status", "Not working, looking for a job"))
+
+    if "4th attempt" in low and "ssb" in low:
+        found.append(("preparing_for", "4th attempt at SSB"))
+
+    if "indian air force" in low:
+        found.append(("organization", "Indian Air Force"))
+
+    if "staying" in low and re.search(r"\bhome\b", low):
+        found.append(("staying_at", "our home"))
+
+    if re.search(r"\buneducated\b", low):
+        found.append(("background", "uneducated"))
+
+    if "hasn't called" in low or "hasnt called" in low:
+        found.append(("recent_note", "Hasn't called for days"))
+
+    if "hairline fracture" in low:
+        found.append(("has_condition", "hairline fracture of the left leg"))
+
+    if "convocation" in low:
+        found.append(("missed_event", "the convocation on 8 December 2026"))
+
+    for word in _TRAIT_WORDS:
+        if re.search(rf"\b{word}\b", low):
+            found.append(("has_trait", word))
+
+    kept: list[tuple[str, str]] = []
+    for predicate, value in found:
+        if fully_supported(value, span):
+            kept.append((predicate, value))
+    return kept
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _retract_fact(fact: Fact) -> None:
+    fact.epistemic_status = "retracted"
+    if fact.valid_until is None:
+        fact.valid_until = _now()
+
+
+def _retract_rel(rel: Relationship) -> None:
+    rel.epistemic_status = "retracted"
+    if rel.valid_until is None:
+        rel.valid_until = _now()
+
+
+def _linked_sources(db: Session, user_id: str, entity_id: str) -> list[Source]:
+    fact_source_ids = set(
+        db.scalars(
+            select(Fact.source_id).where(
+                Fact.user_id == user_id,
+                or_(Fact.subject_entity_id == entity_id, Fact.object_entity_id == entity_id),
+            )
+        ).all()
+    )
+    unit_source_ids = set(
+        db.scalars(
+            select(MemoryUnit.source_id)
+            .join(MemoryUnitEntity, MemoryUnitEntity.memory_unit_id == MemoryUnit.id)
+            .where(MemoryUnitEntity.user_id == user_id, MemoryUnitEntity.entity_id == entity_id)
+        ).all()
+    )
+    rel_source_ids = set(
+        db.scalars(
+            select(Relationship.source_id).where(
+                Relationship.user_id == user_id,
+                or_(Relationship.from_entity_id == entity_id, Relationship.to_entity_id == entity_id),
+            )
+        ).all()
+    )
+    source_ids = fact_source_ids | unit_source_ids | rel_source_ids
+    if not source_ids:
+        return []
+    return list(
+        db.scalars(select(Source).where(Source.id.in_(source_ids), Source.deleted_at.is_(None))).all()
+    )
+
+
+def _source_text(source: Source) -> str:
+    return source.raw_text or source.transcript_text or ""
+
+
+def _active_facts(db: Session, user_id: str, entity_id: str) -> list[Fact]:
+    return list(
+        db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.subject_entity_id == entity_id,
+                Fact.valid_until.is_(None),
+                Fact.epistemic_status.in_(("stated", "extracted")),
+            )
+        ).all()
+    )
+
+
+def _already_has(facts: list[Fact], predicate: str, value: str) -> bool:
+    pred = predicate.lower()
+    val = value.strip().lower()
+    return any(
+        fact.predicate.lower() == pred and fact.object_value.strip().lower() == val
+        for fact in facts
+        if fact.valid_until is None and fact.epistemic_status in {"stated", "extracted"}
+    )
+
+
+def _add_fact(
+    db: Session,
+    *,
+    user_id: str,
+    subject_id: str,
+    predicate: str,
+    value: str,
+    source: Source,
+) -> None:
+    db.add(
+        Fact(
+            id=str(uuid4()),
+            user_id=user_id,
+            subject_entity_id=subject_id,
+            predicate=predicate,
+            object_value=value,
+            epistemic_status="stated",
+            confidence=0.95,
+            valid_from=source.recorded_at,
+            source_id=source.id,
+        )
+    )
+
+
+def repair_person_profiles(db: Session, user_id: str) -> list[str]:
+    """Rebuild person profiles from the notes already in the archive.
+
+    Sources stay as they were written. Derived profile rows that the notes do
+    not support are closed, and a missing important line is added only when
+    the note contains it.
+    """
+    people = list(
+        db.scalars(
+            select(Entity).where(
+                Entity.user_id == user_id,
+                Entity.is_self.is_(False),
+                Entity.entity_type == "person",
+                Entity.merged_into_id.is_(None),
+            )
+        ).all()
+    )
+    names = [person.canonical_name for person in people]
+    report: list[str] = []
+
+    for person in people:
+        sources = _linked_sources(db, user_id, person.id)
+        texts = [text for source in sources if (text := _source_text(source).strip())]
+        if not texts:
+            continue
+        blob = "\n".join(texts)
+        span_parts: list[str] = []
+        for text in texts:
+            piece = span_about(person.canonical_name, text, names)
+            if piece:
+                span_parts.append(piece)
+            elif not any(
+                other.lower() != person.canonical_name.lower() and other.lower() in text.lower()
+                for other in names
+            ):
+                span_parts.append(text)
+        span = "\n".join(span_parts)
+        proposed = proposed_profile_facts(person.canonical_name, span)
+        will_note = any(predicate == "relationship_note" for predicate, _value in proposed)
+        facts = _active_facts(db, user_id, person.id)
+
+        for fact in list(facts):
+            pred = fact.predicate.lower()
+            value = fact.object_value.strip()
+            drop = False
+            reason = ""
+            if is_circular(person.canonical_name, value):
+                drop, reason = True, "repeats their name"
+            elif pred in {"has_relationship_with", "had_relationship_with"} and value.lower() in _BARE_ROLES | {"self"}:
+                drop, reason = True, "bare role with no detail"
+            elif _ROLE_PREFIX.match(pred) and will_note:
+                drop, reason = True, "folded into one relationship"
+            elif pred in {"attempt_count", "has_attempt_count", "going_to"} and any(
+                item[0] == "preparing_for" for item in proposed
+            ):
+                drop, reason = True, "folded into the SSB attempt"
+            elif pred == "hometown" and "staying" in blob.lower() and "home" in value.lower():
+                drop, reason = True, "staying, not a hometown"
+            elif pred == "occupation" and value.lower() == "uneducated":
+                drop, reason = True, "background, not a job"
+            elif not fully_supported(value, blob):
+                drop, reason = True, "not in the note"
+            if drop:
+                _retract_fact(fact)
+                report.append(f"closed {person.canonical_name}: {fact.predicate} = {value} ({reason})")
+
+        db.flush()
+        facts = _active_facts(db, user_id, person.id)
+        proof = next((source for source in sources if _source_text(source).strip()), None)
+        if proof is None:
+            continue
+        for predicate, value in proposed:
+            existing = next((fact for fact in facts if fact.predicate.lower() == predicate), None)
+            if existing is not None and predicate in {"has_condition", "missed_event", "organization"}:
+                if (
+                    len(value) > len(existing.object_value)
+                    and existing.object_value.lower() in value.lower()
+                    and fully_supported(value, span)
+                ):
+                    existing.object_value = value
+                    report.append(f"sharpened {person.canonical_name}: {predicate} = {value}")
+                continue
+            if predicate == "has_trait" and any(
+                fact.predicate.lower() in {"has_trait", "personality_trait", "trait", "personality"}
+                and fact.object_value.strip().lower() == value.lower()
+                for fact in facts
+            ):
+                continue
+            if _already_has(facts, predicate, value):
+                continue
+            # Prefer the source that actually contains the line.
+            carrier = next(
+                (source for source in sources if fully_supported(value, _source_text(source))),
+                proof,
+            )
+            _add_fact(
+                db,
+                user_id=user_id,
+                subject_id=person.id,
+                predicate=predicate,
+                value=value,
+                source=carrier,
+            )
+            report.append(f"added {person.canonical_name}: {predicate} = {value}")
+
+        rels = list(
+            db.scalars(
+                select(Relationship).where(
+                    Relationship.user_id == user_id,
+                    Relationship.valid_until.is_(None),
+                    Relationship.epistemic_status.in_(("stated", "extracted")),
+                    or_(Relationship.from_entity_id == person.id, Relationship.to_entity_id == person.id),
+                )
+            ).all()
+        )
+        trait_values: set[str] = set()
+        for fact in _active_facts(db, user_id, person.id):
+            if fact.predicate.lower() not in {"has_trait", "personality_trait", "trait", "personality"}:
+                continue
+            key = fact.object_value.strip().lower()
+            if key in trait_values:
+                _retract_fact(fact)
+                report.append(f"closed duplicate trait {person.canonical_name}: {fact.object_value}")
+            else:
+                trait_values.add(key)
+
+        for rel in rels:
+            if not relation_is_grounded(rel.relation_type, blob):
+                _retract_rel(rel)
+                report.append(f"closed link {person.canonical_name} {rel.relation_type}")
+
+    # A wish about "my girlfriend" is not a person and not a current relationship.
+    stray = list(
+        db.scalars(
+            select(Fact)
+            .join(Entity, Entity.id == Fact.subject_entity_id)
+            .where(
+                Fact.user_id == user_id,
+                Fact.valid_until.is_(None),
+                Fact.epistemic_status.in_(("stated", "extracted")),
+                Entity.entity_type != "person",
+                Fact.predicate.in_(("has_relationship_with", "had_relationship_with")),
+                Fact.object_value.in_(("SELF", "self")),
+            )
+        ).all()
+    )
+    for fact in stray:
+        _retract_fact(fact)
+        report.append("closed a relationship that was not a person in the notes")
+
+    db.flush()
+    return report

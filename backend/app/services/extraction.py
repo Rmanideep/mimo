@@ -24,6 +24,7 @@ from app.models import (
     Source,
     User,
 )
+from app.services.profile_canon import repair_person_profiles
 from app.services.llm import (
     LLMUnavailableError,
     cosine_similarity,
@@ -1131,6 +1132,8 @@ def extract_source_knowledge(
                         status="pending",
                     )
                 )
+
+    repair_person_profiles(db, source.user_id)
 
     source.processing_status = "extracted"
     source.processing_error = None
