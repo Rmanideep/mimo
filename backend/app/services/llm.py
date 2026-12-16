@@ -2,6 +2,7 @@
 
 import base64
 from datetime import datetime
+import inspect
 import json
 import math
 import re
@@ -21,18 +22,18 @@ Extract structured memory units from the user's raw text or transcript.
 Rules:
 1. Return ONLY valid JSON matching the schema below.
 2. Distinguish completed events (status: "occurred") from future plans/intentions (status: "planned").
-3. Distinguish explicitly stated facts/relationships (epistemic_status: "stated") from uncertain/inferred ones ("inferred" or "uncertain").
+3. Person profiles accept only what the user explicitly said. Set epistemic_status to "stated". Do not emit inferred, uncertain, or guessed profile facts or relationships.
 4. Use "SELF" as the entity name when the user refers to themselves ("I", "my", "me").
 5. ONLY use `"type": "person"` for people the user personally knows or has directly met/interacted with (e.g., friends, family the user knows, colleagues, or someone the user directly met). If a person is ONLY mentioned indirectly through someone else (e.g., "Apparao's son Rohit", "Hemanth's girlfriend", "Rahul's cousin") and the user has NOT met or known them personally, do NOT emit them as `"type": "person"` — instead, record them as a fact on the known person's profile (e.g. subject: "Apparao", predicate: "son", object_value: "Rohit") or use `"type": "concept"` with `"personally_known": false`. Keep unnamed people distinct (e.g., name: "Rahul's cousin", is_named: false).
 6. Never classify vehicles, gadgets, electronics, or items (e.g. "Royal Enfield bike", "MacBook", "iPad", "mouse", "phone") as "person" — always use "object".
 7. Book/movie/song authors or public figures mentioned only as the creator of a work (e.g. "Can't Hurt Me by David Goggins") are NOT people the user knows — use type "author" (never "person").
 8. Person Profile Purity: For any person's "facts", ONLY extract enduring personal profile attributes about THAT person (personality traits, occupation/role, hometown/origin, birthday, core interests/likes, and key close family/relationship like `has_son: Rohit`). NEVER extract one-off conversational trivia, third-party tuition/fee/cost/price amounts (e.g. "around 8 lakhs"), or transient opinions/advice as profile facts on a person — keep those only in `content_text` so Q&A can still recall them. Never emit redundant or overlapping facts for the same detail, never use booleans ("true", "false", "yes", "no") as object_value, and never emit generic filler traits like "great" or "good".
-9. In "relationships", ONLY use enduring interpersonal roles (e.g. "friend", "best_friend", "acquaintance", "colleague", "family", "brother", "sister", "partner"). NEVER put one-off actions or event verbs in "relationships" (such as "met", "will_play_activity_with", "spoke_with", "visited", "invited") — those belong in "events".
+9. In "relationships", use a role only when the user named that role (friend, best friend, cousin, grandma, colleague, brother, sister, partner). Meeting, speaking to, visiting, or mentioning someone is not a role. Put those in "events".
 10. Distinguish a person's permanent hometown ("hometown" / "origin_location") from a place they temporarily traveled or visited from ("visited_from" / "traveled_from"). NEVER use "hometown", "origin_location", or "from" for a city someone merely came/traveled/visited from (e.g. "he came from Vijayanagaram" -> use "visited_from", NEVER "origin_location" or "hometown").
 11. Never invent facts, dates, or relationships not present in the text, and never emit placeholder values like "unknown_type" or bare timeframes ("1 to 5 years") as goals.
 12. Likes & Dislikes: Whenever the user mentions favorite foods, hobbies, interests, or things they enjoy or dislike, emit `subject: "SELF", predicate: "likes"` or `"dislikes"` (e.g. `likes: "cheese maggi"`, `likes: "learning guitar"`, `dislikes: "unsolicited career advice"`).
 13. Reminders & Deadlines: Emit a concise item in `"reminders"` whenever the user states a reminder, deadline, or time-bound intention (`"remind me to..."`, `"application deadline..."`, `"need to wish X on Jan 3"`, `"need to complete ... by tomorrow"`).
-14. Connections: Emit `"relationships"` between `"SELF"` and every personally known person mentioned (e.g., `"best_friend"`, `"close_friend"`, `"friend"`, `"grandmother"`, `"family"`, `"acquaintance"`). If the user speaks about checking on or worrying about someone personally (e.g., `"hasn't called me for days"`), emit `"friend"`.
+14. Connections: Emit a relationship only when the recording itself names the role. Do not turn a mention, a meeting, or concern for someone into "friend", "acquaintance", or "family".
 15. Use the provided Recent Context to recognize when the user is naming or updating an earlier generic/unnamed mention (e.g. earlier memory mentioned "uncle" or "random uncle", and now the user says "that uncle's name is Apparao"). When an entity gives the real name for an earlier generic entity in Recent Context, include `"replaces_or_names": "<earlier generic name>"` on that entity.
 
 JSON Schema:
@@ -83,8 +84,26 @@ def _parse_json_lenient(raw: str) -> dict[str, Any]:
         return json.loads(repaired)
 
 
-def _use_gemini() -> bool:
-    provider = (settings.llm_provider or "auto").strip().lower()
+def call_accepting(fn, *args, **kwargs):
+    """Call fn with only the keyword arguments its signature accepts.
+
+    Graph code stays the same for every model. Tests and older callers can keep
+    a shorter signature without the user's model choice leaking into them.
+    """
+    target = getattr(fn, "side_effect", None)
+    if not callable(target):
+        target = fn
+    try:
+        accepted = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in accepted.values()):
+        return fn(*args, **kwargs)
+    return fn(*args, **{key: value for key, value in kwargs.items() if key in accepted})
+
+
+def _use_gemini(provider: str | None = None) -> bool:
+    provider = (provider or settings.llm_provider or "auto").strip().lower()
     has_key = bool((settings.gemini_api_key or "").strip())
     if provider == "ollama":
         return False
@@ -100,14 +119,16 @@ def _gemini_chat(
     json_mode: bool = False,
     temperature: float = 0.1,
     timeout: float = 45.0,
+    model: str | None = None,
 ) -> str:
     """Call Gemini REST API using the configured API key and model."""
     gen_config: dict[str, Any] = {"temperature": temperature}
     if json_mode:
         gen_config["responseMimeType"] = "application/json"
 
-    models_to_try = [settings.gemini_model]
-    if settings.gemini_model != "gemini-flash-lite-latest":
+    chosen_model = (model or settings.gemini_model).strip()
+    models_to_try = [chosen_model]
+    if chosen_model != "gemini-flash-lite-latest":
         models_to_try.append("gemini-flash-lite-latest")
 
     response = None
@@ -173,11 +194,14 @@ def extract_structured_memory(
     text: str,
     recorded_at_iso: str,
     recent_context: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
-    """Extract structured memory units via Gemini (if configured) with Ollama fallback."""
+    """Extract structured memory units via the user's selected model, with a local fallback."""
     context_block = f"Recent Context:\n{recent_context.strip()}\n\n" if recent_context and recent_context.strip() else ""
     user_prompt = f"Recorded at: {recorded_at_iso}\n\n{context_block}Memory text:\n{text}"
-    if _use_gemini():
+    chosen = (provider or settings.llm_provider or "auto").strip().lower()
+    if _use_gemini(chosen):
         try:
             content = _gemini_chat(
                 _EXTRACTION_SYSTEM_PROMPT,
@@ -185,14 +209,15 @@ def extract_structured_memory(
                 json_mode=True,
                 temperature=0.1,
                 timeout=90.0,
+                model=model if chosen == "gemini" else None,
             )
             return _parse_json_lenient(content)
         except Exception as exc:
-            if (settings.llm_provider or "auto").strip().lower() == "gemini":
+            if chosen == "gemini":
                 raise LLMUnavailableError(f"Gemini extraction failed: {exc}") from exc
     try:
         content = _ollama_chat(
-            model=settings.ollama_extract_model,
+            model=model or settings.ollama_extract_model,
             system_prompt=_EXTRACTION_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             json_mode=True,
@@ -317,6 +342,8 @@ def synthesize_grounded_answer(
     question: str,
     evidence_blocks: list[str],
     history: list[dict[str, str]] | None = None,
+    provider: str | None = None,
+    model: str | None = None,
 ) -> str:
     """Synthesize a natural-language answer strictly from retrieved evidence blocks."""
     joined_evidence = "\n\n".join(evidence_blocks)
@@ -337,26 +364,30 @@ def synthesize_grounded_answer(
         "If the evidence does not answer the question, simply say you couldn't find a record of it. "
         "Never invent a person, place, date, or event that is not in the evidence. "
         "Never merge two separate memories into one event. "
-        "Never turn a plan, a joke, or an intention into something that already happened. "
+        "Never turn a plan, a joke, a wish, or an intention into something that already happened. "
+        "Words like 'maybe', 'one day', or 'I want to' are not a current fact. "
+        "'I might one day sing for my girlfriend' does not mean the user has a girlfriend now. "
         "If a year corridor says more memories exist than the lines you were shown, say how many were filed and do not fill the gaps."
     )
     user_prompt = f"{history_block}Question: {question}\n\nRetrieved Evidence:\n{joined_evidence}"
-    if _use_gemini():
+    chosen = (provider or settings.llm_provider or "auto").strip().lower()
+    if _use_gemini(chosen):
         try:
             text = _gemini_chat(
                 system_prompt,
                 user_prompt,
                 temperature=0.1,
                 timeout=45.0,
+                model=model if chosen == "gemini" else None,
             )
             if text:
                 return text
         except Exception:
-            if (settings.llm_provider or "auto").strip().lower() == "gemini":
+            if chosen == "gemini":
                 return "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
     try:
         text = _ollama_chat(
-            model=settings.ollama_model,
+            model=(model or settings.ollama_model) if chosen == "ollama" else settings.ollama_model,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             temperature=0.1,
@@ -374,6 +405,8 @@ def reply_conversational(
     question: str,
     user_name: str | None = None,
     history: list[dict[str, str]] | None = None,
+    provider: str | None = None,
+    model: str | None = None,
 ) -> str:
     """Let the LLM respond naturally to casual chat and routine questions without inventing any memories."""
     name_hint = f"The user's name is {user_name}." if user_name else ""
@@ -388,17 +421,19 @@ def reply_conversational(
         "Reply naturally, helpfully, and concisely (1-2 sentences) to casual greetings, routine everyday questions, or general chat. "
         "Never claim the user's friends, places, or experiences as your own, and never invent any memories."
     )
+    chosen = (provider or settings.llm_provider or "auto").strip().lower()
     try:
-        if _use_gemini():
+        if _use_gemini(chosen):
             text = _gemini_chat(
                 system_prompt,
                 user_prompt,
                 temperature=0.4,
                 timeout=30.0,
+                model=model if chosen == "gemini" else None,
             )
         else:
             text = _ollama_chat(
-                model=settings.ollama_model,
+                model=(model or settings.ollama_model) if chosen == "ollama" else settings.ollama_model,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 temperature=0.4,

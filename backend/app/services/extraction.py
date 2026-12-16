@@ -1,8 +1,6 @@
 """Memory extraction pipeline: segmentation, entity resolution, and bitemporal facts."""
 
 from datetime import datetime, timedelta, timezone
-from difflib import SequenceMatcher
-import inspect
 import re
 import time
 from uuid import uuid4
@@ -30,6 +28,7 @@ from app.services.llm import (
     LLMUnavailableError,
     cosine_similarity,
     embed_text,
+    call_accepting,
     extract_memory_from_photo,
     extract_structured_memory,
 )
@@ -282,6 +281,80 @@ def _resolve_or_create_entity(
     return created
 
 
+def _claim_was_stated(status: str | None) -> bool:
+    """Profile rows are stated records. Inferred and uncertain claims are not written."""
+    return (status or "stated").strip().lower() in {"stated", "extracted"}
+
+
+def _evidenced_relation(rel_type: str, record_text: str) -> str | None:
+    """Keep a relationship only when the recording names that role.
+
+    A broader label such as "family" is stored as the role the user actually said
+    ("grandma") so the profile does not replace their words with a guess.
+    """
+    record = record_text.lower()
+    spellings = {
+        "grandmother": ("grandmother", "grandma"),
+        "grandfather": ("grandfather", "grandpa"),
+        "mother": ("mother", "mom"),
+        "father": ("father", "dad"),
+    }
+    tokens = [
+        token
+        for token in re.findall(r"[a-z0-9']+", rel_type.lower())
+        if len(token) >= 4 and token not in {"with", "from", "that", "this", "have", "been"}
+    ]
+    spoken: list[str] = []
+    for token in tokens:
+        match = next((option for option in spellings.get(token, (token,)) if option in record), None)
+        if match is None:
+            spoken = []
+            break
+        spoken.append(match)
+    if spoken:
+        return "_".join(spoken)
+    if rel_type.lower() in {"family", "relative"}:
+        for role in (
+            "grandmother",
+            "grandfather",
+            "grandma",
+            "grandpa",
+            "mother",
+            "father",
+            "brother",
+            "sister",
+            "cousin",
+            "uncle",
+            "aunt",
+            "husband",
+            "wife",
+            "daughter",
+        ):
+            if role in record:
+                return role
+    return None
+
+
+def _supported_by_record(value: str, record_text: str) -> bool:
+    """A claim is kept only when the record itself contains it.
+
+    ATOM and MedKGent both lose precision when the model writes a plausible fact
+    that the source never said. This check is deterministic and ignores which model ran.
+    """
+    cleaned = value.strip()
+    if not cleaned or cleaned.upper() in {"SELF", "USER", "ME", "I", "MYSELF"}:
+        return True
+    record = record_text.lower()
+    tokens = [
+        token
+        for token in re.findall(r"[a-z0-9']+", cleaned.lower())
+        if len(token) >= 4 and token not in {"self", "user", "with", "from", "that", "this", "have", "been", "your"}
+    ]
+    if not tokens:
+        return cleaned.lower() in record
+    return any(token in record for token in tokens)
+
+
 def _compute_importance(unit_data: dict) -> float:
     """Compute a deterministic salience score in [0.1, 1.0] (Generative Agents / LightMem)."""
     raw = unit_data.get("importance")
@@ -428,24 +501,7 @@ def _upsert_bitemporal_fact(
             if object_entity_id:
                 existing.object_entity_id = object_entity_id
             return existing, []
-        # Replace near-duplicate active facts (e.g. "Air Force officer" -> "Air Force officer / pilot")
-        if (
-            predicate.lower() != "habit"
-            and SequenceMatcher(None, ex_low, obj_low).ratio() >= 0.72
-            and _ensure_utc(valid_from) >= _ensure_utc(existing.valid_from)
-        ):
-            if len(obj_low) >= len(ex_low) or ex_low != obj_low:
-                existing.predicate = predicate
-                existing.object_value = object_value
-                existing.source_id = source_id
-                existing.memory_unit_id = memory_unit_id
-                existing.valid_from = valid_from
-            existing.confidence = max(existing.confidence, confidence)
-            if object_entity_id:
-                existing.object_entity_id = object_entity_id
-            return existing, []
 
-    """Close out superseded active facts with valid_until instead of overwriting."""
     active_facts = db.scalars(
         select(Fact).where(
             Fact.user_id == user_id,
@@ -658,19 +714,29 @@ def extract_photo_knowledge(
     )
     if not payload or not (payload.get("memory_units") or []):
         return False
-    return extract_source_knowledge(db, source, override_payload=payload)
+    vision = "\n".join(
+        str(unit.get("content_text") or "").strip()
+        for unit in payload.get("memory_units") or []
+        if str(unit.get("content_text") or "").strip()
+    )
+    grounding = "\n".join(part for part in (caption or "", vision) if part)
+    return extract_source_knowledge(
+        db, source, override_payload=payload, grounding_text=grounding or None
+    )
 
 
 def extract_source_knowledge(
     db: Session,
     source: Source,
     override_payload: dict | None = None,
+    grounding_text: str | None = None,
 ) -> bool:
     """Run structured extraction + embedding on a Source's text/transcript.
 
     Returns True if extraction succeeded, False if skipped/failed.
     """
     text = (source.raw_text or source.transcript_text or "").strip()
+    record_text = (grounding_text if grounding_text is not None else text).strip()
     if not text and override_payload is None:
         return False
 
@@ -682,13 +748,17 @@ def extract_source_knowledge(
         payload = override_payload
     else:
         recent_context = _build_recent_extraction_context(db, source.user_id, source.id)
+        owner = db.get(User, source.user_id)
+        prefs = (owner.settings_json or {}) if owner else {}
         try:
-            if len(inspect.signature(extract_structured_memory).parameters) >= 3:
-                payload = extract_structured_memory(
-                    text, source.recorded_at.isoformat(), recent_context=recent_context
-                )
-            else:
-                payload = extract_structured_memory(text, source.recorded_at.isoformat())
+            payload = call_accepting(
+                extract_structured_memory,
+                text,
+                source.recorded_at.isoformat(),
+                recent_context=recent_context,
+                provider=prefs.get("llm_provider") or None,
+                model=prefs.get("llm_model") or None,
+            )
         except LLMUnavailableError as exc:
             source.processing_status = "transcribed"
             source.processing_error = str(exc)
@@ -755,7 +825,7 @@ def extract_source_knowledge(
         entity_map: dict[str, Entity] = {}
         for ent_data in unit_data.get("entities") or []:
             ent_name = _clean_str(ent_data.get("name"))
-            if not ent_name:
+            if not ent_name or not _supported_by_record(ent_name, record_text):
                 continue
             raw_type = ent_data.get("type") or "other"
             if raw_type == "person" and ent_data.get("personally_known") is False:
@@ -829,6 +899,10 @@ def extract_source_knowledge(
                 obj_val.lower(),
             ):
                 continue
+            if not _claim_was_stated(fact_data.get("epistemic_status")):
+                continue
+            if not _supported_by_record(obj_val, record_text):
+                continue
             poss_match = re.match(r"^(.+?)(?:'s|’s)\s+([A-Za-z0-9_ ]+)$", subj_name)
             if poss_match:
                 subj_name = poss_match.group(1).strip()
@@ -874,6 +948,14 @@ def extract_source_knowledge(
                 to_name = "SELF"
             if from_name.upper() == "SELF" and to_name.upper() == "SELF":
                 continue
+            if not _claim_was_stated(rel_data.get("epistemic_status")):
+                continue
+            if not _supported_by_record(from_name, record_text) or not _supported_by_record(to_name, record_text):
+                continue
+            evidenced = _evidenced_relation(rel_type, record_text)
+            if evidenced is None:
+                continue
+            rel_type = evidenced
             from_ent = get_or_resolve(from_name, "person", role="subject")
             to_ent = get_or_resolve(to_name, "other", role="object")
             if from_ent.id == to_ent.id:
@@ -884,13 +966,9 @@ def extract_source_knowledge(
                 from_ent.entity_type = "author"
 
             rel_low = rel_type.lower()
-            # Normalize transient event verbs out of Relationships into enduring social roles
             if rel_low in {"met", "spoke_with", "talked_to", "visited", "knows"} or rel_low.startswith("met_"):
-                if from_ent.entity_type != "person" or to_ent.entity_type != "person":
-                    continue
-                rel_type = "acquaintance"
-                rel_low = "acquaintance"
-            elif any(
+                continue
+            if any(
                 bad in rel_low
                 for bad in ("will_", "play", "activity", "invited", "ate", "called", "bought", "going_")
             ):

@@ -23,6 +23,7 @@ export interface AuthSession {
   storageLocation?: string | null;
   googleDriveEnabled?: boolean;
   googleDriveFolder?: string | null;
+  llmProvider?: string | null;
 }
 
 let dbPromise: Promise<SQLiteTypes.SQLiteDatabase> | null = null;

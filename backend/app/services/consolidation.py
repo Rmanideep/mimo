@@ -147,9 +147,14 @@ def consolidate_user_memories(
             )
         ).all()
 
+        linked_source_ids = db.scalars(
+            select(MemoryUnit.source_id)
+            .join(MemoryUnitEntity, MemoryUnitEntity.memory_unit_id == MemoryUnit.id)
+            .where(MemoryUnitEntity.entity_id == ent.id, MemoryUnit.user_id == user_id)
+        ).all()
         src_ids = [f.source_id for f in ent_facts if f.source_id in active_sources] + [
             r.source_id for r in ent_rels if r.source_id in active_sources
-        ]
+        ] + [sid for sid in linked_source_ids if sid in active_sources]
         unique_src_ids = list(set(src_ids))
         if len(unique_src_ids) < min_sources:
             continue

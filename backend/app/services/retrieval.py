@@ -40,6 +40,7 @@ from app.models import (
 )
 from app.schemas import AskResponse, ChatTurn, EntityRead, EvidenceCitation, PalaceStep
 from app.services.llm import (
+    call_accepting,
     cosine_similarity,
     embed_text,
     reply_conversational,
@@ -295,6 +296,53 @@ def _year_corridor(db: Session, user_id: str, year: int) -> tuple[list[str], lis
     return lines, citations
 
 
+def _year_mentions(
+    db: Session, user_id: str, year: int
+) -> tuple[list[str], list[tuple[Source, str]]]:
+    """Notes filed in another year that still place an event in this year.
+
+    'Last year a friend gifted me a guitar,' written in 2026, is about 2025
+    even though nothing was recorded during 2025.
+    """
+    mentions: list[tuple[Source, str, datetime]] = []
+    sources = db.scalars(
+        select(Source)
+        .where(Source.user_id == user_id, Source.deleted_at.is_(None))
+        .order_by(Source.recorded_at.asc())
+    ).all()
+    for src in sources:
+        recorded = _ensure_utc(src.recorded_at)
+        if recorded.year == year:
+            continue
+        body = (src.raw_text or src.transcript_text or "").strip()
+        if not body:
+            continue
+        sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", body) if part.strip()]
+        kept: list[str] = []
+        for sentence in sentences:
+            names_year = bool(re.search(rf"\b{year}\b", sentence))
+            says_last_year = recorded.year == year + 1 and bool(re.search(r"\blast year\b", sentence, re.I))
+            if names_year or says_last_year:
+                kept.append(sentence)
+        if not kept:
+            continue
+        mentions.append((src, " ".join(kept), recorded))
+    if not mentions:
+        return [], []
+    lines = [
+        f"[corridor:{year}] Nothing was recorded during {year}. "
+        f"{len(mentions)} later note(s) mention that year. "
+        "Answer only from those sentences. Do not treat the rest of the note as that year."
+    ]
+    citations: list[tuple[Source, str]] = []
+    for src, excerpt, when in mentions:
+        lines.append(
+            f"[{src.id}] (mentioned from a {when.astimezone().strftime('%Y-%m-%d')} note) Memory: {excerpt}"
+        )
+        citations.append((src, excerpt))
+    return lines, citations
+
+
 def _linked_neighbor_blocks(
     db: Session,
     user_id: str,
@@ -347,11 +395,6 @@ def _answer_conflicts_with_record(
     db: Session, user_id: str, question: str, answer: str, evidence_text: str
 ) -> bool:
     """Reject an answer that names a stored person or a year the record does not contain."""
-    if re.fullmatch(
-        r"(?is).{0,120}(couldn.?t find|could not find|wasn.?t recorded|was not recorded|not recorded|no record).{0,80}",
-        answer.strip(),
-    ):
-        return True
     evidence_lower = evidence_text.lower()
     names = db.scalars(
         select(Entity.canonical_name).where(
@@ -373,20 +416,97 @@ def _answer_conflicts_with_record(
     return False
 
 
-def _faithful_record(evidence_blocks: list[str]) -> str:
-    """Speak the retrieved record directly when the model would add something new."""
+def _is_abstention(answer: str) -> bool:
+    """True only when the whole reply is a short 'not in the record' sentence."""
+    text = " ".join(answer.split())
+    if len(text) > 220:
+        return False
+    return bool(
+        re.fullmatch(
+            r"(?is).{0,140}(couldn.?t find|could not find|wasn.?t recorded|was not recorded|no record of|don.?t have a record|do not have a record).{0,60}",
+            text,
+        )
+    )
+
+
+def _on_topic_blocks(
+    blocks: list[str],
+    terms: list[str],
+    matched_entities: list[Entity],
+    *,
+    year_walk: bool,
+    target_date: date | None = None,
+) -> list[str]:
+    """Keep evidence that can actually answer this question."""
+    names = [entity.canonical_name.strip() for entity in matched_entities if len(entity.canonical_name.strip()) >= 3]
+    day_stamp = target_date.isoformat() if target_date is not None else ""
+    kept: list[str] = []
+    for block in blocks:
+        if block.startswith(("[corridor:", "[directory:", "[profile:")):
+            kept.append(block)
+            continue
+        if year_walk or (day_stamp and day_stamp in block):
+            kept.append(block)
+            continue
+        if terms and _text_term_hits(block, terms) > 0:
+            kept.append(block)
+            continue
+        lowered = block.lower()
+        if any(name.lower() in lowered for name in names):
+            kept.append(block)
+    return kept
+
+
+def _speak_record(evidence_blocks: list[str]) -> str:
+    """Turn retrieved lines into a short answer without graph syntax."""
     lines: list[str] = []
     for block in evidence_blocks:
-        if block.startswith("[corridor:") or block.startswith("[directory:") or block.startswith("[profile:"):
-            cleaned = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
+        if block.startswith(("[corridor:", "[directory:", "[profile:", "[pattern:")):
+            text = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
+            if text.startswith("Nothing was recorded") or "memories are filed" in text[:90]:
+                continue
         else:
-            cleaned = re.sub(r"^\[[^\]]+\]\s*(\([^)]*\)\s*)?", "", block).strip()
-        if cleaned and cleaned not in lines:
-            lines.append(cleaned[:360])
-        if len(lines) >= 8:
+            text = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
+            while text.startswith("("):
+                depth = 0
+                end = None
+                for index, char in enumerate(text):
+                    if char == "(":
+                        depth += 1
+                    elif char == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = index
+                            break
+                if end is None:
+                    break
+                text = text[end + 1 :].strip()
+        relation = re.match(r"Relationship:\s*(.+?)\s*--\[(.+?)\]-->\s*(.+)", text)
+        if relation:
+            left, role, right = relation.groups()
+            role_words = role.replace("_", " ")
+            if left == "SELF":
+                text = f"{right} is your {role_words}."
+            elif right == "SELF":
+                text = f"{left} is your {role_words}."
+            else:
+                text = f"{left} — {role_words} — {right}."
+        elif text.startswith("Fact:"):
+            fact = re.match(r"Fact:\s+(\S+)\s+(.+?)\s*=\s*(.+)", text)
+            if fact:
+                subject, predicate, value = fact.groups()
+                who = "You" if subject == "SELF" else subject
+                text = f"{who}: {predicate.replace('_', ' ')} is {value}."
+        elif text.startswith("Memory:"):
+            text = text[len("Memory:") :].strip()
+        if text and text not in lines:
+            lines.append(text[:400])
+        if len(lines) >= 4:
             break
     if not lines:
         return "I couldn't find a record of that in your memories."
+    if len(lines) == 1:
+        return lines[0]
     return "From what you recorded:\n" + "\n".join(f"• {line}" for line in lines)
 
 
@@ -458,6 +578,8 @@ def _text_term_hits(text: str, terms: list[str]) -> int:
     hits = 0
     for t in terms:
         if re.search(rf"\b{re.escape(t)}\b", normalized):
+            hits += 1
+        elif len(t) >= 3 and any(w.startswith(t) and len(w) > len(t) for w in words):
             hits += 1
         elif len(t) >= 4 and any(
             w.startswith(t) or t.startswith(w) or SequenceMatcher(None, t, w).ratio() >= 0.84
@@ -868,6 +990,8 @@ def answer_question(
             rels = db.scalars(
                 select(Relationship).where(
                     Relationship.user_id == user_id,
+                    Relationship.valid_until.is_(None),
+                    Relationship.epistemic_status.in_(("stated", "extracted")),
                     or_(
                         Relationship.from_entity_id.in_(top_entity_ids),
                         Relationship.to_entity_id.in_(top_entity_ids),
@@ -880,6 +1004,12 @@ def answer_question(
                     continue
                 from_name = entities_by_id[rel.from_entity_id].canonical_name if rel.from_entity_id in entities_by_id else rel.from_entity_id
                 to_name = entities_by_id[rel.to_entity_id].canonical_name if rel.to_entity_id in entities_by_id else rel.to_entity_id
+                matched_ids = {entity.id for entity in matched_entities}
+                touches_question = rel.from_entity_id in matched_ids or rel.to_entity_id in matched_ids
+                if not touches_question and _text_term_hits(
+                    f"{from_name} {to_name} {rel.relation_type}", terms
+                ) == 0:
+                    continue
                 evidence_blocks.append(
                     f"[{src.id}] ({rel.epistemic_status}) Relationship: {from_name} --[{rel.relation_type}]--> {to_name}"
                 )
@@ -892,7 +1022,11 @@ def answer_question(
             if "family" in term_set or "relatives" in term_set:
                 term_set |= family_syns
             all_active_rels = db.scalars(
-                select(Relationship).where(Relationship.user_id == user_id, Relationship.valid_until.is_(None))
+                select(Relationship).where(
+                    Relationship.user_id == user_id,
+                    Relationship.valid_until.is_(None),
+                    Relationship.epistemic_status.in_(("stated", "extracted")),
+                )
             ).all()
             seen_rel_blocks = set(evidence_blocks)
             for rel in all_active_rels:
@@ -914,7 +1048,7 @@ def answer_question(
             select(Fact)
             .where(
                 Fact.user_id == user_id,
-                Fact.epistemic_status != "retracted",
+                Fact.epistemic_status.in_(("stated", "extracted")),
                 or_(
                     Fact.subject_entity_id.in_(fact_entity_ids),
                     Fact.object_entity_id.in_(fact_entity_ids),
@@ -971,6 +1105,16 @@ def answer_question(
             src = db.get(Source, f.source_id)
             if not src or src.deleted_at is not None:
                 continue
+            matched_ids = {entity.id for entity in matched_entities}
+            is_self_fact = bool(self_entity and f.subject_entity_id == self_entity.id)
+            about_asked_person = f.subject_entity_id in matched_ids or f.object_entity_id in matched_ids
+            if not is_self_fact and not about_asked_person and not is_self_overview:
+                fact_blob = f"{f.predicate} {f.object_value}"
+                subject = entities_by_id.get(f.subject_entity_id)
+                if subject is not None:
+                    fact_blob = f"{subject.canonical_name} {fact_blob}"
+                if _text_term_hits(fact_blob, non_year_terms or terms) == 0:
+                    continue
             subj_name = entities_by_id[f.subject_entity_id].canonical_name if f.subject_entity_id in entities_by_id else "Entity"
             validity = f"from {f.valid_from.date()}" + (f" until {f.valid_until.date()}" if f.valid_until else " (current)")
             evidence_blocks.append(
@@ -1003,6 +1147,8 @@ def answer_question(
                 self_rels = db.scalars(
                     select(Relationship).where(
                         Relationship.user_id == user_id,
+                        Relationship.valid_until.is_(None),
+                        Relationship.epistemic_status.in_(("stated", "extracted")),
                         or_(
                             Relationship.from_entity_id == self_entity.id,
                             Relationship.to_entity_id == self_entity.id,
@@ -1019,7 +1165,7 @@ def answer_question(
                     rel_facts = db.scalars(
                         select(Fact).where(
                             Fact.user_id == user_id,
-                            Fact.epistemic_status != "retracted",
+                            Fact.epistemic_status.in_(("stated", "extracted")),
                             Fact.subject_entity_id.in_(person_ids),
                         )
                     ).all()
@@ -1042,8 +1188,10 @@ def answer_question(
                     friend_names.append(p.canonical_name)
                 if any(r.lower() in family_roles or "family" in r.lower() for r in roles):
                     family_names.append(p.canonical_name)
-                role_label = ", ".join(roles) if roles else "relationship not specified"
-                person_summaries.append(f"{p.canonical_name} ({role_label})")
+                role_label = ", ".join(roles) if roles else ""
+                person_summaries.append(
+                    f"{p.canonical_name} ({role_label})" if role_label else p.canonical_name
+                )
 
             evidence_blocks.insert(
                 0,
@@ -1155,10 +1303,17 @@ def answer_question(
             continue
         unit.access_count += 1
         unit.last_accessed_at = now_utc
+        source_body = (src.raw_text or src.transcript_text or "").strip()
+        memory_text = (unit.content_text or "").strip()
+        if terms and source_body and _text_term_hits(source_body, terms) > _text_term_hits(memory_text, terms):
+            sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", source_body) if part.strip()]
+            matched = [sentence for sentence in sentences if _text_term_hits(sentence, terms) > 0]
+            if matched:
+                memory_text = " ".join(matched[:3])
         evidence_blocks.append(
-            f"[{src.id}] (recorded {src.recorded_at.date()}, importance {unit.importance_score:.2f}, {unit.time_precision}) Memory: {unit.content_text}"
+            f"[{src.id}] (recorded {src.recorded_at.date()}, importance {unit.importance_score:.2f}, {unit.time_precision}) Memory: {memory_text}"
         )
-        add_source_citation(src, unit.content_text, "stated")
+        add_source_citation(src, memory_text or source_body, "stated")
 
     chosen_unit_ids = [unit.id for _score, unit in candidate_units[:6]]
     for block, src, excerpt in _linked_neighbor_blocks(
@@ -1235,8 +1390,15 @@ def answer_question(
             for src, excerpt in corridor_cites:
                 add_source_citation(src, excerpt, "stated")
         else:
-            evidence_blocks = []
-            citations_by_source = {}
+            mention_lines, mention_cites = _year_mentions(db, user_id, temporal_intent.target_year)
+            if mention_lines:
+                evidence_blocks = mention_lines
+                citations_by_source = {}
+                for src, excerpt in mention_cites:
+                    add_source_citation(src, excerpt, "stated")
+            else:
+                evidence_blocks = []
+                citations_by_source = {}
 
     # Fallback scan on un-extracted raw Sources only if strong lexical match
     if not evidence_blocks and terms:
@@ -1264,6 +1426,19 @@ def answer_question(
         else None
     )
 
+    year_walk = _is_life_year_walk(question, temporal_intent)
+    on_topic = _on_topic_blocks(
+        evidence_blocks, terms, matched_entities, year_walk=year_walk, target_date=target_date
+    )
+    if on_topic:
+        evidence_blocks = on_topic
+    elif _looks_like_memory_query(question, matched_entities, target_date):
+        return AskResponse(
+            answer="I couldn't find a record of that in your memories.",
+            status="not_found",
+            citations=[],
+        )
+
     if not evidence_blocks:
         if _looks_like_memory_query(question, matched_entities, target_date):
             return AskResponse(
@@ -1272,34 +1447,58 @@ def answer_question(
                 citations=[],
             )
         user = db.get(User, user_id)
-        if history_dicts:
-            try:
-                chat_reply = reply_conversational(
-                    question, user.display_name if user else None, history=history_dicts
-                )
-            except TypeError:
-                chat_reply = reply_conversational(question, user.display_name if user else None)
-        else:
-            chat_reply = reply_conversational(question, user.display_name if user else None)
+        prefs = (user.settings_json or {}) if user else {}
+        chat_reply = call_accepting(
+            reply_conversational,
+            question,
+            user.display_name if user else None,
+            history=history_dicts,
+            provider=prefs.get("llm_provider") or None,
+            model=prefs.get("llm_model") or None,
+        )
         return AskResponse(
             answer=chat_reply,
             status="answered",
             citations=[],
         )
 
-    if history_dicts:
-        try:
-            answer_text = synthesize_grounded_answer(question, evidence_blocks, history=history_dicts)
-        except TypeError:
-            answer_text = synthesize_grounded_answer(question, evidence_blocks)
-    else:
-        answer_text = synthesize_grounded_answer(question, evidence_blocks)
+    owner = db.get(User, user_id)
+    owner_prefs = (owner.settings_json or {}) if owner else {}
+    answer_text = call_accepting(
+        synthesize_grounded_answer,
+        question,
+        evidence_blocks,
+        history=history_dicts,
+        provider=owner_prefs.get("llm_provider") or None,
+        model=owner_prefs.get("llm_model") or None,
+    )
 
     evidence_text = "\n".join(evidence_blocks)
-    if _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text):
-        answer_text = _faithful_record(evidence_blocks)
+    if _is_abstention(answer_text):
+        answer_text = _speak_record(on_topic) if on_topic else "I couldn't find a record of that in your memories."
+        if _is_abstention(answer_text):
+            return AskResponse(
+                answer="I couldn't find a record of that in your memories.",
+                status="not_found",
+                citations=[],
+            )
+    elif _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text):
+        answer_text = _speak_record(on_topic or evidence_blocks)
 
-    cited = list(citations_by_source.values())
+    used_source_ids = set(re.findall(r"\[([0-9a-fA-F-]{36})\]", evidence_text))
+    cited = [
+        citation
+        for citation in citations_by_source.values()
+        if not used_source_ids or citation.source_id in used_source_ids
+    ]
+    answer_terms = _extract_query_terms(answer_text)
+    cited.sort(
+        key=lambda citation: (
+            _text_term_hits(citation.excerpt, answer_terms),
+            _text_term_hits(citation.excerpt, terms),
+        ),
+        reverse=True,
+    )
     sources_by_id = {
         citation.source_id: src
         for citation in cited

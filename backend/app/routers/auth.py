@@ -40,6 +40,8 @@ class UserProfileUpdate(BaseModel):
     storage_location: str | None = Field(default=None, max_length=512)
     google_drive_enabled: bool | None = Field(default=None)
     google_drive_folder: str | None = Field(default=None, max_length=128)
+    llm_provider: str | None = Field(default=None, pattern="^(auto|ollama|gemini)$")
+    llm_model: str | None = Field(default=None, max_length=128)
 
 
 def _calculate_age(dob_iso: str | None) -> int | None:
@@ -68,6 +70,8 @@ def _serialize_user(user: User) -> dict:
         "storage_location": prefs.get("storage_location"),
         "google_drive_enabled": bool(prefs.get("google_drive_enabled", False)),
         "google_drive_folder": prefs.get("google_drive_folder") or "Mimo Memory Palace",
+        "llm_provider": prefs.get("llm_provider") or "auto",
+        "llm_model": prefs.get("llm_model") or "",
     }
 
 
@@ -184,6 +188,10 @@ def update_user_basics(
         prefs["google_drive_enabled"] = payload.google_drive_enabled
     if payload.google_drive_folder is not None:
         prefs["google_drive_folder"] = payload.google_drive_folder.strip() or "Mimo Memory Palace"
+    if payload.llm_provider is not None:
+        prefs["llm_provider"] = payload.llm_provider
+    if payload.llm_model is not None:
+        prefs["llm_model"] = payload.llm_model.strip()
     user.settings_json = prefs
     db.commit()
     db.refresh(user)

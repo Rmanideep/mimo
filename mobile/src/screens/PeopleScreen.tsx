@@ -118,6 +118,7 @@ function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null)
 
   const activeFacts = facts.filter((f) => {
     if (f.valid_until) return false;
+    if (!["stated", "extracted"].includes(f.epistemic_status)) return false;
     const v = f.object_value.replace(/_/g, " ").trim();
     const vl = v.toLowerCase();
     if (!vl || ["true", "false", "yes", "no", "self"].includes(vl)) return false;
@@ -129,23 +130,7 @@ function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null)
     return true;
   });
 
-  const formatHighlight = (f: FactItem): string => {
-    const p = f.predicate.toLowerCase();
-    const v = f.object_value.replace(/_/g, " ").trim();
-    const cap = v.charAt(0).toUpperCase() + v.slice(1);
-    if (p === "attempting_exam" || p === "current_goal") return `Preparing for ${v}`;
-    if (p === "works_for" || p === "works_at") return `Works at ${v}`;
-    if (p === "owns") return `Owns ${v}`;
-    if (p === "has_injury") return `Recovering from ${v.toLowerCase()}`;
-    if (p === "had_relationship_with") return `Dated ${v}`;
-    if (p === "has_relationship_with") return cap;
-    if (p === "residence_location") return `Staying at ${v}`;
-    if (p === "origin_location" || p === "hometown") return `From ${v}`;
-    if (p === "location" || p === "current_location") return `In ${v}`;
-    return cap;
-  };
-
-  // Strict rule: show a meaningful recent event/status/role (never random physical/personality traits).
+  // A card shows a recorded detail only. It does not turn that detail into a new sentence.
   const traitOrFillerPreds = new Set([
     "personality_trait",
     "has_trait",
@@ -192,7 +177,13 @@ function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null)
     meaningfulFacts[0];
 
   const highlightFact = latestSourceFact ?? fallbackFact;
-  const topTrait: string | null = highlightFact ? formatHighlight(highlightFact) : null;
+  const statedHighlight =
+    highlightFact && ["stated", "extracted"].includes(highlightFact.epistemic_status)
+      ? highlightFact
+      : null;
+  const topTrait: string | null = statedHighlight
+    ? statedHighlight.object_value.replace(/_/g, " ").trim()
+    : null;
 
   return { goodPct, neutralPct, badPct, fillPct, dominantColor, softBg, borderTint, topTrait };
 }
@@ -303,9 +294,11 @@ function AnimatedPersonCard({
         )}
         <View style={[styles.personInfo, { zIndex: 1 }]}>
           <Text style={styles.personName}>{person.canonical_name}</Text>
-          <Text style={styles.personMeta} numberOfLines={1}>
-            {aura.topTrait || (person.is_named ? "Getting to know them" : "Unnamed connection")}
-          </Text>
+          {aura.topTrait ? (
+            <Text style={styles.personMeta} numberOfLines={1}>
+              {aura.topTrait}
+            </Text>
+          ) : null}
         </View>
       </Pressable>
     </Animated.View>
@@ -913,6 +906,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           const seenVals = new Set<string>();
           const cleanFacts = selected.facts.filter((f, idx, arr) => {
             if (f.valid_until) return false;
+            if (!["stated", "extracted"].includes(f.epistemic_status)) return false;
             const predLow = f.predicate.toLowerCase();
             if (
               /(?:_cost|_fee|_fees|_price|_budget|_amount)$/.test(predLow) ||
@@ -994,7 +988,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                   </View>
                 )
               ) : !hasCurated ? (
-                <Text style={styles.legendText}>Getting to know their personality over time.</Text>
+                <Text style={styles.legendText}>No details recorded yet.</Text>
               ) : (
                 <View style={{ gap: 12 }}>
                   {personalityFacts.length > 0 ? (
@@ -1146,10 +1140,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                   const toLabel = r.to_entity_name === "SELF" ? (userName || "You") : r.to_entity_name;
                   const isOutgoing = r.from_entity_id === selected.entity.id;
                   const otherLabel = isOutgoing ? toLabel : fromLabel;
-                  let badgeLabel = r.relation_type.replace(/_/g, " ");
-                  if (isOutgoing && /^(father|mother|parent)$/i.test(badgeLabel.trim())) {
-                    badgeLabel = "child";
-                  }
+                  const badgeLabel = r.relation_type.replace(/_/g, " ");
                   return (
                     <View
                       key={r.id}

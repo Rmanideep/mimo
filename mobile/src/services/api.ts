@@ -373,6 +373,8 @@ export async function updateUserBasics(
     storage_location?: string;
     google_drive_enabled?: boolean;
     google_drive_folder?: string;
+    llm_provider?: string;
+    llm_model?: string;
   }
 ): Promise<{
   display_name?: string | null;
@@ -382,6 +384,8 @@ export async function updateUserBasics(
   storage_location?: string | null;
   google_drive_enabled?: boolean;
   google_drive_folder?: string | null;
+  llm_provider?: string | null;
+  llm_model?: string | null;
 }> {
   const res = await fetch(`${serverUrl}/api/v1/auth/me?user_id=${encodeURIComponent(userId)}`, {
     method: "PATCH",
@@ -400,6 +404,8 @@ export async function updateUserBasics(
     storage_location?: string | null;
     google_drive_enabled?: boolean;
     google_drive_folder?: string | null;
+    llm_provider?: string | null;
+    llm_model?: string | null;
   };
 }
 

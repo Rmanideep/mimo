@@ -53,6 +53,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
   const [editDriveFolder, setEditDriveFolder] = useState(
     session.googleDriveFolder ?? "Mimo Memory Palace"
   );
+  const [editModel, setEditModel] = useState(session.llmProvider || "auto");
 
   const loadData = async () => {
     const url = await getServerUrl();
@@ -91,6 +92,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
       storageLocation: editStorageLoc.trim() || null,
       googleDriveEnabled: editDriveEnabled,
       googleDriveFolder: editDriveFolder.trim() || "Mimo Memory Palace",
+      llmProvider: editModel,
     };
 
     if (!session.isOffline) {
@@ -102,6 +104,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
           storage_location: editStorageLoc.trim() || undefined,
           google_drive_enabled: editDriveEnabled,
           google_drive_folder: editDriveFolder.trim() || undefined,
+          llm_provider: editModel,
         });
         nextSession = {
           ...nextSession,
@@ -112,6 +115,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
           storageLocation: res.storage_location ?? nextSession.storageLocation,
           googleDriveEnabled: res.google_drive_enabled ?? nextSession.googleDriveEnabled,
           googleDriveFolder: res.google_drive_folder ?? nextSession.googleDriveFolder,
+          llmProvider: res.llm_provider ?? nextSession.llmProvider,
         };
       } catch (err) {
         Alert.alert("Profile Update", err instanceof Error ? err.message : "Could not save to server.");
@@ -234,6 +238,25 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
             placeholder="2001-05-14"
             placeholderTextColor={theme.colors.textMuted}
           />
+
+          <Text style={[styles.sectionKicker, { marginTop: 4 }]}>MODEL</Text>
+          <View style={styles.genderRow}>
+            {[
+              ["auto", "Auto"],
+              ["ollama", "On this Mac"],
+              ["gemini", "Gemini"],
+            ].map(([value, label]) => (
+              <Pressable
+                key={value}
+                style={[styles.genderChip, editModel === value && styles.genderChipActive]}
+                onPress={() => setEditModel(value)}
+              >
+                <Text style={[styles.genderText, editModel === value && styles.genderTextActive]}>
+                  {label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
 
           <Text style={[styles.sectionKicker, { marginTop: 4 }]}>STORAGE & GOOGLE DRIVE</Text>
           <TextInput

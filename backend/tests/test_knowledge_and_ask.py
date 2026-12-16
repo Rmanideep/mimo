@@ -224,7 +224,6 @@ def test_deterministic_consolidation_acquaintances_habits_and_evolution(client: 
             "facts": [
                 {"subject": "SELF", "predicate": "habit", "object_value": "Morning walk", "epistemic_status": "stated", "confidence": 0.9},
                 {"subject": "Rahul", "predicate": "mentioned", "object_value": "Yes", "epistemic_status": "stated", "confidence": 0.9},
-                {"subject": "SELF", "predicate": "career_ambition", "object_value": "Software engineer", "epistemic_status": "stated", "confidence": 0.9},
             ],
             "relationships": [],
             "events": [],
@@ -248,9 +247,10 @@ def test_deterministic_consolidation_acquaintances_habits_and_evolution(client: 
             "content_text": "Wants to build own company.",
             "knowledge_domain": "self",
             "entities": [],
-            "facts": [
-                {"subject": "SELF", "predicate": "career_ambition", "object_value": "Build my own company", "epistemic_status": "stated", "confidence": 0.95},
-            ],
+                "facts": [
+                    {"subject": "SELF", "predicate": "career_ambition", "object_value": "Software engineer", "epistemic_status": "stated", "confidence": 0.9},
+                    {"subject": "SELF", "predicate": "career_ambition", "object_value": "Build my own company", "epistemic_status": "stated", "confidence": 0.95},
+                ],
             "relationships": [],
             "events": [],
         }]
@@ -954,7 +954,7 @@ def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestCl
     apparao_ent = next(e for e in client.get("/api/v1/entities", params={"entity_type": "person"}).json() if e["canonical_name"] == "Apparao")
     detail = client.get(f"/api/v1/entities/{apparao_ent['id']}").json()
     fact_vals = {(f["predicate"], f["object_value"]) for f in detail["facts"]}
-    assert ("hometown", "Vizag") in fact_vals
+    assert ("hometown", "Vizag") not in fact_vals
     assert ("has_son", "Rohit") in fact_vals
     assert ("son_education_cost", "around 8 lakhs") not in fact_vals
 
@@ -1213,8 +1213,8 @@ def test_rename_person_updates_reminders_sources_and_facts(client: TestClient):
     assert all("Manindra" not in r["title"] for r in rems)
 
     mem = client.get(f"/api/v1/memories/{s1}").json()
-    assert "Manendra" in mem["raw_text"]
-    assert "Manindra" not in mem["raw_text"]
+    assert mem["raw_text"] == "Remind me to call Manindra tomorrow."
+    assert "Manindra" in (upd.json().get("aliases") or [])
 
     self_detail = client.get(f"/api/v1/entities/{manindra['id']}").json()
     assert any("Manendra" in f["object_value"] for f in self_detail["facts"])
@@ -1223,7 +1223,7 @@ def test_rename_person_updates_reminders_sources_and_facts(client: TestClient):
 def test_bitemporal_relationship_evolution_supersedes_lower_tier(client: TestClient):
     s1 = client.post(
         "/api/v1/memories/text",
-        json={"client_id": "rel-1", "raw_text": "Met Vikram today.", "recorded_at": "2026-01-10T10:00:00Z"},
+        json={"client_id": "rel-1", "raw_text": "Vikram is an acquaintance.", "recorded_at": "2026-01-10T10:00:00Z"},
     ).json()["id"]
     s2 = client.post(
         "/api/v1/memories/text",
@@ -1271,7 +1271,7 @@ def test_relative_reminder_due_at_and_semantic_fact_fusion(client: TestClient):
         "/api/v1/memories/text",
         json={
             "client_id": "rem-rel-1",
-            "raw_text": "Remind me to submit assignment by tomorrow 6 pm.",
+            "raw_text": "Remind me to submit assignment by tomorrow 6 pm. Mani owns a tiffin shop and runs a breakfast stall.",
             "recorded_at": "2026-12-16T10:00:00Z",
         },
     ).json()["id"]
@@ -1338,6 +1338,51 @@ def test_year_corridor_finds_a_memory_that_never_names_the_year(client: TestClie
     assert any(step["wing"] == "time" and step["label"] == "2014" for step in body["palace_route"])
 
 
+def test_last_year_uses_a_later_note_that_names_it(client: TestClient):
+    """A 2026 note that says 'last year' is evidence about 2025, not a reason to invent a year."""
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "guitar-later",
+            "raw_text": "I want to learn guitar. Last year a friend gifted me a guitar.",
+            "recorded_at": "2026-12-16T18:00:00Z",
+        },
+    )
+    captured: dict[str, list[str]] = {}
+
+    def fake_synth(question: str, evidence: list[str], history=None) -> str:
+        captured["blocks"] = evidence
+        return "A friend gifted you a guitar last year. You did not name the friend."
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_synth),
+    ):
+        res = client.post("/api/v1/ask", json={"question": "what happened last year?"})
+
+    assert res.status_code == 200
+    assert res.json()["status"] == "answered"
+    assert any("gifted me a guitar" in block for block in captured["blocks"])
+    assert "I want to learn guitar" not in "\n".join(captured["blocks"])
+
+
+def test_unknown_person_is_not_filled_in_from_other_people(client: TestClient):
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-only",
+            "raw_text": "My best friend is Jathin.",
+            "recorded_at": "2026-12-15T10:00:00Z",
+        },
+    )
+    res = client.post("/api/v1/ask", json={"question": "Who is Priya?"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "not_found"
+    assert "Jathin" not in body["answer"]
+    assert "Priya" not in body["answer"] or "couldn't find" in body["answer"].lower()
+
+
 def test_grounding_lock_rejects_a_year_the_record_does_not_contain(client: TestClient):
     client.post(
         "/api/v1/memories/text",
@@ -1360,3 +1405,46 @@ def test_grounding_lock_rejects_a_year_the_record_does_not_contain(client: TestC
     assert "1999" not in answer
     assert "Priya" not in answer
     assert "bicycle" in answer.lower()
+
+
+def test_ungrounded_fact_is_not_written_into_the_graph(client: TestClient):
+    """A model claim that the source never said must not become a fact."""
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "coffee-only",
+            "raw_text": "I had coffee with Rahul.",
+            "recorded_at": "2026-08-01T10:00:00Z",
+        },
+    ).json()["id"]
+    ext = {
+        "memory_units": [{
+            "content_text": "I had coffee with Rahul.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Rahul", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Rahul", "predicate": "works_at", "object_value": "quantum laboratory", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "SELF", "predicate": "had", "object_value": "coffee", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [
+                {"from": "SELF", "to": "Priya", "relation_type": "friend", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=ext),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    assert all(person["canonical_name"] != "Priya" for person in people)
+    rahul = next(person for person in people if person["canonical_name"] == "Rahul")
+    detail = client.get(f"/api/v1/entities/{rahul['id']}").json()
+    assert all("quantum" not in fact["object_value"].lower() for fact in detail["facts"])
+    self_people = client.get("/api/v1/entities", params={"include_self": True}).json()
+    self_ent = next(person for person in self_people if person["is_self"])
+    self_detail = client.get(f"/api/v1/entities/{self_ent['id']}").json()
+    assert any(fact["object_value"].lower() == "coffee" for fact in self_detail["facts"])

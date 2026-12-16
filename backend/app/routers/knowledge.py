@@ -10,7 +10,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import fts_upsert_unit, get_db
+from app.database import get_db
 from app.deps import get_current_user_id
 from app.models import (
     Correction,
@@ -95,11 +95,6 @@ def update_entity(
         entity.canonical_name = new_name
         if old_name and new_name != old_name:
             pattern = re.compile(rf"\b{re.escape(old_name)}\b", re.IGNORECASE)
-            for unit in db.scalars(select(MemoryUnit).where(MemoryUnit.user_id == user_id)).all():
-                if pattern.search(unit.content_text):
-                    unit.content_text = pattern.sub(new_name, unit.content_text)
-                    unit.embedding = None
-                    fts_upsert_unit(db, unit.id, user_id, unit.content_text)
             for fact in db.scalars(select(Fact).where(Fact.user_id == user_id)).all():
                 if pattern.search(fact.object_value):
                     fact.object_value = pattern.sub(new_name, fact.object_value)
@@ -114,13 +109,10 @@ def update_entity(
                     interp.title = pattern.sub(new_name, interp.title)
                 if pattern.search(interp.summary):
                     interp.summary = pattern.sub(new_name, interp.summary)
-            for src in db.scalars(select(Source).where(Source.user_id == user_id, Source.deleted_at.is_(None))).all():
-                if src.title and pattern.search(src.title):
-                    src.title = pattern.sub(new_name, src.title)
-                if src.raw_text and pattern.search(src.raw_text):
-                    src.raw_text = pattern.sub(new_name, src.raw_text)
-                if src.transcript_text and pattern.search(src.transcript_text):
-                    src.transcript_text = pattern.sub(new_name, src.transcript_text)
+            aliases = list(entity.aliases or [])
+            if old_name.lower() not in {a.lower() for a in aliases}:
+                aliases.append(old_name)
+                entity.aliases = aliases
     if payload.aliases is not None:
         cleaned_aliases = [a.strip() for a in payload.aliases if a.strip() and a.strip().lower() != entity.canonical_name.lower()]
         entity.aliases = list(dict.fromkeys(cleaned_aliases))
@@ -306,7 +298,7 @@ def get_entity_detail(
         select(Fact)
         .where(
             Fact.user_id == user_id,
-            Fact.epistemic_status != "retracted",
+            Fact.epistemic_status.in_(("stated", "extracted")),
             or_(Fact.subject_entity_id == entity_id, Fact.object_entity_id == entity_id),
         )
         .order_by(Fact.valid_from.asc())
@@ -316,6 +308,7 @@ def get_entity_detail(
         select(Relationship).where(
             Relationship.user_id == user_id,
             Relationship.valid_until.is_(None),
+            Relationship.epistemic_status.in_(("stated", "extracted")),
             or_(Relationship.from_entity_id == entity_id, Relationship.to_entity_id == entity_id),
         )
     ).all()
@@ -544,7 +537,25 @@ def delete_fact(
     fact = db.get(Fact, fact_id)
     if not fact or fact.user_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fact not found")
-    db.delete(fact)
+    previous = {
+        "predicate": fact.predicate,
+        "object_value": fact.object_value,
+        "epistemic_status": fact.epistemic_status,
+    }
+    fact.epistemic_status = "retracted"
+    if fact.valid_until is None:
+        fact.valid_until = datetime.now(timezone.utc)
+    db.add(
+        Correction(
+            id=str(uuid4()),
+            user_id=user_id,
+            target_table="facts",
+            target_id=fact.id,
+            previous_value=previous,
+            new_value={"epistemic_status": "retracted"},
+            reason="Deleted by user",
+        )
+    )
     db.commit()
 
 
@@ -558,7 +569,21 @@ def delete_relationship(
     rel = db.get(Relationship, rel_id)
     if not rel or rel.user_id != user_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Relationship not found")
-    db.delete(rel)
+    previous_status = rel.epistemic_status
+    rel.epistemic_status = "retracted"
+    if rel.valid_until is None:
+        rel.valid_until = datetime.now(timezone.utc)
+    db.add(
+        Correction(
+            id=str(uuid4()),
+            user_id=user_id,
+            target_table="relationships",
+            target_id=rel.id,
+            previous_value={"relation_type": rel.relation_type, "epistemic_status": previous_status},
+            new_value={"epistemic_status": "retracted"},
+            reason="Deleted by user",
+        )
+    )
     db.commit()
 
 
@@ -730,7 +755,7 @@ def get_self_profile(
             .where(
                 Fact.user_id == uid,
                 Fact.subject_entity_id == self_ent.id,
-                Fact.epistemic_status != "retracted",
+                Fact.epistemic_status.in_(("stated", "extracted")),
             )
             .order_by(Fact.valid_from.desc())
         ).all()
