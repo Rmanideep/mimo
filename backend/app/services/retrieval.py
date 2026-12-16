@@ -457,6 +457,17 @@ def _on_topic_blocks(
     return kept
 
 
+def _places_sentence(names: list[str]) -> str:
+    """One line for where you have been. Days stay out until someone asks when."""
+    if not names:
+        return "I don't have a place recorded yet."
+    if len(names) == 1:
+        return f"You've been to {names[0]}."
+    if len(names) == 2:
+        return f"You've been to {names[0]} and {names[1]}."
+    return f"You've been to {', '.join(names[:-1])}, and {names[-1]}."
+
+
 def _speak_record(evidence_blocks: list[str]) -> str:
     """Turn retrieved lines into a short answer without graph syntax."""
     lines: list[str] = []
@@ -1220,11 +1231,16 @@ def answer_question(
                 seen_place_keys.add(clean.lower())
                 place_names.append(clean)
         if place_names:
-            place_list = ", ".join(place_names)
-            evidence_blocks.insert(
-                0,
-                f"[directory:places] Total places visited (from capture locations): {len(place_names)}. Places: {place_list}.",
+            return AskResponse(
+                answer=_places_sentence(place_names),
+                status="answered",
+                citations=[],
             )
+        return AskResponse(
+            answer="I don't have a place recorded yet.",
+            status="not_found",
+            citations=[],
+        )
 
     # 2. Verified multi-source Interpretations
     interps = db.scalars(
