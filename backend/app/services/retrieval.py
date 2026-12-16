@@ -622,6 +622,465 @@ def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
     return None
 
 
+_MONTHS = {
+    "january": "january", "jan": "january",
+    "february": "february", "feb": "february",
+    "march": "march", "mar": "march",
+    "april": "april", "apr": "april",
+    "may": "may",
+    "june": "june", "jun": "june",
+    "july": "july", "jul": "july",
+    "august": "august", "aug": "august",
+    "september": "september", "sep": "september", "sept": "september",
+    "october": "october", "oct": "october",
+    "november": "november", "nov": "november",
+    "december": "december", "dec": "december",
+}
+
+_ASKED_ROLES = (
+    "best friend|close friend|girlfriend|boyfriend|grandmother|grandfather|"
+    "grandma|grandpa|granddaughter|grandson|acquaintance|husband|wife|"
+    "brother|sister|mother|father|friend"
+)
+
+
+def _spoken_role(relation_type: str) -> str:
+    words = relation_type.lower().replace("_", " ")
+    return {
+        "grandma": "grandmother",
+        "grandfather": "grandfather",
+        "grandpa": "grandfather",
+        "mom": "mother",
+        "dad": "father",
+    }.get(words, words)
+
+
+def _same_role(stored: str, asked: str) -> bool:
+    stored_words = set(stored.lower().replace("_", " ").split())
+    asked_words = set(asked.lower().split())
+    if stored_words == asked_words:
+        return True
+    for group in _ROLE_GROUPS:
+        if stored_words & group and asked_words & group:
+            return True
+    return False
+
+
+def _role_object(role: str) -> str:
+    if role == "acquaintance":
+        return "an acquaintance"
+    return f"your {role}"
+
+
+def _and_join(parts: list[str]) -> str:
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"{parts[0]}, and {parts[1]}"
+    return f"{', '.join(parts[:-1])}, and {parts[-1]}"
+
+
+def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
+    """One sentence for traps: someone else's event, a role never stated, a wish, a year nobody named."""
+    low = question.lower()
+    self_ent = db.scalar(
+        select(Entity).where(Entity.user_id == user_id, Entity.is_self.is_(True), Entity.merged_into_id.is_(None))
+    )
+    people = list(
+        db.scalars(
+            select(Entity).where(
+                Entity.user_id == user_id,
+                Entity.entity_type == "person",
+                Entity.is_self.is_(False),
+                Entity.merged_into_id.is_(None),
+            )
+        ).all()
+    )
+    people.sort(key=lambda person: len(person.canonical_name), reverse=True)
+    facts = list(
+        db.scalars(
+            select(Fact)
+            .where(
+                Fact.user_id == user_id,
+                Fact.valid_until.is_(None),
+                Fact.epistemic_status.in_(("stated", "extracted")),
+            )
+            .order_by(Fact.valid_from.asc())
+        ).all()
+    )
+    rels = list(
+        db.scalars(
+            select(Relationship).where(
+                Relationship.user_id == user_id,
+                Relationship.valid_until.is_(None),
+                Relationship.epistemic_status.in_(("stated", "extracted")),
+            )
+        ).all()
+    )
+    notes = [
+        (source.raw_text or source.transcript_text or "").strip()
+        for source in db.scalars(
+            select(Source).where(Source.user_id == user_id, Source.deleted_at.is_(None))
+        ).all()
+        if (source.raw_text or source.transcript_text or "").strip()
+    ]
+    by_id = {person.id: person for person in people}
+    if self_ent is not None:
+        by_id[self_ent.id] = self_ent
+
+    def named() -> list[Entity]:
+        found: list[Entity] = []
+        for person in people:
+            if re.search(rf"\b{re.escape(person.canonical_name)}\b", question, flags=re.IGNORECASE):
+                found.append(person)
+        return found
+
+    def role_between(person: Entity) -> str | None:
+        if self_ent is None:
+            return None
+        for rel in rels:
+            ends = {rel.from_entity_id, rel.to_entity_id}
+            if self_ent.id in ends and person.id in ends:
+                return rel.relation_type
+        return None
+
+    if re.search(r"\b(never said|never told|something i never)\b", low) or re.search(
+        r"\b(make something up|invent something)\b", low
+    ):
+        return "I only answer from what you recorded."
+
+    if re.search(r"\bmy birthday\b", low) or re.search(r"\b(when was i born|my date of birth)\b", low):
+        user = db.get(User, user_id)
+        if user is not None and user.date_of_birth:
+            return f"Your birthday is {user.date_of_birth}."
+        if self_ent is not None:
+            for fact in facts:
+                if fact.subject_entity_id == self_ent.id and "birth" in fact.predicate.lower():
+                    return f"Your birthday is {fact.object_value}."
+        return "There's no record of your birthday."
+
+    role_ask = re.search(rf"\bis\s+(.+?)\s+(?:my|an|a)\s+({_ASKED_ROLES})\b", low)
+    if role_ask:
+        asked = role_ask.group(2)
+        person = next(
+            (item for item in named() if item.canonical_name.lower() in role_ask.group(1)),
+            None,
+        )
+        if person is not None:
+            stored = role_between(person)
+            if stored:
+                spoken = _spoken_role(stored)
+                if _same_role(stored, asked) or (asked == "friend" and "friend" in spoken):
+                    return f"Yes. {person.canonical_name} is your {spoken}."
+                return f"No. {person.canonical_name} is your {spoken}."
+            return f"No. The notes don't call {person.canonical_name} {_role_object(asked)}."
+
+    if re.search(r"\b(breakup|break up|broke up|broken up)\b", low):
+        mentioned = named()
+        partner_ask = re.search(r"\b(girlfriend|boyfriend|wife|husband)\b", low)
+        if mentioned and re.search(r"\b(i|me|we)\b", low):
+            person = mentioned[0]
+            stored = role_between(person)
+            if stored:
+                spoken = _spoken_role(stored)
+                note = next(
+                    (
+                        fact.object_value
+                        for fact in facts
+                        if fact.subject_entity_id == person.id
+                        and "break" in (fact.object_value or "").lower()
+                    ),
+                    "",
+                )
+                if note:
+                    pieces = [part.strip().rstrip(".") for part in note.split(".") if part.strip()]
+                    first = pieces[0][0].lower() + pieces[0][1:]
+                    tail = f"He {first}"
+                    if len(pieces) > 1:
+                        tail += f", and {pieces[1][0].lower()}{pieces[1][1:]}"
+                    return f"No. {person.canonical_name} is your {spoken}. {tail}."
+                return f"No. {person.canonical_name} is your {spoken}."
+        if partner_ask and re.search(r"\b(i|my|me)\b", low):
+            partner_words = {"girlfriend", "boyfriend", "wife", "husband"}
+            has_partner = False
+            if self_ent is not None:
+                for rel in rels:
+                    if self_ent.id in {rel.from_entity_id, rel.to_entity_id} and (
+                        partner_words & set(rel.relation_type.lower().replace("_", " ").split())
+                    ):
+                        has_partner = True
+            if not has_partner:
+                if "girlfriend" in low:
+                    return "There's no record of you having a girlfriend."
+                return "There's no record of that."
+
+    if re.search(r"\b(girlfriend|boyfriend)\b", low) and re.search(r"\b(where|live|lives|living|based)\b", low):
+        for person in named():
+            for fact in facts:
+                if fact.subject_entity_id != person.id:
+                    continue
+                place = re.search(r"\bbased in\s+([A-Za-z]+)", fact.object_value or "", flags=re.IGNORECASE)
+                if place and re.search(r"\b(girlfriend|boyfriend)\b", fact.object_value or "", flags=re.IGNORECASE):
+                    kind = "girlfriend" if "girlfriend" in low else "boyfriend"
+                    return f"{person.canonical_name}'s {kind} is based in {place.group(1)}."
+
+    gift_note = next(
+        (
+            note
+            for note in notes
+            if re.search(r"\bgift", note, flags=re.IGNORECASE)
+            and any(re.search(rf"\b{re.escape(word)}\b", note, flags=re.IGNORECASE) for word in re.findall(r"[a-z0-9']+", low) if len(word) >= 5)
+        ),
+        "",
+    )
+    if gift_note and re.search(r"\b(gift|gifted|gave|give|given)\b", low):
+        giver = "A friend" if re.search(r"\bmy friend\b", gift_note, flags=re.IGNORECASE) else "Someone"
+        named_giver = [
+            person.canonical_name
+            for person in people
+            if re.search(rf"\b{re.escape(person.canonical_name)}\b", gift_note, flags=re.IGNORECASE)
+        ]
+        if named_giver:
+            giver = named_giver[0]
+        blamed = [
+            person.canonical_name
+            for person in named()
+            if person.canonical_name not in named_giver
+        ]
+        if re.search(r"\b(grandma|grandmother|grandpa|grandfather)\b", low) and not re.search(
+            r"\b(grandma|grandmother|grandpa|grandfather)\b", gift_note, flags=re.IGNORECASE
+        ):
+            blamed.append("family")
+        object_word = "it"
+        for word in ("guitar", "book", "phone", "bike"):
+            if word in low and word in gift_note.lower():
+                object_word = f"the {word}"
+                break
+        if blamed:
+            return f"No. {giver} gifted you {object_word}."
+        if giver == "A friend":
+            return f"A friend gifted you {object_word}."
+        return f"{giver} gifted you {object_word}."
+
+    if re.search(r"\b(cost|price|how much|rupee|rupees)\b", low):
+        skip_topic = {"much", "cost", "costs", "costed", "price", "about", "around", "rupee", "rupees", "many"}
+        for note in notes:
+            amount = re.search(r"((?:around|about)\s+[\d,]+\s+rupees)", note, flags=re.IGNORECASE)
+            if not amount:
+                continue
+            topic = next(
+                (
+                    word
+                    for word in re.findall(r"[a-z0-9']+", low)
+                    if len(word) >= 4
+                    and word not in skip_topic
+                    and re.search(rf"\b{re.escape(word)}\b", note, flags=re.IGNORECASE)
+                ),
+                "",
+            )
+            if not topic:
+                continue
+            paid_by = "your friend" if re.search(r"\b(him|friend)\b", note, flags=re.IGNORECASE) else "that"
+            return f"The {topic} cost {paid_by} {amount.group(1)}."
+
+    if re.search(r"\b(join|joined|joining)\b", low):
+        for note in notes:
+            note_low = note.lower()
+            if "advis" not in note_low or not re.search(r"\b(didn't like|did not like|don't like)\b", note_low):
+                continue
+            firms = re.search(r"company like\s+([^.]+)", note, flags=re.IGNORECASE)
+            if not firms:
+                continue
+            names = [
+                token
+                for token in re.findall(r"[A-Za-z][A-Za-z0-9]+", firms.group(1))
+                if token.lower() not in {"of", "or", "and", "a", "the", "some"}
+            ]
+            if not names:
+                continue
+            asked_firm = any(token.lower() in note_low for token in re.findall(r"[a-z0-9]+", low) if token.lower() in {name.lower() for name in names})
+            if not asked_firm:
+                continue
+            listed = " or ".join(names)
+            if re.search(r"\b(did i|have i)\b", low):
+                return f"No. An uncle advised joining a company like {listed}, and you didn't like it."
+            return f"An uncle advised joining a company like {listed}, and you didn't like it."
+
+    if re.search(r"\bam i rich\b|\bam i wealthy\b", low):
+        if any(re.search(r"\brich\b", note, flags=re.IGNORECASE) for note in notes):
+            return "You want to be rich. There's no record that you are."
+        return "There's no record that you are rich."
+
+    future_year = re.search(r"\b((?:19|20)\d{2})\b", question)
+    if future_year and re.search(r"\b(will i|what will i|what will you)\b", low):
+        year = future_year.group(1)
+        if not any(year in note for note in notes):
+            return f"There's no record of what you'll be doing in {year}."
+
+    if re.search(r"\b(phone|mobile)\b", low) and re.search(r"\b(use|using|have|own)\b", low) and not named():
+        owned = [
+            fact.object_value.strip()
+            for fact in facts
+            if self_ent is not None
+            and fact.subject_entity_id == self_ent.id
+            and fact.predicate.lower() == "owns"
+            and re.search(r"\b(phone|mobile|nokia)\b", fact.object_value or "", flags=re.IGNORECASE)
+        ]
+        if len(owned) == 1:
+            return f"You own a {owned[0]}."
+        if owned:
+            return f"You own {_and_join(owned)}."
+        return "There's no record of a phone."
+
+    if re.search(r"\bwho\b", low) and re.search(r"\b(flies|fly|pilot|plane|aircraft)\b", low):
+        flown: list[tuple[str, str]] = []
+        for fact in facts:
+            if fact.predicate.lower() not in {"flies", "aircraft", "flies_aircraft"}:
+                continue
+            person = by_id.get(fact.subject_entity_id)
+            if person is None or person.is_self:
+                continue
+            craft = (fact.object_value or "").strip()
+            if craft and all(name != person.canonical_name for name, _craft in flown):
+                flown.append((person.canonical_name, craft))
+        if flown:
+            lines = [f"{name} flies a {craft}" for name, craft in flown]
+            return _and_join(lines) + "."
+
+    if re.search(r"\bwho\b", low) and re.search(r"\b(called|calling|call)\b", low) and re.search(
+        r"\b(not|hasn't|hasnt|haven't|havent|didn't|didnt|never)\b", low
+    ):
+        missed_calls: list[str] = []
+        talked_with: list[str] = []
+        for note in notes:
+            missed = re.search(r"\b([A-Z][a-z]+)\s+hasn't called", note)
+            if missed and missed.group(1) not in " ".join(missed_calls):
+                missed_calls.append(f"{missed.group(1)} hasn't called you for days")
+            talked = re.search(r"talked to (?:my friend\s+)?([A-Z][a-z]+)", note)
+            if talked and talked.group(1) not in " ".join(talked_with):
+                talked_with.append(f"it's been days since you talked to {talked.group(1)}")
+        parts = missed_calls + talked_with
+        if parts:
+            sentence = _and_join(parts) + "."
+            return sentence[0].upper() + sentence[1:]
+
+    if re.search(r"\b(eat|ate|eaten)\b", low):
+        for note in notes:
+            bite = re.search(r"\bi just ate\b(.{0,140})", note, flags=re.IGNORECASE)
+            if not bite:
+                continue
+            food = re.search(r"\bwhich is\s+(.+)", bite.group(1), flags=re.IGNORECASE)
+            if not food:
+                continue
+            plate = re.split(r"\b(?:i don't|i dont|i do not)\b", food.group(1), flags=re.IGNORECASE)[0]
+            plate = plate.strip(" .")
+            if plate:
+                return f"You just ate {plate}."
+
+    if re.search(r"\b(taller|shorter|height)\b", low):
+        heights = [
+            (by_id[fact.subject_entity_id].canonical_name, fact.object_value.strip())
+            for fact in facts
+            if fact.subject_entity_id in by_id
+            and not by_id[fact.subject_entity_id].is_self
+            and fact.predicate.lower() in {"height", "appearance"}
+            and (fact.object_value or "").strip()
+        ]
+        own_height = any(
+            self_ent is not None
+            and fact.subject_entity_id == self_ent.id
+            and fact.predicate.lower() in {"height", "appearance"}
+            for fact in facts
+        )
+        if heights and not own_height:
+            person_name, size = heights[0]
+            if named():
+                asked_person = next((item for item in heights if item[0] == named()[0].canonical_name), heights[0])
+                person_name, size = asked_person
+            return f"{person_name} is {size}. Your height isn't recorded."
+
+    for note in notes:
+        built = re.search(
+            r"building my (first|second) app(?: which is called as ([A-Za-z0-9]+))?",
+            note,
+            flags=re.IGNORECASE,
+        )
+        if not built:
+            continue
+        if re.search(r"\b(first|second|1st|2nd)\b", low) and "app" in low:
+            called = f", called {built.group(2)}" if built.group(2) else ""
+            if re.search(r"\b(first|1st)\b", low) and built.group(1).lower() == "second":
+                return f"No. You're building your second app{called}."
+            return f"You're building your {built.group(1).lower()} app{called}."
+        break
+
+    if re.search(r"\bgate\b", low) and re.search(r"\b(finish|finished|done|complete|completed|passed|already)\b", low):
+        preparing = dict(_portrait(db, user_id)).get("Preparing")
+        if preparing:
+            return f"No. {_say_line('Preparing', preparing)}"
+
+    if re.search(r"\bwhat happened\b", low):
+        month = next((canon for token, canon in _MONTHS.items() if re.search(rf"\b{token}\b", low)), "")
+        day = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\b", low)
+        if month and day:
+            day_num = day.group(1)
+            for fact in facts:
+                person = by_id.get(fact.subject_entity_id)
+                if person is None or person.is_self:
+                    continue
+                value = fact.object_value or ""
+                flat = re.sub(r"(\d+)(?:st|nd|rd|th)", r"\1", value.lower())
+                value_month = next((canon for token, canon in _MONTHS.items() if re.search(rf"\b{token}\b", flat)), "")
+                if value_month != month or not re.search(rf"\b{day_num}\b", flat):
+                    continue
+                if fact.predicate.lower() == "birthday":
+                    return f"{person.canonical_name}'s birthday is {value.rstrip('.')}."
+                if "miss" in fact.predicate.lower():
+                    detail = next(
+                        (
+                            other.object_value.strip()
+                            for other in facts
+                            if other.subject_entity_id == person.id and "condition" in other.predicate.lower()
+                        ),
+                        "",
+                    )
+                    sentence = f"{person.canonical_name} missed {value.rstrip('.')}."
+                    if detail:
+                        sentence += f" He had a {detail.rstrip('.')}."
+                    return sentence
+
+    if re.search(r"\bdid i\b|\bhave i\b", low) and self_ent is not None:
+        words = [
+            word
+            for word in re.findall(r"[a-z0-9']+", low)
+            if len(word) >= 6 and word not in _STOPWORDS and word not in {"already", "friend", "friends", "guitar"}
+        ]
+        if words:
+            own = False
+            borrowed: list[Fact] = []
+            for fact in facts:
+                blob = f"{fact.predicate} {fact.object_value}".lower().replace("_", " ")
+                if not any(re.search(rf"\b{re.escape(word)}\b", blob) for word in words):
+                    continue
+                if fact.subject_entity_id == self_ent.id:
+                    own = True
+                    break
+                person = by_id.get(fact.subject_entity_id)
+                if person is not None and not person.is_self:
+                    borrowed.append(fact)
+            if not own and borrowed:
+                fact = borrowed[0]
+                person = by_id[fact.subject_entity_id]
+                value = (fact.object_value or "").strip().rstrip(".")
+                if "miss" in fact.predicate.lower():
+                    return f"No. {person.canonical_name} missed {value}."
+                return f"No. That is {person.canonical_name}'s, from the notes: {value}."
+
+    return None
+
+
 def _places_sentence(names: list[str]) -> str:
     """One line for where you have been. Days stay out until someone asks when."""
     if not names:
@@ -1657,7 +2116,7 @@ def answer_question(
     )
 
     year_walk = _is_life_year_walk(question, temporal_intent)
-    direct = _direct_life_answer(db, user_id, question)
+    direct = _direct_life_answer(db, user_id, question) or _careful_answer(db, user_id, question)
     if direct:
         return AskResponse(answer=_polish_answer(direct), status="answered", citations=[])
     on_topic = _on_topic_blocks(

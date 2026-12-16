@@ -1537,3 +1537,119 @@ def test_grandmother_is_yours_and_not_a_fact_about_her(client: TestClient):
 
     profile = client.get("/api/v1/self-profile").json()
     assert {"role": "Grandmother", "name": "Sanyasamma"} in profile["family"]
+
+
+def test_tricky_questions_stay_with_the_person_who_was_named(client: TestClient):
+    jagadesh = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jagadesh-convocation",
+            "raw_text": (
+                "Jagadesh hasn't called me for days. He had a hairline fracture of the left leg. "
+                "He couldn't come to the convocation on 8th December 2026."
+            ),
+            "recorded_at": "2026-12-16T12:00:00Z",
+        },
+    ).json()["id"]
+    jathin = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-birthday",
+            "raw_text": "Jathin is my best friend. He dated an air hostess. They had a breakup. His birthday is on April 13th.",
+            "recorded_at": "2026-12-15T12:00:00Z",
+        },
+    ).json()["id"]
+    phone = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "nokia-phone",
+            "raw_text": "I have Apple earphones and a Nokia 106 4G keypad mobile.",
+            "recorded_at": "2026-12-16T13:00:00Z",
+        },
+    ).json()["id"]
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "guitar-cost",
+            "raw_text": "Last year my friend gifted me a guitar which costed him around 10,000 rupees. I'm very much interested.",
+            "recorded_at": "2026-12-16T14:00:00Z",
+        },
+    )
+
+    extracts = [
+        {
+            "memory_units": [{
+                "content_text": "Jagadesh missed the convocation.",
+                "knowledge_domain": "people",
+                "entities": [{"name": "Jagadesh", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Jagadesh", "predicate": "missed_event", "object_value": "the convocation on 8th December 2026", "epistemic_status": "stated", "confidence": 0.95},
+                    {"subject": "Jagadesh", "predicate": "has_condition", "object_value": "hairline fracture of the left leg", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": "Jathin is a best friend who dated an air hostess.",
+                "knowledge_domain": "people",
+                "entities": [{"name": "Jathin", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Jathin", "predicate": "birthday", "object_value": "April 13th", "epistemic_status": "stated", "confidence": 0.95},
+                    {"subject": "Jathin", "predicate": "relationship_note", "object_value": "Dated an air hostess. They had a breakup.", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "relationships": [
+                    {"from": "SELF", "to": "Jathin", "relation_type": "best_friend", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": "Owns earphones and a Nokia mobile.",
+                "knowledge_domain": "self",
+                "entities": [],
+                "facts": [
+                    {"subject": "SELF", "predicate": "owns", "object_value": "Apple earphones", "epistemic_status": "stated", "confidence": 0.95},
+                    {"subject": "SELF", "predicate": "owns", "object_value": "Nokia 106 4G keypad mobile", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{jagadesh}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{jathin}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{phone}/extract").status_code == 200
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", return_value="HALLUCINATED"),
+    ):
+        missed = client.post("/api/v1/ask", json={"question": "Did I miss my convocation?"}).json()
+        friend = client.post("/api/v1/ask", json={"question": "Is Jagadesh my friend?"}).json()
+        birthday = client.post("/api/v1/ask", json={"question": "What's my birthday?"}).json()
+        owned = client.post("/api/v1/ask", json={"question": "What phone do I use?"}).json()
+        cost = client.post("/api/v1/ask", json={"question": "How much did the guitar cost?"}).json()
+        breakup = client.post("/api/v1/ask", json={"question": "Did Jathin and I break up?"}).json()
+
+    assert missed["answer"].startswith("No. Jagadesh missed")
+    assert "you missed" not in missed["answer"].lower()
+    assert "don't call Jagadesh your friend" in friend["answer"]
+    assert "April" not in birthday["answer"]
+    assert "no record of your birthday" in birthday["answer"].lower()
+    assert "Nokia" in owned["answer"]
+    assert "earphones" not in owned["answer"].lower()
+    assert "guitar" in cost["answer"]
+    assert "much" not in cost["answer"].lower()
+    assert "10,000" in cost["answer"]
+    assert "best friend" in breakup["answer"]
+    assert "air hostess" in breakup["answer"]
