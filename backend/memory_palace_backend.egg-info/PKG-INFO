@@ -1,0 +1,17 @@
+Metadata-Version: 2.4
+Name: memory-palace-backend
+Version: 0.1.0
+Summary: Memory Palace personal memory archive backend
+Requires-Python: >=3.11
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.30.0
+Requires-Dist: sqlalchemy>=2.0.35
+Requires-Dist: pydantic-settings>=2.5.0
+Requires-Dist: python-multipart>=0.0.12
+Requires-Dist: psycopg[binary]>=3.2.0
+Requires-Dist: pgvector>=0.3.5
+Provides-Extra: dev
+Requires-Dist: pytest>=8.3.0; extra == "dev"
+Requires-Dist: httpx>=0.27.0; extra == "dev"
+Provides-Extra: whisper
+Requires-Dist: faster-whisper>=1.0.3; extra == "whisper"

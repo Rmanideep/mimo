@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: memory_palace_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: memory_palace
+      POSTGRES_PASSWORD: memory_palace_dev
+      POSTGRES_DB: memory_palace
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:

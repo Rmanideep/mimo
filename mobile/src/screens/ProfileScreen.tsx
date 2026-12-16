@@ -1,0 +1,480 @@
+import React, { useEffect, useState } from "react";
+import { Alert, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import * as FileSystem from "expo-file-system";
+
+import {
+  AuthSession,
+  getServerUrl,
+  saveAuthSession,
+} from "../db/localQueue";
+import {
+  exportPortableArchive,
+  fetchReminders,
+  updateReminderStatus,
+  updateUserBasics,
+} from "../services/api";
+import { syncWithServer } from "../services/sync";
+import { theme } from "../theme";
+import { ReminderItem } from "../types";
+
+interface Props {
+  session: AuthSession;
+  onSessionUpdated: (next: AuthSession) => void;
+  onSynced: () => void;
+  onSignOut: () => void;
+}
+
+const GENDERS = ["Male", "Female", "Non-binary", "Prefer not to say"] as const;
+
+function computeAge(dobStr?: string | null): number | null {
+  if (!dobStr || !/^\d{4}-\d{2}-\d{2}$/.test(dobStr.trim())) return null;
+  const dob = new Date(dobStr.trim());
+  if (Number.isNaN(dob.getTime())) return null;
+  const now = new Date();
+  let age = now.getFullYear() - dob.getFullYear();
+  const m = now.getMonth() - dob.getMonth();
+  if (m < 0 || (m === 0 && now.getDate() < dob.getDate())) age -= 1;
+  return age >= 0 && age < 130 ? age : null;
+}
+
+export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }: Props) {
+  const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [showPrefs, setShowPrefs] = useState(false);
+
+  // Edit Profile fields inside Settings drawer
+  const [editName, setEditName] = useState(session.displayName ?? "");
+  const [editGender, setEditGender] = useState(session.gender ?? "");
+  const [editDob, setEditDob] = useState(session.dateOfBirth ?? "");
+  const [editStorageLoc, setEditStorageLoc] = useState(
+    session.storageLocation ??
+    (Platform.OS === "web" ? "Local Browser Vault" : FileSystem.documentDirectory || "App Sandbox Vault")
+  );
+  const [editDriveEnabled, setEditDriveEnabled] = useState(Boolean(session.googleDriveEnabled));
+  const [editDriveFolder, setEditDriveFolder] = useState(
+    session.googleDriveFolder ?? "Mimo Memory Palace"
+  );
+
+  const loadData = async () => {
+    const url = await getServerUrl();
+    try {
+      const remList = await fetchReminders(url);
+      setReminders(remList);
+    } catch {
+      // Quietly keep empty state if offline
+    }
+  };
+
+  const handleCompleteReminder = async (id: string) => {
+    setReminders((prev) => prev.filter((r) => r.id !== id));
+    try {
+      const url = await getServerUrl();
+      await updateReminderStatus(url, id, "done");
+    } catch {
+      // Offline
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, []);
+
+  const handleSaveProfile = async () => {
+    const cleanedUrl = await getServerUrl();
+
+    const computedAge = computeAge(editDob);
+    let nextSession: AuthSession = {
+      ...session,
+      displayName: editName.trim() || null,
+      gender: editGender || null,
+      dateOfBirth: editDob.trim() || null,
+      age: computedAge,
+      storageLocation: editStorageLoc.trim() || null,
+      googleDriveEnabled: editDriveEnabled,
+      googleDriveFolder: editDriveFolder.trim() || "Mimo Memory Palace",
+    };
+
+    if (!session.isOffline) {
+      try {
+        const res = await updateUserBasics(cleanedUrl, session.userId, {
+          display_name: editName.trim() || undefined,
+          gender: editGender || undefined,
+          date_of_birth: editDob.trim() || undefined,
+          storage_location: editStorageLoc.trim() || undefined,
+          google_drive_enabled: editDriveEnabled,
+          google_drive_folder: editDriveFolder.trim() || undefined,
+        });
+        nextSession = {
+          ...nextSession,
+          displayName: res.display_name ?? nextSession.displayName,
+          gender: res.gender ?? nextSession.gender,
+          dateOfBirth: res.date_of_birth ?? nextSession.dateOfBirth,
+          age: res.age ?? computedAge,
+          storageLocation: res.storage_location ?? nextSession.storageLocation,
+          googleDriveEnabled: res.google_drive_enabled ?? nextSession.googleDriveEnabled,
+          googleDriveFolder: res.google_drive_folder ?? nextSession.googleDriveFolder,
+        };
+      } catch (err) {
+        Alert.alert("Profile Update", err instanceof Error ? err.message : "Could not save to server.");
+      }
+    }
+
+    await saveAuthSession(nextSession);
+    onSessionUpdated(nextSession);
+    await syncWithServer();
+    await loadData();
+    onSynced();
+    setShowPrefs(false);
+  };
+
+  const handleExportBackup = async () => {
+    try {
+      const url = await getServerUrl();
+      const archive = await exportPortableArchive(url);
+      const jsonStr = JSON.stringify(archive, null, 2);
+      const fileName = `mimo-backup-${new Date().toISOString().slice(0, 10)}.json`;
+
+      if (Platform.OS === "web" && typeof document !== "undefined") {
+        const blob = new Blob([jsonStr], { type: "application/json" });
+        const href = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = href;
+        a.download = fileName;
+        a.click();
+        URL.revokeObjectURL(href);
+        return;
+      }
+
+      if (FileSystem.documentDirectory) {
+        const outUri = `${FileSystem.documentDirectory}${fileName}`;
+        await FileSystem.writeAsStringAsync(outUri, jsonStr);
+        Alert.alert("Backup Saved", `Saved to ${outUri}`);
+      }
+    } catch (err) {
+      Alert.alert("Backup", err instanceof Error ? err.message : "Could not export archive.");
+    }
+  };
+
+  const displayTitle = session.displayName || session.identifier;
+  const initial = displayTitle.slice(0, 1).toUpperCase();
+  const providerLabel =
+    session.channel === "apple" ? "Apple ID" : session.channel === "gmail" ? "Google" : "Mobile";
+  const liveAge = computeAge(editDob) ?? session.age ?? null;
+  const subtitleParts = [
+    providerLabel,
+    session.age ? `${session.age} yrs` : null,
+    session.gender || null,
+  ].filter(Boolean);
+
+  return (
+    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      {/* Top Bar: Editorial Title + Settings Gear */}
+      <View style={styles.topRow}>
+        <Text style={styles.headlineMuted}>
+          Your <Text style={styles.headlineBold}>Profile.</Text>
+        </Text>
+        <Pressable
+          style={[styles.gearBtn, showPrefs && styles.gearBtnActive]}
+          onPress={() => setShowPrefs((v) => !v)}
+        >
+          <Text style={[styles.gearGlyph, showPrefs && { color: "#FFFFFF" }]}>⚙</Text>
+        </Pressable>
+      </View>
+
+      {/* Compact Identity Pill */}
+      <View style={styles.identityCard}>
+        <View style={styles.avatar}>
+          <Text style={styles.avatarText}>{initial}</Text>
+        </View>
+        <View style={{ flex: 1, gap: 2 }}>
+          <Text style={styles.accountId} numberOfLines={1}>
+            {displayTitle}
+          </Text>
+          <Text style={styles.accountSub}>{subtitleParts.join(" · ")}</Text>
+        </View>
+        <Pressable style={styles.signOutPill} onPress={onSignOut}>
+          <Text style={styles.signOutText}>Sign out</Text>
+        </Pressable>
+      </View>
+
+      {/* Settings & Edit Profile Drawer */}
+      {showPrefs ? (
+        <View style={styles.card}>
+          <Text style={styles.sectionKicker}>EDIT PROFILE</Text>
+
+          <TextInput
+            style={styles.input}
+            value={editName}
+            onChangeText={setEditName}
+            placeholder="Your name"
+            placeholderTextColor={theme.colors.textMuted}
+          />
+
+          <View style={styles.genderRow}>
+            {GENDERS.map((g) => (
+              <Pressable
+                key={g}
+                style={[styles.genderChip, editGender === g && styles.genderChipActive]}
+                onPress={() => setEditGender(g)}
+              >
+                <Text style={[styles.genderText, editGender === g && styles.genderTextActive]}>
+                  {g}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+
+          <View style={styles.dobRow}>
+            <Text style={styles.prefLabel}>Date of Birth (YYYY-MM-DD)</Text>
+            {liveAge !== null ? <Text style={styles.ageBadge}>Age {liveAge}</Text> : null}
+          </View>
+          <TextInput
+            style={styles.input}
+            value={editDob}
+            onChangeText={setEditDob}
+            placeholder="2001-05-14"
+            placeholderTextColor={theme.colors.textMuted}
+          />
+
+          <Text style={[styles.sectionKicker, { marginTop: 4 }]}>STORAGE & GOOGLE DRIVE</Text>
+          <TextInput
+            style={styles.input}
+            value={editStorageLoc}
+            onChangeText={setEditStorageLoc}
+            placeholder="Device storage location"
+            placeholderTextColor={theme.colors.textMuted}
+          />
+          <View style={styles.dobRow}>
+            <Text style={styles.prefLabel}>Google Drive Backups</Text>
+            <Switch value={editDriveEnabled} onValueChange={setEditDriveEnabled} />
+          </View>
+          {editDriveEnabled ? (
+            <TextInput
+              style={styles.input}
+              value={editDriveFolder}
+              onChangeText={setEditDriveFolder}
+              placeholder="Mimo Memory Palace"
+              placeholderTextColor={theme.colors.textMuted}
+            />
+          ) : null}
+
+          <Pressable style={styles.saveBtn} onPress={handleSaveProfile}>
+            <Text style={styles.saveBtnText}>Save Profile</Text>
+          </Pressable>
+          <Pressable style={styles.exportBtn} onPress={handleExportBackup}>
+            <Text style={styles.exportBtnText}>Download Backup (.json)</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Reminders */}
+      <View style={styles.card}>
+        <Text style={styles.sectionKicker}>
+          REMINDERS{reminders.length > 0 ? ` (${reminders.length})` : ""}
+        </Text>
+        {reminders.length === 0 ? (
+          <Text style={styles.quietText}>
+            Say "Remind me to..." in any voice note or text and it will appear here.
+          </Text>
+        ) : (
+          reminders.map((r) => (
+            <View key={r.id} style={styles.reminderRow}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={styles.growthValue}>{r.title}</Text>
+                {r.raw_time_phrase ? (
+                  <Text style={styles.growthLabel}>{r.raw_time_phrase}</Text>
+                ) : null}
+              </View>
+              <Pressable style={styles.donePill} onPress={() => handleCompleteReminder(r.id)}>
+                <Text style={styles.donePillText}>Done</Text>
+              </Pressable>
+            </View>
+          ))
+        )}
+      </View>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: theme.colors.background },
+  content: { paddingHorizontal: 24, paddingTop: 18, paddingBottom: 28, gap: 14 },
+  topRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  headlineMuted: {
+    ...theme.type.h1,
+    fontFamily: theme.fonts.sans,
+    fontWeight: "400",
+    color: theme.colors.textMuted,
+  },
+  headlineBold: { fontWeight: "700", color: theme.colors.textPrimary },
+  gearBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    ...theme.glassPill,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  gearBtnActive: { backgroundColor: theme.colors.textPrimary, borderColor: theme.colors.textPrimary },
+  gearGlyph: { fontSize: 16, color: theme.colors.textSecondary },
+  identityCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    ...theme.glassCard,
+    borderRadius: 22,
+    padding: 14,
+  },
+  avatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: theme.colors.accentSoft,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  avatarText: { fontSize: 18, fontWeight: "700", fontFamily: theme.fonts.serif, color: theme.colors.accentSage },
+  accountId: { fontSize: 14, fontWeight: "600", color: theme.colors.textPrimary },
+  accountSub: { fontSize: 12, color: theme.colors.textMuted },
+  signOutPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: theme.radius.pill,
+    backgroundColor: theme.colors.surfaceMuted,
+  },
+  signOutText: { fontSize: 12, fontWeight: "600", color: theme.colors.textSecondary },
+  exportBtn: {
+    backgroundColor: theme.colors.surfaceMuted,
+    borderRadius: theme.radius.pill,
+    paddingVertical: 11,
+    alignItems: "center",
+  },
+  exportBtnText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: "600" },
+  reminderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.border,
+    paddingTop: 8,
+  },
+  donePill: {
+    backgroundColor: theme.colors.accentSoft,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: theme.radius.pill,
+  },
+  donePillText: { fontSize: 12, fontWeight: "700", color: theme.colors.accentSage },
+  card: {
+    ...theme.glassCard,
+    borderRadius: 24,
+    padding: 16,
+    gap: 10,
+  },
+  sectionKicker: {
+    fontSize: 10,
+    fontWeight: "700",
+    letterSpacing: 1.4,
+    color: theme.colors.textMuted,
+  },
+  genderRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  genderChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: theme.radius.pill,
+    backgroundColor: theme.colors.background,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+  },
+  genderChipActive: { backgroundColor: theme.colors.textPrimary, borderColor: theme.colors.textPrimary },
+  genderText: { fontSize: 11, fontWeight: "600", color: theme.colors.textSecondary },
+  genderTextActive: { color: "#FFFFFF" },
+  dobRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  ageBadge: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: theme.colors.accentSage,
+    backgroundColor: theme.colors.accentSoft,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: theme.radius.pill,
+  },
+  quietText: {
+    fontSize: 14,
+    fontStyle: "italic",
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textMuted,
+    lineHeight: 20,
+  },
+  quietSmall: {
+    fontSize: 12,
+    fontStyle: "italic",
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textMuted,
+  },
+  growthItem: { flexDirection: "row", gap: 10 },
+  growthDotCol: { alignItems: "center", width: 12, paddingTop: 5 },
+  growthDot: { width: 8, height: 8, borderRadius: 4 },
+  growthLine: { flex: 1, width: 1, backgroundColor: theme.colors.border, marginTop: 4 },
+  growthLabel: { fontSize: 11, fontWeight: "600", color: theme.colors.textMuted, textTransform: "uppercase" },
+  growthValue: { fontSize: 15, fontFamily: theme.fonts.serif, color: theme.colors.textPrimary, lineHeight: 21 },
+  twoColRow: { flexDirection: "row", gap: 10 },
+  halfCard: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 20,
+    padding: 14,
+    gap: 8,
+  },
+  chipWrap: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  likeChip: {
+    backgroundColor: "#FFFFFF",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: theme.radius.pill,
+  },
+  likeChipText: { fontSize: 12, fontWeight: "600", color: theme.colors.accentSage },
+  dislikeChip: {
+    backgroundColor: "#FFFFFF",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: theme.radius.pill,
+  },
+  dislikeChipText: { fontSize: 12, fontWeight: "600", color: theme.colors.danger },
+  ownChip: {
+    backgroundColor: theme.colors.background,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  ownChipTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.textPrimary },
+  ownChipMeta: { fontSize: 10, color: theme.colors.textMuted, textTransform: "uppercase" },
+  habitChip: {
+    backgroundColor: theme.colors.accentSoft,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: theme.radius.pill,
+  },
+  habitText: { fontSize: 13, fontWeight: "600", color: theme.colors.accentSage },
+  switchRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  prefLabel: { fontSize: 13, fontWeight: "600", color: theme.colors.textPrimary },
+  input: {
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: theme.radius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    fontSize: 13,
+    color: theme.colors.textPrimary,
+    backgroundColor: theme.colors.background,
+    ...theme.webNoOutline,
+  },
+  saveBtn: {
+    backgroundColor: theme.colors.textPrimary,
+    paddingVertical: 11,
+    borderRadius: theme.radius.pill,
+    alignItems: "center",
+  },
+  saveBtnText: { color: "#FFFFFF", fontSize: 13, fontWeight: "600" },
+});

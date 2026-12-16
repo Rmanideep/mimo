@@ -1,0 +1,35 @@
+"""Application configuration loaded from environment variables."""
+
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings for the Memory Palace backend."""
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    app_name: str = "Memory Palace"
+    database_url: str = "sqlite:///./memory_palace_dev.db"
+    vault_dir: Path = Path("./vault")
+    whisper_model: str = "large-v3-turbo"
+    whisper_device: str = "auto"
+    auto_transcribe: bool = True
+    keep_voice_audio: bool = False
+
+    # Local AI (Ollama) & optional Gemini configuration
+    llm_provider: str = "auto"  # "auto" (Gemini when GEMINI_API_KEY is set, else Ollama) | "gemini" | "ollama"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.8-flash"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen3.5:9b"
+    ollama_extract_model: str = "qwen3.5:4b"
+    ollama_embed_model: str = "nomic-embed-text"
+    auto_extract: bool = True
+
+    default_user_id: str = "00000000-0000-0000-0000-000000000001"
+    default_user_email: str = "founder@memorypalace.local"
+    auth_secret: str = "memory-palace-local-dev-secret"
+
+
+settings = Settings()
