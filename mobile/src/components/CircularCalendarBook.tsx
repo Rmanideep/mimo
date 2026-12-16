@@ -54,59 +54,177 @@ function playLockerTick(mode: "tick" | "flip" | "unlock") {
   }
 }
 
+const WHEEL_ITEM_H = 46;
+
 interface WheelProps {
   label: string;
-  prevValue: string;
-  currentValue: string;
-  nextValue: string;
-  onStep: (delta: number) => void;
+  items: string[];
+  selectedIndex: number;
+  onCommit: (index: number) => void;
+  onActiveChange?: (active: boolean) => void;
 }
 
-function CompactLockerWheel({ label, prevValue, currentValue, nextValue, onStep }: WheelProps) {
-  const accumDy = useRef(0);
-  const pulseAnim = useRef(new Animated.Value(1)).current;
+function SlidingWheel({ label, items, selectedIndex, onCommit, onActiveChange }: WheelProps) {
+  const initial = -selectedIndex * WHEEL_ITEM_H;
+  const scroll = useRef(new Animated.Value(initial)).current;
+  const live = useRef(initial);
+  const grant = useRef(initial);
+  const committed = useRef(selectedIndex);
+  const lastTick = useRef(selectedIndex);
+  const lastSound = useRef(0);
+  const itemsRef = useRef(items);
+  const onCommitRef = useRef(onCommit);
+  const onActiveRef = useRef(onActiveChange);
+  const selectedRef = useRef(selectedIndex);
+  const [preview, setPreview] = useState(selectedIndex);
 
-  const triggerTick = (delta: number) => {
-    pulseAnim.setValue(0.92);
-    Animated.spring(pulseAnim, {
-      toValue: 1,
-      friction: 6,
-      tension: 180,
+  itemsRef.current = items;
+  onCommitRef.current = onCommit;
+  onActiveRef.current = onActiveChange;
+  selectedRef.current = selectedIndex;
+
+  const settle = (index: number, velocity = 0) => {
+    const count = itemsRef.current.length;
+    if (count === 0) return;
+    const next = Math.max(0, Math.min(count - 1, index));
+    const target = -next * WHEEL_ITEM_H;
+    committed.current = next;
+    Animated.spring(scroll, {
+      toValue: target,
       useNativeDriver: true,
+      friction: 8,
+      tension: 72,
+      velocity,
     }).start();
-    onStep(delta);
+    if (next !== selectedRef.current) onCommitRef.current(next);
   };
+  const settleRef = useRef(settle);
+  settleRef.current = settle;
+
+  useEffect(() => {
+    const id = scroll.addListener(({ value }) => {
+      live.current = value;
+      const maxIndex = Math.max(0, itemsRef.current.length - 1);
+      const idx = Math.max(0, Math.min(maxIndex, Math.round(-value / WHEEL_ITEM_H)));
+      if (idx === lastTick.current) return;
+      lastTick.current = idx;
+      setPreview(idx);
+      const now = Date.now();
+      if (now - lastSound.current > 42) {
+        lastSound.current = now;
+        playLockerTick("tick");
+      }
+    });
+    return () => scroll.removeListener(id);
+  }, [scroll]);
+
+  useEffect(() => {
+    if (committed.current === selectedIndex) return;
+    committed.current = selectedIndex;
+    lastTick.current = selectedIndex;
+    setPreview(selectedIndex);
+    const target = -selectedIndex * WHEEL_ITEM_H;
+    live.current = target;
+    Animated.spring(scroll, {
+      toValue: target,
+      useNativeDriver: true,
+      friction: 8,
+      tension: 70,
+    }).start();
+  }, [scroll, selectedIndex]);
 
   const panResponder = useRef(
     PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponder: (_evt, g) => Math.abs(g.dy) > 8,
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onShouldBlockNativeResponder: () => true,
       onPanResponderGrant: () => {
-        accumDy.current = 0;
+        scroll.stopAnimation();
+        grant.current = live.current;
+        onActiveRef.current?.(true);
       },
       onPanResponderMove: (_evt, g) => {
-        const diff = g.dy - accumDy.current;
-        if (Math.abs(diff) >= 24) {
-          accumDy.current = g.dy;
-          triggerTick(diff > 0 ? -1 : 1);
+        const count = itemsRef.current.length;
+        const min = -Math.max(0, count - 1) * WHEEL_ITEM_H;
+        let next = grant.current + g.dy;
+        if (next > 0) next *= 0.32;
+        else if (next < min) next = min + (next - min) * 0.32;
+        scroll.setValue(next);
+      },
+      onPanResponderRelease: (evt, g) => {
+        const count = itemsRef.current.length;
+        if (count === 0) {
+          onActiveRef.current?.(false);
+          return;
         }
+        const flicked = Math.abs(g.dy) > 8 || Math.abs(g.vy) > 0.25;
+        if (!flicked) {
+          const y = evt.nativeEvent.locationY ?? WHEEL_ITEM_H;
+          const current = Math.round(-live.current / WHEEL_ITEM_H);
+          if (y < WHEEL_ITEM_H) settleRef.current(current - 1);
+          else if (y > WHEEL_ITEM_H * 2) settleRef.current(current + 1);
+          else settleRef.current(current);
+        } else {
+          const momentum = Math.max(-WHEEL_ITEM_H * 7, Math.min(WHEEL_ITEM_H * 7, g.vy * 130));
+          const index = Math.round(-(live.current + momentum) / WHEEL_ITEM_H);
+          settleRef.current(index, Math.max(-1600, Math.min(1600, g.vy * 1000)));
+        }
+        onActiveRef.current?.(false);
+      },
+      onPanResponderTerminate: () => {
+        const index = Math.round(-live.current / WHEEL_ITEM_H);
+        settleRef.current(index);
+        onActiveRef.current?.(false);
       },
     })
   ).current;
 
+  const safePreview = Math.max(0, Math.min(preview, Math.max(0, items.length - 1)));
+
   return (
     <View style={styles.wheelCol}>
       <Text style={styles.wheelLabel}>{label}</Text>
-      <View style={styles.wheelDrum} {...panResponder.panHandlers}>
-        <Pressable style={styles.wheelGhostBtn} onPress={() => triggerTick(-1)}>
-          <Text style={styles.wheelGhostText}>{prevValue}</Text>
-        </Pressable>
-        <Animated.View style={[styles.wheelActiveSlot, { transform: [{ scale: pulseAnim }] }]}>
-          <Text style={styles.wheelActiveText}>{currentValue}</Text>
+      <View
+        accessibilityLabel={`${label} wheel`}
+        accessibilityRole="adjustable"
+        style={styles.wheelDrum}
+        {...panResponder.panHandlers}
+      >
+        <View pointerEvents="none" style={styles.wheelActiveSlot} />
+        <Animated.View style={{ transform: [{ translateY: scroll }] }}>
+          <View style={styles.wheelSpacer}>
+            <Text style={styles.wheelEndMark}>—</Text>
+          </View>
+          {items.map((item, index) => {
+            const dist = Animated.add(scroll, index * WHEEL_ITEM_H);
+            const opacity = dist.interpolate({
+              inputRange: [-WHEEL_ITEM_H * 2, -WHEEL_ITEM_H, 0, WHEEL_ITEM_H, WHEEL_ITEM_H * 2],
+              outputRange: [0.08, 0.38, 1, 0.38, 0.08],
+              extrapolate: "clamp",
+            });
+            const scale = dist.interpolate({
+              inputRange: [-WHEEL_ITEM_H, 0, WHEEL_ITEM_H],
+              outputRange: [0.84, 1, 0.84],
+              extrapolate: "clamp",
+            });
+            return (
+              <View key={`${item}-${index}`} style={styles.wheelItem}>
+                <Animated.Text
+                  style={[
+                    index === safePreview ? styles.wheelActiveText : styles.wheelGhostText,
+                    { opacity, transform: [{ scale }] },
+                  ]}
+                >
+                  {item}
+                </Animated.Text>
+              </View>
+            );
+          })}
+          <View style={styles.wheelSpacer}>
+            <Text style={styles.wheelEndMark}>—</Text>
+          </View>
         </Animated.View>
-        <Pressable style={styles.wheelGhostBtn} onPress={() => triggerTick(1)}>
-          <Text style={styles.wheelGhostText}>{nextValue}</Text>
-        </Pressable>
       </View>
     </View>
   );
@@ -122,6 +240,7 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   const [month, setMonth] = useState(todayMonth);
   const [selectedDay, setSelectedDay] = useState(todayDay);
   const [viewPhase, setViewPhase] = useState<"dial" | "opening" | "open">("dial");
+  const [wheelActive, setWheelActive] = useState(false);
 
   const coverSwingAnim = useRef(new Animated.Value(0)).current;
   const pageLeaves = useRef([
@@ -211,28 +330,24 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
     }, 5000);
   };
 
-  const stepDay = (delta: number) => {
-    const next = Math.max(1, Math.min(maxAllowedDay, clampedDay + delta));
+  const selectDay = (index: number) => {
+    const next = index + 1;
     if (next === clampedDay) return;
-    playLockerTick("tick");
     setSelectedDay(next);
     scheduleAutoTurn();
   };
 
-  const stepMonth = (delta: number) => {
-    const next = Math.max(0, Math.min(maxAllowedMonth, month + delta));
-    if (next === month) return;
-    playLockerTick("tick");
-    setMonth(next);
-    const nextMaxDay = year === todayYear && next === todayMonth ? todayDay : daysInMonth(year, next);
+  const selectMonth = (index: number) => {
+    if (index === month) return;
+    setMonth(index);
+    const nextMaxDay = year === todayYear && index === todayMonth ? todayDay : daysInMonth(year, index);
     setSelectedDay((d) => Math.min(d, nextMaxDay));
     scheduleAutoTurn();
   };
 
-  const stepYear = (delta: number) => {
-    const next = Math.max(1980, Math.min(todayYear, year + delta));
+  const selectYear = (index: number) => {
+    const next = 1980 + index;
     if (next === year) return;
-    playLockerTick("tick");
     setYear(next);
     const nextMaxMonth = next === todayYear ? todayMonth : 11;
     const clampedM = Math.min(month, nextMaxMonth);
@@ -262,12 +377,15 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   };
 
   const dayMemories = memoriesByDay.get(clampedDay) ?? [];
-  const prevDayLabel = clampedDay > 1 ? String(clampedDay - 1).padStart(2, "0") : "—";
-  const nextDayLabel = clampedDay < maxAllowedDay ? String(clampedDay + 1).padStart(2, "0") : "—";
-  const prevMonth = month > 0 ? MONTHS_SHORT[month - 1] : "—";
-  const nextMonth = month < maxAllowedMonth ? MONTHS_SHORT[month + 1] : "—";
-  const prevYearLabel = year > 1980 ? String(year - 1) : "—";
-  const nextYearLabel = year < todayYear ? String(year + 1) : "—";
+  const dayItems = useMemo(
+    () => Array.from({ length: maxAllowedDay }, (_, index) => String(index + 1).padStart(2, "0")),
+    [maxAllowedDay]
+  );
+  const monthItems = useMemo(() => MONTHS_SHORT.slice(0, maxAllowedMonth + 1), [maxAllowedMonth]);
+  const yearItems = useMemo(
+    () => Array.from({ length: todayYear - 1980 + 1 }, (_, index) => String(1980 + index)),
+    [todayYear]
+  );
 
   if (viewPhase === "opening") {
     const coverRotate = coverSwingAnim.interpolate({
@@ -454,7 +572,11 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   }
 
   return (
-    <ScrollView contentContainerStyle={styles.wrapper} showsVerticalScrollIndicator={false}>
+    <ScrollView
+      contentContainerStyle={styles.wrapper}
+      showsVerticalScrollIndicator={false}
+      scrollEnabled={!wheelActive}
+    >
       {/* Hardcover Physical Book Preview */}
       <Pressable style={styles.hardcoverWrap} onPress={triggerCinematicPageTurn}>
         <View style={styles.hardcoverPagesEdge} />
@@ -475,26 +597,26 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
       {/* Compact Bank Locker Combination Bar */}
       <View style={styles.lockerPlate}>
         <View style={styles.wheelsRow}>
-          <CompactLockerWheel
+          <SlidingWheel
             label="DAY"
-            prevValue={prevDayLabel}
-            currentValue={String(clampedDay).padStart(2, "0")}
-            nextValue={nextDayLabel}
-            onStep={stepDay}
+            items={dayItems}
+            selectedIndex={clampedDay - 1}
+            onCommit={selectDay}
+            onActiveChange={setWheelActive}
           />
-          <CompactLockerWheel
+          <SlidingWheel
             label="MONTH"
-            prevValue={prevMonth}
-            currentValue={MONTHS_SHORT[month]}
-            nextValue={nextMonth}
-            onStep={stepMonth}
+            items={monthItems}
+            selectedIndex={month}
+            onCommit={selectMonth}
+            onActiveChange={setWheelActive}
           />
-          <CompactLockerWheel
+          <SlidingWheel
             label="YEAR"
-            prevValue={prevYearLabel}
-            currentValue={String(year)}
-            nextValue={nextYearLabel}
-            onStep={stepYear}
+            items={yearItems}
+            selectedIndex={year - 1980}
+            onCommit={selectYear}
+            onActiveChange={setWheelActive}
           />
         </View>
       </View>
@@ -601,30 +723,52 @@ const styles = StyleSheet.create({
     letterSpacing: 1.6,
   },
   wheelDrum: {
-    backgroundColor: "transparent",
-    paddingVertical: 2,
+    height: WHEEL_ITEM_H * 3,
     width: "100%",
-    alignItems: "center",
-    gap: 4,
+    overflow: "hidden",
+    position: "relative",
+    ...(Platform.OS === "web"
+      ? ({ cursor: "ns-resize", touchAction: "none", userSelect: "none" } as Record<string, string>)
+      : {}),
   },
-  wheelGhostBtn: { paddingVertical: 3, width: "100%", alignItems: "center" },
-  wheelGhostText: {
-    fontSize: 13,
+  wheelSpacer: {
+    height: WHEEL_ITEM_H,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  wheelEndMark: {
+    fontSize: 16,
     color: theme.colors.textMuted,
-    opacity: 0.6,
+    opacity: 0.45,
+  },
+  wheelItem: {
+    height: WHEEL_ITEM_H,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  wheelGhostText: {
+    fontSize: 15,
+    color: theme.colors.textMuted,
     fontVariant: ["tabular-nums"],
   },
   wheelActiveSlot: {
-    backgroundColor: theme.colors.background,
-    borderRadius: 12,
+    position: "absolute",
+    top: WHEEL_ITEM_H,
+    left: 2,
+    right: 2,
+    height: WHEEL_ITEM_H - 6,
+    marginTop: 3,
+    backgroundColor: theme.colors.surfaceSolid,
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: theme.colors.border,
-    paddingVertical: 8,
-    width: "100%",
-    alignItems: "center",
+    borderColor: "rgba(22, 23, 21, 0.08)",
+    shadowColor: "#161715",
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
   },
   wheelActiveText: {
-    fontSize: 18,
+    fontSize: 22,
     fontWeight: "600",
     fontFamily: theme.fonts.serif,
     color: theme.colors.textPrimary,
