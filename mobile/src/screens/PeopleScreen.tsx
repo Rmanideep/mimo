@@ -362,7 +362,7 @@ function groupRows(rows: DossierRow[]): { title: string; rows: DossierRow[] }[] 
 }
 
 function isFamilyRelation(relationType: string): boolean {
-  return /\b(family|grandma|grandmother|grandfather|grandpa|mother|father|mom|dad|brother|sister|son|daughter|sibling|spouse|wife|husband)\b/.test(
+  return /\b(family|grandma|grandmother|grandfather|grandpa|grandson|granddaughter|grandchild|mother|father|mom|dad|brother|sister|son|daughter|sibling|spouse|wife|husband)\b/.test(
     relationType.toLowerCase().replace(/_/g, " "),
   );
 }
@@ -371,6 +371,9 @@ function familyRole(relationType: string): string {
   const raw = relationType.toLowerCase().replace(/_/g, " ");
   if (/grandma|grandmother/.test(raw)) return "Grandmother";
   if (/grandpa|grandfather/.test(raw)) return "Grandfather";
+  if (/grandson/.test(raw)) return "Grandson";
+  if (/granddaughter/.test(raw)) return "Granddaughter";
+  if (/grandchild/.test(raw)) return "Grandchild";
   if (/\bmom\b|mother/.test(raw)) return "Mother";
   if (/\bdad\b|father/.test(raw)) return "Father";
   if (/brother/.test(raw)) return "Brother";
@@ -380,6 +383,33 @@ function familyRole(relationType: string): string {
   if (/wife/.test(raw)) return "Wife";
   if (/husband/.test(raw)) return "Husband";
   return raw.replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function inverseFamilyRole(relationType: string, gender?: string | null): string {
+  const raw = relationType.toLowerCase().replace(/_/g, " ");
+  const g = (gender || "").trim().toLowerCase();
+  const female = g === "female";
+  const unspecified = g === "" || g === "male";
+  if (/grandma|grandmother|grandpa|grandfather/.test(raw)) {
+    if (female) return "Granddaughter";
+    if (unspecified) return "Grandson";
+    return "Grandchild";
+  }
+  if (/\bmom\b|mother|\bdad\b|father/.test(raw)) {
+    if (female) return "Daughter";
+    if (unspecified) return "Son";
+    return "Child";
+  }
+  if (/brother|sister/.test(raw)) return female ? "Sister" : "Brother";
+  if (/wife/.test(raw)) return female ? "Wife" : "Husband";
+  if (/husband/.test(raw)) return female ? "Wife" : "Husband";
+  if (/\bson\b|daughter/.test(raw)) return "Parent";
+  return familyRole(relationType);
+}
+
+function roleOfPerson(rel: RelationshipItem, subjectId: string, gender?: string | null): string {
+  const namedId = rel.from_entity_id === subjectId ? rel.to_entity_id : rel.from_entity_id;
+  return namedId === rel.to_entity_id ? familyRole(rel.relation_type) : inverseFamilyRole(rel.relation_type, gender);
 }
 
 function groupedPeers(rels: RelationshipItem[], subjectId: string): { family: RelationshipItem[]; others: RelationshipItem[] } {
@@ -584,7 +614,7 @@ function classifyPossession(item: string, note: string): {
   return { icon: "✨", category: "Item", bg: "#F7F6F2", border: theme.colors.border };
 }
 
-export function PeopleScreen({ userName }: { userName?: string }) {
+export function PeopleScreen({ userName, userGender }: { userName?: string; userGender?: string | null }) {
   const [people, setPeople] = useState<EntityItem[]>([]);
   const [detailsMap, setDetailsMap] = useState<Record<string, EntityDetail>>({});
   const [selected, setSelected] = useState<EntityDetail | null>(null);
@@ -1128,7 +1158,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
               const other = rel.from_entity_id === selected.entity.id ? rel.to_entity_name : rel.from_entity_name;
               return (
                 <View key={rel.id} style={styles.dossierRow}>
-                  <Text style={styles.dossierLabel}>{familyRole(rel.relation_type)}</Text>
+                  <Text style={styles.dossierLabel}>{roleOfPerson(rel, selected.entity.id, userGender)}</Text>
                   <Text style={styles.dossierValue}>{other === "SELF" ? userName || "You" : other}</Text>
                 </View>
               );

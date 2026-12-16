@@ -192,7 +192,7 @@ export default function App() {
             onSelectMemory={(item) => setSelectedMemory(item)}
           />
         ) : activeTab === "people" ? (
-          <PeopleScreen userName={session.displayName || "Manideep"} />
+          <PeopleScreen userName={session.displayName || "Manideep"} userGender={session.gender} />
         ) : activeTab === "globe" ? (
           <GlobeScreen onOpenSourceId={openMemoryBySourceId} />
         ) : activeTab === "ask" ? (
