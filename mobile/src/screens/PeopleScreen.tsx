@@ -206,6 +206,7 @@ const ROW_LABELS: Record<string, string> = {
   has_birthdate: "Birthday",
   location: "Based in",
   current_location: "Based in",
+  state: "State",
   hometown: "From",
   origin_location: "From",
   staying_at: "Staying",
@@ -256,7 +257,7 @@ function composeDossier(
   });
 
   const relToYou = rels
-    .filter((rel) => rel.from_entity_name === "SELF" || rel.to_entity_name === "SELF")
+    .filter((rel) => (rel.from_entity_name === "SELF" || rel.to_entity_name === "SELF") && !isFamilyRelation(rel.relation_type))
     .map((rel) => rel.relation_type.replace(/_/g, " "))
     .sort((a, b) => {
       const rank = (label: string) =>
@@ -324,6 +325,105 @@ function composeDossier(
     }, []);
 
   return { identity: identity || null, note, traits, rows };
+}
+
+const ROW_SECTION: Record<string, string> = {
+  Now: "Right now",
+  Preparing: "Right now",
+  Work: "Right now",
+  Staying: "Right now",
+  Lately: "Right now",
+  Organization: "Work",
+  Aircraft: "Work",
+  Birthday: "Life",
+  From: "Life",
+  "Based in": "Life",
+  State: "Life",
+  "Visited from": "Life",
+  Age: "Life",
+  Appearance: "Life",
+  Background: "Life",
+  Health: "Life",
+  Missed: "Life",
+  Likes: "Likes",
+  Owns: "Owns",
+};
+
+function groupRows(rows: DossierRow[]): { title: string; rows: DossierRow[] }[] {
+  const order = ["Right now", "Work", "Life", "Likes", "Owns", "Details"];
+  const groups = new Map<string, DossierRow[]>();
+  for (const row of rows) {
+    const title = ROW_SECTION[row.label] ?? "Details";
+    const list = groups.get(title) ?? [];
+    list.push(row);
+    groups.set(title, list);
+  }
+  return order.filter((title) => groups.has(title)).map((title) => ({ title, rows: groups.get(title) ?? [] }));
+}
+
+function isFamilyRelation(relationType: string): boolean {
+  return /\b(family|grandma|grandmother|grandfather|grandpa|mother|father|mom|dad|brother|sister|son|daughter|sibling|spouse|wife|husband)\b/.test(
+    relationType.toLowerCase().replace(/_/g, " "),
+  );
+}
+
+function familyRole(relationType: string): string {
+  const raw = relationType.toLowerCase().replace(/_/g, " ");
+  if (/grandma|grandmother/.test(raw)) return "Grandmother";
+  if (/grandpa|grandfather/.test(raw)) return "Grandfather";
+  if (/\bmom\b|mother/.test(raw)) return "Mother";
+  if (/\bdad\b|father/.test(raw)) return "Father";
+  if (/brother/.test(raw)) return "Brother";
+  if (/sister/.test(raw)) return "Sister";
+  if (/\bson\b/.test(raw)) return "Son";
+  if (/daughter/.test(raw)) return "Daughter";
+  if (/wife/.test(raw)) return "Wife";
+  if (/husband/.test(raw)) return "Husband";
+  return raw.replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function groupedPeers(rels: RelationshipItem[], subjectId: string): { family: RelationshipItem[]; others: RelationshipItem[] } {
+  const rank = (relationType: string) => {
+    const label = relationType.toLowerCase();
+    if (label.includes("best")) return 6;
+    if (label.includes("close")) return 5;
+    if (isFamilyRelation(relationType)) return 4;
+    if (label.includes("friend")) return 3;
+    if (label.includes("colleague") || label.includes("coworker")) return 2;
+    return 1;
+  };
+  const byPeer = new Map<string, RelationshipItem>();
+  for (const rel of rels) {
+    if (/(will_|play|activity|invited|called|bought)/.test(rel.relation_type.toLowerCase())) continue;
+    const peerId = rel.from_entity_id === subjectId ? rel.to_entity_id : rel.from_entity_id;
+    const current = byPeer.get(peerId);
+    if (!current || rank(rel.relation_type) > rank(current.relation_type)) byPeer.set(peerId, rel);
+  }
+  const links = Array.from(byPeer.values()).filter((rel) => {
+    const other = rel.from_entity_id === subjectId ? rel.to_entity_name : rel.from_entity_name;
+    return !/^(uncle|random uncle|uncle's son)$/i.test(other.trim());
+  });
+  return {
+    family: links.filter((rel) => isFamilyRelation(rel.relation_type)),
+    others: links.filter((rel) => !isFamilyRelation(rel.relation_type)),
+  };
+}
+
+function ProfileSection({
+  title,
+  tone,
+  children,
+}: {
+  title: string;
+  tone?: "family";
+  children: React.ReactNode;
+}) {
+  return (
+    <View style={[styles.card, tone === "family" && { backgroundColor: "#F8F1EC", borderColor: "#E4CFC4" }]}>
+      <Text style={[styles.sectionLabel, tone === "family" && { color: "#8C4A3A" }]}>{title}</Text>
+      {children}
+    </View>
+  );
 }
 
 function AppleCardBackdrop({ aura, id }: { aura: AuraSummary; id: string }) {
@@ -778,26 +878,31 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           <Text style={styles.profileName}>{youTitle}</Text>
         </View>
 
-        <View style={styles.card}>
-          {family.length === 0 && portrait.length === 0 ? (
+        {family.length === 0 && portrait.length === 0 ? (
+          <View style={styles.card}>
             <Text style={styles.legendText}>Important details from your notes will show up here.</Text>
-          ) : (
-            <View>
-              {family.map((person) => (
-                <View key={`${person.role}-${person.name}`} style={styles.dossierRow}>
-                  <Text style={styles.dossierLabel}>{person.role}</Text>
-                  <Text style={styles.dossierValue}>{person.name}</Text>
-                </View>
-              ))}
-              {portrait.map((line) => (
-                <View key={`${line.label}-${line.value}`} style={styles.dossierRow}>
-                  <Text style={styles.dossierLabel}>{line.label}</Text>
-                  <Text style={styles.dossierValue}>{line.value}</Text>
-                </View>
-              ))}
-            </View>
-          )}
-        </View>
+          </View>
+        ) : null}
+        {family.length > 0 ? (
+          <ProfileSection title="Family" tone="family">
+            {family.map((person) => (
+              <View key={`${person.role}-${person.name}`} style={styles.dossierRow}>
+                <Text style={styles.dossierLabel}>{person.role}</Text>
+                <Text style={styles.dossierValue}>{person.name}</Text>
+              </View>
+            ))}
+          </ProfileSection>
+        ) : null}
+        {portrait.length > 0 ? (
+          <ProfileSection title="Right now">
+            {portrait.map((line) => (
+              <View key={`${line.label}-${line.value}`} style={styles.dossierRow}>
+                <Text style={styles.dossierLabel}>{line.label}</Text>
+                <Text style={styles.dossierValue}>{line.value}</Text>
+              </View>
+            ))}
+          </ProfileSection>
+        ) : null}
 
         <View style={{ flexDirection: "row", gap: 10 }}>
           <View style={[styles.card, { flex: 1, backgroundColor: "#F2F7F4", borderColor: "#D8E5DD" }]}>
@@ -881,6 +986,8 @@ export function PeopleScreen({ userName }: { userName?: string }) {
       selected.relationships,
       selected.entity.id,
     );
+    const links = groupedPeers(selected.relationships, selected.entity.id);
+    const sections = groupRows(dossier.rows);
     const activeVibe = (selected.entity.description || "").toLowerCase();
 
     return (
@@ -1015,6 +1122,20 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           </Pressable>
         </View>
 
+        {!editMode && links.family.length > 0 ? (
+          <ProfileSection title="Family" tone="family">
+            {links.family.map((rel) => {
+              const other = rel.from_entity_id === selected.entity.id ? rel.to_entity_name : rel.from_entity_name;
+              return (
+                <View key={rel.id} style={styles.dossierRow}>
+                  <Text style={styles.dossierLabel}>{familyRole(rel.relation_type)}</Text>
+                  <Text style={styles.dossierValue}>{other === "SELF" ? userName || "You" : other}</Text>
+                </View>
+              );
+            })}
+          </ProfileSection>
+        ) : null}
+
         {/* About Person (Grouped Personality, Role & Interests — tap in Edit mode to edit any raw fact) */}
         {(() => {
           const fmt = (s: string) => s.replace(/_/g, " ").trim();
@@ -1045,10 +1166,12 @@ export function PeopleScreen({ userName }: { userName?: string }) {
             return true;
           });
 
+          if (!editMode && !dossier.note && dossier.traits.length === 0) return null;
+
           return (
             <View style={styles.card}>
               <Text style={styles.sectionLabel}>
-                About {selected.entity.canonical_name}{editMode ? " (tap any detail to edit)" : ""}
+                {editMode ? `About ${selected.entity.canonical_name} (tap any detail to edit)` : "About"}
               </Text>
               {editMode ? (
                 cleanFacts.length === 0 ? (
@@ -1080,7 +1203,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                     })}
                   </View>
                 )
-              ) : !dossier.note && dossier.traits.length === 0 && dossier.rows.length === 0 ? (
+              ) : !dossier.note && dossier.traits.length === 0 ? (
                 <Text style={styles.legendText}>No details recorded yet.</Text>
               ) : (
                 <View style={{ gap: 12 }}>
@@ -1096,16 +1219,6 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                           ]}
                         >
                           <Text style={styles.traitPillText}>{trait}</Text>
-                        </View>
-                      ))}
-                    </View>
-                  ) : null}
-                  {dossier.rows.length > 0 ? (
-                    <View>
-                      {dossier.rows.map((row) => (
-                        <View key={`${row.label}-${row.value}`} style={styles.dossierRow}>
-                          <Text style={styles.dossierLabel}>{row.label}</Text>
-                          <Text style={styles.dossierValue}>{row.value}</Text>
                         </View>
                       ))}
                     </View>
@@ -1147,37 +1260,44 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           );
         })()}
 
-        {selected.relationships.length > 0 ? (
+        {!editMode
+          ? sections.map((group) => (
+              <ProfileSection key={group.title} title={group.title}>
+                {group.title === "Likes" ? (
+                  <View style={styles.pillWrap}>
+                    {group.rows.map((row) => (
+                      <View key={row.value} style={[styles.traitPill, { backgroundColor: aura.softBg, borderColor: aura.borderTint }]}>
+                        <Text style={styles.traitPillText}>{row.value}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : (
+                  group.rows.map((row) => (
+                    <View key={`${row.label}-${row.value}`} style={styles.dossierRow}>
+                      {group.title === "Owns" ? null : <Text style={styles.dossierLabel}>{row.label}</Text>}
+                      <Text style={styles.dossierValue}>{row.value}</Text>
+                    </View>
+                  ))
+                )}
+              </ProfileSection>
+            ))
+          : null}
+
+        {!editMode &&
+        links.family.length === 0 &&
+        !dossier.note &&
+        dossier.traits.length === 0 &&
+        sections.length === 0 ? (
+          <View style={styles.card}>
+            <Text style={styles.legendText}>No details recorded yet.</Text>
+          </View>
+        ) : null}
+
+        {links.others.length > 0 ? (
           <View style={styles.card}>
             <Text style={styles.sectionLabel}>Connections</Text>
             <View style={styles.pillWrap}>
-              {(() => {
-                const rankRel = (rt: string): number => {
-                  const l = rt.toLowerCase();
-                  if (l.includes("best")) return 6;
-                  if (l.includes("close")) return 5;
-                  if (l.includes("family") || l.includes("grand") || l.includes("brother") || l.includes("sister") || l.includes("mother") || l.includes("father") || l.includes("partner")) return 4;
-                  if (l.includes("friend")) return 3;
-                  if (l.includes("colleague") || l.includes("coworker")) return 2;
-                  return 1;
-                };
-                const byPeer = new Map<string, typeof selected.relationships[number]>();
-                for (const r of selected.relationships) {
-                  const rl = r.relation_type.toLowerCase();
-                  if (/(will_|play|activity|invited|called|bought)/.test(rl)) continue;
-                  const peerId =
-                    r.from_entity_id === selected.entity.id ? r.to_entity_id : r.from_entity_id;
-                  const cur = byPeer.get(peerId);
-                  if (!cur || rankRel(r.relation_type) > rankRel(cur.relation_type)) {
-                    byPeer.set(peerId, r);
-                  }
-                }
-                return Array.from(byPeer.values())
-                  .filter((r) => {
-                    const other = r.from_entity_id === selected.entity.id ? r.to_entity_name : r.from_entity_name;
-                    return !/^(uncle|random uncle|uncle's son)$/i.test(other.trim());
-                  })
-                  .map((r) => {
+              {links.others.map((r) => {
                   const fromLabel = r.from_entity_name === "SELF" ? (userName || "You") : r.from_entity_name;
                   const toLabel = r.to_entity_name === "SELF" ? (userName || "You") : r.to_entity_name;
                   const isOutgoing = r.from_entity_id === selected.entity.id;
@@ -1204,8 +1324,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                       ) : null}
                     </View>
                   );
-                });
-              })()}
+                })}
             </View>
           </View>
         ) : null}
