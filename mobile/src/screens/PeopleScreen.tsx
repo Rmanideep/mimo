@@ -210,6 +210,7 @@ const ROW_LABELS: Record<string, string> = {
   origin_location: "From",
   staying_at: "Staying",
   organization: "Organization",
+  employer: "Organization",
   works_at: "Organization",
   works_for: "Organization",
   flies: "Aircraft",
@@ -217,6 +218,7 @@ const ROW_LABELS: Record<string, string> = {
   operates_vehicle: "Aircraft",
   owns: "Owns",
   likes: "Likes",
+  interest: "Likes",
   has_condition: "Health",
   has_injury: "Health",
   missed_event: "Missed",
@@ -229,11 +231,12 @@ const ROW_LABELS: Record<string, string> = {
   age_group: "Age",
   physical_attribute: "Appearance",
   physical_trait: "Appearance",
+  height: "Appearance",
   recent_note: "Lately",
   visited_from: "Visited from",
 };
 
-const TRAIT_PREDS = new Set(["personality_trait", "has_trait", "trait", "personality"]);
+const TRAIT_PREDS = new Set(["personality_trait", "has_trait", "trait", "personality", "leadership_quality"]);
 const IDENTITY_PREDS = new Set(["occupation", "works_as", "profession", "rank", "role"]);
 
 function composeDossier(
@@ -295,7 +298,7 @@ function composeDossier(
   const rowOrder = Object.keys(ROW_LABELS);
   const rows = active
     .filter((fact) => !used.has(fact.id))
-    .filter((fact) => !["has_relationship_with", "had_relationship_with", "mentioned"].includes(fact.predicate.toLowerCase()))
+    .filter((fact) => !["has_relationship_with", "had_relationship_with", "mentioned", "relation", "role"].includes(fact.predicate.toLowerCase()))
     .map((fact) => ({
       fact,
       label: ROW_LABELS[fact.predicate.toLowerCase()] ?? fact.predicate.replace(/_/g, " "),

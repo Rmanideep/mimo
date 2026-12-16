@@ -26,7 +26,7 @@ from app.models import (
     Reminder,
     Source,
 )
-from app.services.profile_canon import family_lines, self_portrait_lines
+from app.services.profile_canon import family_lines, fully_supported, self_portrait_lines
 from app.schemas import (
     DisambiguationRead,
     DisambiguationResolveRequest,
@@ -765,6 +765,11 @@ def get_self_profile(
             if f.valid_until is not None:
                 continue
             pred = f.predicate.lower()
+            if pred in {"like", "likes", "dislike", "dislikes"} or pred.startswith(("dislikes_", "likes_")):
+                proof = db.get(Source, f.source_id)
+                record = (proof.raw_text or proof.transcript_text or "") if proof else ""
+                if not fully_supported(f.object_value, record):
+                    continue
             if pred in {"personality_trait", "has_trait", "trait", "personality", "character"}:
                 val = f.object_value.strip()
                 if val and val.lower() not in {p.lower() for p in personality}:

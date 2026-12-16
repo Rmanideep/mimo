@@ -1461,7 +1461,7 @@ def test_a_new_like_does_not_erase_the_earlier_ones(client: TestClient):
     ).json()["id"]
     second = client.post(
         "/api/v1/memories/text",
-        json={"client_id": "like-2", "raw_text": "I want to learn guitar.", "recorded_at": "2026-12-02T10:00:00Z"},
+        json={"client_id": "like-2", "raw_text": "I want to start learning guitar.", "recorded_at": "2026-12-02T10:00:00Z"},
     ).json()["id"]
     ext_1 = {
         "memory_units": [{
@@ -1476,7 +1476,7 @@ def test_a_new_like_does_not_erase_the_earlier_ones(client: TestClient):
     }
     ext_2 = {
         "memory_units": [{
-            "content_text": "I want to learn guitar.",
+            "content_text": "I want to start learning guitar.",
             "knowledge_domain": "self",
             "entities": [],
             "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "learning guitar", "epistemic_status": "stated", "confidence": 0.95}],

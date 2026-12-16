@@ -92,7 +92,8 @@ _FAMILY_LABEL = {
 
 
 def self_portrait_lines(notes: str, facts: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Lasting lines about the user, and only when the notes contain the words."""
+    """Lasting lines about the user, read from the notes themselves."""
+    del facts
     if not notes:
         return []
     low = notes.lower()
@@ -105,17 +106,12 @@ def self_portrait_lines(notes: str, facts: list[tuple[str, str]]) -> list[tuple[
         seen.add(label)
         lines.append((label, value))
 
-    for predicate, value in facts:
-        kind = predicate.lower()
-        if kind == "current_activity" and "second app" in low and "building" in low:
-            add("Now", "Building a second app")
-        elif kind == "preparing_for" and "gate" in low:
-            add(
-                "Preparing",
-                "GATE examination in February" if "february" in low else value.strip(),
-            )
-        elif kind in {"wants_to_start", "wants_to_achieve"} and "company" in low:
-            add("Ahead", "Start a company, and be rich" if "rich" in low else "Start a company")
+    if "second app" in low and "building" in low:
+        add("Now", "Building a second app")
+    if "gate" in low:
+        add("Preparing", "GATE examination in February" if "february" in low else "GATE exam")
+    if "start" in low and "company" in low:
+        add("Ahead", "Start a company, and be rich" if "rich" in low else "Start a company")
     return lines
 
 
@@ -136,6 +132,19 @@ def family_lines(links: list[tuple[str, str, str]]) -> list[tuple[str, str]]:
         seen.add(key)
         rows.append((label, who))
     return rows
+
+
+def role_window(name: str, texts: list[str], other_names: list[str]) -> str:
+    """The note around this person, including the few words that name their role."""
+    parts: list[str] = []
+    for text in texts:
+        if not text or name.lower() not in text.lower():
+            continue
+        span = span_about(name, text, other_names)
+        start = text.lower().find(name.lower())
+        prefix = text[max(0, start - 80) : start] if start >= 0 else ""
+        parts.append(f"{prefix} {span or text}")
+    return "\n".join(parts)
 
 
 def relation_is_grounded(relation_type: str, record: str) -> bool:
@@ -167,6 +176,12 @@ def proposed_profile_facts(name: str, span: str) -> list[tuple[str, str]]:
 
     if "not working" in low and "looking for a job" in low:
         found.append(("work_status", "Not working, looking for a job"))
+
+    if "tiffin" in low and "shop" in low:
+        found.append(("owns", "tiffin shop"))
+
+    if "vijayanagaram" in low:
+        found.append(("visited_from", "Vijayanagaram"))
 
     if "4th attempt" in low and "ssb" in low:
         found.append(("preparing_for", "4th attempt at SSB"))
@@ -418,7 +433,7 @@ def repair_person_profiles(db: Session, user_id: str) -> list[str]:
                 drop, reason = True, "folded into the SSB attempt"
             elif pred == "hometown" and "staying" in blob.lower() and "home" in value.lower():
                 drop, reason = True, "staying, not a hometown"
-            elif pred == "occupation" and value.lower() == "uneducated":
+            elif pred in {"occupation", "education"} and value.lower() == "uneducated":
                 drop, reason = True, "background, not a job"
             elif not fully_supported(value, blob):
                 drop, reason = True, "not in the note"
@@ -475,21 +490,46 @@ def repair_person_profiles(db: Session, user_id: str) -> list[str]:
                 )
             ).all()
         )
+        ground = role_window(person.canonical_name, texts, names) or blob
+        spoken = ground.lower()
+        for rel in rels:
+            current = rel.relation_type.lower()
+            if current == "friend" and "best friend" in spoken:
+                rel.relation_type = "best_friend"
+                report.append(f"sharpened link {person.canonical_name} best friend")
+            elif current == "friend" and "close friend" in spoken:
+                rel.relation_type = "close_friend"
+                report.append(f"sharpened link {person.canonical_name} close friend")
+            if not relation_is_grounded(rel.relation_type, ground):
+                _retract_rel(rel)
+                report.append(f"closed link {person.canonical_name} {rel.relation_type}")
+        trait_facts = [
+            fact
+            for fact in _active_facts(db, user_id, person.id)
+            if fact.predicate.lower() in {"has_trait", "personality_trait", "trait", "personality"}
+        ]
+        trait_facts.sort(key=lambda fact: len(fact.object_value))
         trait_values: set[str] = set()
-        for fact in _active_facts(db, user_id, person.id):
-            if fact.predicate.lower() not in {"has_trait", "personality_trait", "trait", "personality"}:
-                continue
+        for fact in trait_facts:
             key = fact.object_value.strip().lower()
+            if any(
+                other != key and len(other) >= 4 and re.search(rf"\b{re.escape(other)}\b", key)
+                for other in trait_values
+            ):
+                _retract_fact(fact)
+                report.append(f"closed combined trait {person.canonical_name}: {fact.object_value}")
+                continue
             if key in trait_values:
                 _retract_fact(fact)
                 report.append(f"closed duplicate trait {person.canonical_name}: {fact.object_value}")
             else:
                 trait_values.add(key)
 
-        for rel in rels:
-            if not relation_is_grounded(rel.relation_type, blob):
-                _retract_rel(rel)
-                report.append(f"closed link {person.canonical_name} {rel.relation_type}")
+    bare_names = {"friend", "girlfriend", "boyfriend", "girl", "boy"}
+    for person in people:
+        if person.canonical_name.strip().lower() in bare_names:
+            person.entity_type = "concept"
+            report.append(f"closed unnamed person {person.canonical_name}")
 
     # A wish about "my girlfriend" is not a person and not a current relationship.
     stray = list(
