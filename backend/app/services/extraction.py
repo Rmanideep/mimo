@@ -464,6 +464,32 @@ def _create_amem_links(
         )
 
 
+_SET_PREDICATES = {
+    "like",
+    "likes",
+    "dislike",
+    "dislikes",
+    "owns",
+    "own",
+    "possession",
+    "has_possession",
+    "has_trait",
+    "trait",
+    "personality_trait",
+    "personality",
+    "habit",
+    "routine",
+}
+
+
+def _is_set_predicate(predicate: str) -> bool:
+    """These can hold many values at once. A new one does not retire the others."""
+    pred = predicate.lower()
+    if pred in _SET_PREDICATES:
+        return True
+    return pred.startswith(("favorite_", "favourite_", "likes_", "dislikes_"))
+
+
 def _upsert_bitemporal_fact(
     db: Session,
     user_id: str,
@@ -515,17 +541,17 @@ def _upsert_bitemporal_fact(
 
     superseded_units: list[str] = []
     for old in active_facts:
-        if old.source_id == source_id and old.object_value.strip().lower() == object_value.strip().lower():
-            # Reinforce existing active fact from the same source instead of duplicating
+        if old.object_value.strip().lower() == object_value.strip().lower():
             old.confidence = max(old.confidence, confidence)
             if object_entity_id and not old.object_entity_id:
                 old.object_entity_id = object_entity_id
             return old, superseded_units
-        if old.object_value.strip().lower() != object_value.strip().lower():
-            if _ensure_utc(valid_from) >= _ensure_utc(old.valid_from):
-                old.valid_until = valid_from
-                if old.memory_unit_id:
-                    superseded_units.append(old.memory_unit_id)
+        if _is_set_predicate(predicate):
+            continue
+        if _ensure_utc(valid_from) >= _ensure_utc(old.valid_from):
+            old.valid_until = valid_from
+            if old.memory_unit_id:
+                superseded_units.append(old.memory_unit_id)
 
     fact = Fact(
         id=str(uuid4()),

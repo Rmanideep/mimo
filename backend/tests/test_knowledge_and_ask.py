@@ -1454,6 +1454,49 @@ def test_ungrounded_fact_is_not_written_into_the_graph(client: TestClient):
     assert any(fact["object_value"].lower() == "coffee" for fact in self_detail["facts"])
 
 
+def test_a_new_like_does_not_erase_the_earlier_ones(client: TestClient):
+    first = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "like-1", "raw_text": "I like cheese maggi.", "recorded_at": "2026-12-01T10:00:00Z"},
+    ).json()["id"]
+    second = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "like-2", "raw_text": "I want to learn guitar.", "recorded_at": "2026-12-02T10:00:00Z"},
+    ).json()["id"]
+    ext_1 = {
+        "memory_units": [{
+            "content_text": "I like cheese maggi.",
+            "knowledge_domain": "self",
+            "entities": [],
+            "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "cheese maggi", "epistemic_status": "stated", "confidence": 0.95}],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    ext_2 = {
+        "memory_units": [{
+            "content_text": "I want to learn guitar.",
+            "knowledge_domain": "self",
+            "entities": [],
+            "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "learning guitar", "epistemic_status": "stated", "confidence": 0.95}],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=[ext_1, ext_2]),
+    ):
+        assert client.post(f"/api/v1/memories/{first}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{second}/extract").status_code == 200
+
+    likes = client.get("/api/v1/self-profile").json()["likes"]
+    assert "cheese maggi" in likes
+    assert "learning guitar" in likes
+
+
 def test_grandmother_is_yours_and_not_a_fact_about_her(client: TestClient):
     source_id = client.post(
         "/api/v1/memories/text",

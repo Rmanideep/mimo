@@ -307,7 +307,18 @@ function composeDossier(
       const bi = rowOrder.indexOf(b.fact.predicate.toLowerCase());
       return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
     })
-    .map(({ label, value }) => ({ label, value }));
+    .map(({ label, value }) => ({ label, value }))
+    .reduce<DossierRow[]>((merged, row) => {
+      const existing = merged.find((item) => item.label === row.label);
+      if (existing) {
+        if (!existing.value.toLowerCase().includes(row.value.toLowerCase())) {
+          existing.value = `${existing.value} · ${row.value}`;
+        }
+        return merged;
+      }
+      merged.push(row);
+      return merged;
+    }, []);
 
   return { identity: identity || null, note, traits, rows };
 }
@@ -744,13 +755,6 @@ export function PeopleScreen({ userName }: { userName?: string }) {
     const family = selfProfile.family ?? [];
     const portrait = selfProfile.portrait ?? [];
     const youColor = family.length > 0 ? "#8C4A3A" : "#2F5E4E";
-    const extraLikes = selfProfile.likes.filter((like) => {
-      const written = like.toLowerCase();
-      return !portrait.some((line) => {
-        const value = line.value.toLowerCase();
-        return written.includes(value) || value.includes(written);
-      });
-    });
     return (
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
         <Pressable onPress={() => setViewingSelf(false)}>
@@ -772,7 +776,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
         </View>
 
         <View style={styles.card}>
-          {family.length === 0 && portrait.length === 0 && extraLikes.length === 0 && selfProfile.dislikes.length === 0 ? (
+          {family.length === 0 && portrait.length === 0 ? (
             <Text style={styles.legendText}>Important details from your notes will show up here.</Text>
           ) : (
             <View>
@@ -788,20 +792,39 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                   <Text style={styles.dossierValue}>{line.value}</Text>
                 </View>
               ))}
-              {extraLikes.map((like) => (
-                <View key={like} style={styles.dossierRow}>
-                  <Text style={styles.dossierLabel}>Likes</Text>
-                  <Text style={styles.dossierValue}>{like}</Text>
-                </View>
-              ))}
-              {selfProfile.dislikes.map((dislike) => (
-                <View key={dislike} style={styles.dossierRow}>
-                  <Text style={styles.dossierLabel}>Dislikes</Text>
-                  <Text style={styles.dossierValue}>{dislike}</Text>
-                </View>
-              ))}
             </View>
           )}
+        </View>
+
+        <View style={{ flexDirection: "row", gap: 10 }}>
+          <View style={[styles.card, { flex: 1, backgroundColor: "#F2F7F4", borderColor: "#D8E5DD" }]}>
+            <Text style={[styles.sectionLabel, { color: theme.colors.accentSage }]}>Likes</Text>
+            {selfProfile.likes.length === 0 ? (
+              <Text style={styles.legendText}>Nothing yet</Text>
+            ) : (
+              <View style={styles.pillWrap}>
+                {selfProfile.likes.map((like) => (
+                  <View key={like} style={[styles.traitPill, { backgroundColor: "#FFFFFF", borderColor: "#D8E5DD" }]}>
+                    <Text style={styles.traitPillText}>{like}</Text>
+                  </View>
+                ))}
+              </View>
+            )}
+          </View>
+          <View style={[styles.card, { flex: 1, backgroundColor: "#FAF2F2", borderColor: "#ECD9D9" }]}>
+            <Text style={[styles.sectionLabel, { color: theme.colors.danger }]}>Dislikes</Text>
+            {selfProfile.dislikes.length === 0 ? (
+              <Text style={styles.legendText}>Nothing yet</Text>
+            ) : (
+              <View style={styles.pillWrap}>
+                {selfProfile.dislikes.map((dislike) => (
+                  <View key={dislike} style={[styles.traitPill, { backgroundColor: "#FFFFFF", borderColor: "#ECD9D9" }]}>
+                    <Text style={styles.traitPillText}>{dislike}</Text>
+                  </View>
+                ))}
+              </View>
+            )}
+          </View>
         </View>
 
         <View style={styles.card}>

@@ -762,6 +762,8 @@ def get_self_profile(
         ).all()
 
         for f in self_facts:
+            if f.valid_until is not None:
+                continue
             pred = f.predicate.lower()
             if pred in {"personality_trait", "has_trait", "trait", "personality", "character"}:
                 val = f.object_value.strip()
@@ -783,9 +785,7 @@ def get_self_profile(
                     likes.append(f.object_value)
             elif pred in {"dislike", "dislikes"} or pred.startswith("dislikes_"):
                 val_low = f.object_value.strip().lower()
-                is_abstract = any(
-                    kw in val_low for kw in ("advice", "career", "motivation", "feeling", "attitude")
-                )
+                is_abstract = any(kw in val_low for kw in ("motivation", "feeling", "attitude"))
                 if not is_abstract and f.object_value not in dislikes:
                     dislikes.append(f.object_value)
             elif pred in {"habit", "routine"}:
@@ -839,6 +839,8 @@ def get_self_profile(
             select(Relationship).where(
                 Relationship.user_id == uid,
                 Relationship.from_entity_id == self_ent.id,
+                Relationship.valid_until.is_(None),
+                Relationship.epistemic_status.in_(("stated", "extracted")),
                 Relationship.relation_type.in_(["owns", "lent", "lent_to", "has", "bought"]),
             )
         ).all()

@@ -65,8 +65,8 @@ def test_your_profile_keeps_family_and_the_lasting_lines():
     )
     assert ("Now", "Building a second app") in portrait
     assert ("Preparing", "GATE examination in February") in portrait
-    assert ("Learning", "Guitar") in portrait
     assert ("Ahead", "Start a company, and be rich") in portrait
+    assert all(label != "Learning" for label, _value in portrait)
     assert all(label != "Lately" for label, _value in portrait)
     assert family_lines([("grandmother", "Sanyasamma", notes)]) == [("Grandmother", "Sanyasamma")]
     assert family_lines([("friend", "Jathin", "my best friend Jathin")]) == []

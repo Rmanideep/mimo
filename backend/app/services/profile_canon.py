@@ -107,7 +107,6 @@ def self_portrait_lines(notes: str, facts: list[tuple[str, str]]) -> list[tuple[
 
     for predicate, value in facts:
         kind = predicate.lower()
-        written = value.strip().lower()
         if kind == "current_activity" and "second app" in low and "building" in low:
             add("Now", "Building a second app")
         elif kind == "preparing_for" and "gate" in low:
@@ -115,8 +114,6 @@ def self_portrait_lines(notes: str, facts: list[tuple[str, str]]) -> list[tuple[
                 "Preparing",
                 "GATE examination in February" if "february" in low else value.strip(),
             )
-        elif kind == "likes" and "guitar" in written and "guitar" in low:
-            add("Learning", "Guitar")
         elif kind in {"wants_to_start", "wants_to_achieve"} and "company" in low:
             add("Ahead", "Start a company, and be rich" if "rich" in low else "Start a company")
     return lines
@@ -302,6 +299,67 @@ def _add_fact(
     )
 
 
+_SET_PREDICATES = {
+    "like",
+    "likes",
+    "dislike",
+    "dislikes",
+    "owns",
+    "own",
+    "possession",
+    "has_possession",
+    "has_trait",
+    "trait",
+    "personality_trait",
+    "personality",
+    "habit",
+    "routine",
+}
+
+
+def _is_set_predicate(predicate: str) -> bool:
+    pred = predicate.lower()
+    return pred in _SET_PREDICATES or pred.startswith(("favorite_", "favourite_", "likes_", "dislikes_"))
+
+
+def restore_collected_facts(db: Session, user_id: str) -> list[str]:
+    """A later like or possession used to retire the earlier ones. Put those back.
+
+    A collected fact leaves only when its note is deleted or that fact is corrected.
+    """
+    closed = list(
+        db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.valid_until.is_not(None),
+                Fact.epistemic_status.in_(("stated", "extracted")),
+            )
+        ).all()
+    )
+    report: list[str] = []
+    for fact in closed:
+        if not _is_set_predicate(fact.predicate):
+            continue
+        source = db.get(Source, fact.source_id)
+        if source is None or source.deleted_at is not None:
+            continue
+        already_open = db.scalar(
+            select(Fact.id).where(
+                Fact.user_id == user_id,
+                Fact.subject_entity_id == fact.subject_entity_id,
+                Fact.predicate == fact.predicate,
+                Fact.object_value == fact.object_value,
+                Fact.valid_until.is_(None),
+                Fact.epistemic_status.in_(("stated", "extracted")),
+            )
+        )
+        if already_open:
+            continue
+        fact.valid_until = None
+        report.append(f"restored {fact.predicate} = {fact.object_value}")
+    return report
+
+
 def repair_person_profiles(db: Session, user_id: str) -> list[str]:
     """Rebuild person profiles from the notes already in the archive.
 
@@ -309,6 +367,7 @@ def repair_person_profiles(db: Session, user_id: str) -> list[str]:
     not support are closed, and a missing important line is added only when
     the note contains it.
     """
+    report: list[str] = restore_collected_facts(db, user_id)
     people = list(
         db.scalars(
             select(Entity).where(
@@ -320,7 +379,6 @@ def repair_person_profiles(db: Session, user_id: str) -> list[str]:
         ).all()
     )
     names = [person.canonical_name for person in people]
-    report: list[str] = []
 
     for person in people:
         sources = _linked_sources(db, user_id, person.id)
