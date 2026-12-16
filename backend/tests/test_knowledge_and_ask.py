@@ -1653,3 +1653,51 @@ def test_tricky_questions_stay_with_the_person_who_was_named(client: TestClient)
     assert "10,000" in cost["answer"]
     assert "best friend" in breakup["answer"]
     assert "air hostess" in breakup["answer"]
+
+
+def test_a_new_note_uses_the_same_rules(client: TestClient):
+    """A person and a thing that were never special-cased still stay on the right side."""
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "riya-camera",
+            "raw_text": "Riya got a camera today. I want to be a photographer.",
+            "recorded_at": "2026-12-17T09:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Riya got a camera. The user wants to be a photographer.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Riya", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Riya", "predicate": "owns", "object_value": "a camera", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", return_value="HALLUCINATED"),
+    ):
+        got = client.post("/api/v1/ask", json={"question": "Did I get a camera?"}).json()
+        mine = client.post("/api/v1/ask", json={"question": "What camera do I use?"}).json()
+        sister = client.post("/api/v1/ask", json={"question": "Is Riya my sister?"}).json()
+        wish = client.post("/api/v1/ask", json={"question": "Am I a photographer?"}).json()
+
+    assert got["answer"].startswith("No. Riya has")
+    assert "you got" not in got["answer"].lower()
+    assert "Riya" in mine["answer"]
+    assert "no record of you having one" in mine["answer"].lower()
+    assert "don't call Riya your sister" in sister["answer"]
+    assert "photographer" in wish["answer"]
+    assert "want to be" in wish["answer"].lower()
+    assert "HALLUCINATED" not in got["answer"]

@@ -682,6 +682,45 @@ def _and_join(parts: list[str]) -> str:
     return f"{', '.join(parts[:-1])}, and {parts[-1]}"
 
 
+# Words that mean the same thing across a new note. The groups are meanings, not people's names.
+_WORD_GROUPS = (
+    {"phone", "mobile", "nokia"},
+    {"fly", "flies", "flying", "pilot", "plane", "aircraft", "jet"},
+    {"bike", "bicycle", "motorcycle", "enfield"},
+    {"laptop", "macbook", "computer"},
+    {"call", "called", "calling"},
+    {"book", "books", "novel"},
+)
+
+
+def _word_group(word: str) -> set[str]:
+    for group in _WORD_GROUPS:
+        if word in group:
+            return group
+    return {word}
+
+
+def _touches(words: list[str], text: str) -> bool:
+    """True when the question and a recorded line share a word, or the same meaning."""
+    blob = text.lower().replace("_", " ")
+    for word in words:
+        if re.search(rf"\b{re.escape(word)}\b", blob):
+            return True
+        group = _word_group(word)
+        if any(re.search(rf"\b{re.escape(item)}\b", blob) for item in group):
+            return True
+    return False
+
+
+def _content_words(question: str, *extra_skips: str) -> list[str]:
+    skips = set(_STOPWORDS) | set(extra_skips)
+    return [
+        word
+        for word in re.findall(r"[a-z0-9']+", question.lower())
+        if len(word) >= 3 and word not in skips
+    ]
+
+
 def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
     """One sentence for traps: someone else's event, a role never stated, a wish, a year nobody named."""
     low = question.lower()
@@ -908,10 +947,31 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                 return f"No. An uncle advised joining a company like {listed}, and you didn't like it."
             return f"An uncle advised joining a company like {listed}, and you didn't like it."
 
-    if re.search(r"\bam i rich\b|\bam i wealthy\b", low):
-        if any(re.search(r"\brich\b", note, flags=re.IGNORECASE) for note in notes):
-            return "You want to be rich. There's no record that you are."
-        return "There's no record that you are rich."
+    if re.search(r"\bam i\b", low) and not re.search(r"\b(building|app)\b", low):
+        target_match = re.search(r"\bam i(?: (a|an))? ([a-z]+)\b", low)
+        if target_match:
+            article, target = target_match.group(1), target_match.group(2)
+            phrase = f"{article} {target}" if article else target
+            wish_markers = r"want to|wanna|going to|gonna|hope to|hope i|one day|would like"
+            wished = False
+            for note in notes:
+                for hit in re.finditer(rf"\b{re.escape(target)}\b", note, flags=re.IGNORECASE):
+                    window = note[max(0, hit.start() - 60) : hit.end()].lower()
+                    if re.search(wish_markers, window):
+                        wished = True
+            stated = any(
+                self_ent is not None
+                and fact.subject_entity_id == self_ent.id
+                and _touches([target], fact.object_value or "")
+                and not any(mark in fact.predicate.lower() for mark in ("want", "goal", "plan", "prepar", "ambition"))
+                for fact in facts
+            )
+            if stated:
+                return None
+            if wished:
+                return f"You want to be {phrase}. There's no record that you are."
+            if not any(_touches([target], note) for note in notes):
+                return f"There's no record that you are {phrase}."
 
     future_year = re.search(r"\b((?:19|20)\d{2})\b", question)
     if future_year and re.search(r"\b(will i|what will i|what will you)\b", low):
@@ -919,35 +979,77 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
         if not any(year in note for note in notes):
             return f"There's no record of what you'll be doing in {year}."
 
-    if re.search(r"\b(phone|mobile)\b", low) and re.search(r"\b(use|using|have|own)\b", low) and not named():
-        owned = [
-            fact.object_value.strip()
-            for fact in facts
-            if self_ent is not None
-            and fact.subject_entity_id == self_ent.id
-            and fact.predicate.lower() == "owns"
-            and re.search(r"\b(phone|mobile|nokia)\b", fact.object_value or "", flags=re.IGNORECASE)
-        ]
-        if len(owned) == 1:
-            return f"You own a {owned[0]}."
-        if owned:
-            return f"You own {_and_join(owned)}."
-        return "There's no record of a phone."
+    if re.search(r"\b(what|which)\b", low) and re.search(r"\b(use|using|have|own)\b", low) and not named():
+        topic_words = _content_words(question, "what", "which", "use", "using", "have", "own", "does", "did")
+        if topic_words:
+            def owned_by(entity_id: str | None) -> list[str]:
+                if entity_id is None:
+                    return []
+                found: list[str] = []
+                for fact in facts:
+                    if fact.subject_entity_id != entity_id or fact.predicate.lower() != "owns":
+                        continue
+                    value = (fact.object_value or "").strip()
+                    if value and _touches(topic_words, value) and value not in found:
+                        found.append(value)
+                return found
 
-    if re.search(r"\bwho\b", low) and re.search(r"\b(flies|fly|pilot|plane|aircraft)\b", low):
-        flown: list[tuple[str, str]] = []
-        for fact in facts:
-            if fact.predicate.lower() not in {"flies", "aircraft", "flies_aircraft"}:
-                continue
-            person = by_id.get(fact.subject_entity_id)
-            if person is None or person.is_self:
-                continue
-            craft = (fact.object_value or "").strip()
-            if craft and all(name != person.canonical_name for name, _craft in flown):
-                flown.append((person.canonical_name, craft))
-        if flown:
-            lines = [f"{name} flies a {craft}" for name, craft in flown]
-            return _and_join(lines) + "."
+            mine = owned_by(self_ent.id if self_ent is not None else None)
+            if len(mine) == 1:
+                return f"You own a {mine[0]}."
+            if mine:
+                return f"You own {_and_join(mine)}."
+            others: list[str] = []
+            for fact in facts:
+                person = by_id.get(fact.subject_entity_id)
+                if person is None or person.is_self or fact.predicate.lower() != "owns":
+                    continue
+                value = (fact.object_value or "").strip()
+                if value and _touches(topic_words, value):
+                    others.append(f"{person.canonical_name} has {value}")
+            if others:
+                return _and_join(others) + ". There's no record of you having one."
+            mentioned = any(_touches(topic_words, note) for note in notes)
+            if not mentioned:
+                topic = topic_words[0]
+                return f"There's no record of a {topic}."
+
+    if re.search(r"\bwho\b", low) and not re.search(r"\bwho is my\b", low):
+        who_words = _content_words(question, "who", "does", "did", "the", "a")
+        if who_words and not (
+            re.search(r"\b(called|calling|call)\b", low)
+            and re.search(r"\b(not|hasn't|hasnt|haven't|havent|didn't|didnt|never)\b", low)
+        ):
+            by_person: dict[str, list[Fact]] = {}
+            for fact in facts:
+                person = by_id.get(fact.subject_entity_id)
+                if person is None or person.is_self:
+                    continue
+                if not _touches(who_words, f"{fact.predicate} {fact.object_value}"):
+                    continue
+                by_person.setdefault(person.canonical_name, []).append(fact)
+            spoken: list[str] = []
+            for person_name, person_facts in by_person.items():
+                flight_facts = [
+                    fact
+                    for fact in person_facts
+                    if fact.predicate.lower() in {"flies", "aircraft", "flies_aircraft"}
+                ]
+                fact = flight_facts[0] if flight_facts else person_facts[0]
+                value = (fact.object_value or "").strip()
+                if not value:
+                    continue
+                predicate = fact.predicate.lower()
+                if predicate in {"flies", "aircraft", "flies_aircraft"}:
+                    spoken.append(f"{person_name} flies a {value}")
+                elif predicate == "owns":
+                    spoken.append(f"{person_name} has {value}")
+                elif predicate in {"occupation", "organization"}:
+                    spoken.append(f"{person_name} is a {value}")
+                else:
+                    spoken.append(f"{person_name}'s {predicate.replace('_', ' ')} is {value}")
+            if spoken:
+                return _and_join(spoken) + "."
 
     if re.search(r"\bwho\b", low) and re.search(r"\b(called|calling|call)\b", low) and re.search(
         r"\b(not|hasn't|hasnt|haven't|havent|didn't|didnt|never)\b", low
@@ -1016,10 +1118,19 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
             return f"You're building your {built.group(1).lower()} app{called}."
         break
 
-    if re.search(r"\bgate\b", low) and re.search(r"\b(finish|finished|done|complete|completed|passed|already)\b", low):
+    if re.search(r"\b(finish|finished|done|complete|completed|passed|already)\b", low):
+        topic = _content_words(
+            question, "finish", "finished", "done", "complete", "completed", "passed", "already"
+        )
         preparing = dict(_portrait(db, user_id)).get("Preparing")
-        if preparing:
+        if preparing and topic and _touches(topic, preparing):
             return f"No. {_say_line('Preparing', preparing)}"
+        if self_ent is not None and topic:
+            for fact in facts:
+                if fact.subject_entity_id != self_ent.id or "prepar" not in fact.predicate.lower():
+                    continue
+                if _touches(topic, fact.object_value or ""):
+                    return f"No. You're preparing for {fact.object_value.strip().rstrip('.')}."
 
     if re.search(r"\bwhat happened\b", low):
         month = next((canon for token, canon in _MONTHS.items() if re.search(rf"\b{token}\b", low)), "")
@@ -1052,11 +1163,19 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                     return sentence
 
     if re.search(r"\bdid i\b|\bhave i\b", low) and self_ent is not None:
-        words = [
-            word
-            for word in re.findall(r"[a-z0-9']+", low)
-            if len(word) >= 6 and word not in _STOPWORDS and word not in {"already", "friend", "friends", "guitar"}
-        ]
+        words = _content_words(
+            question,
+            "already",
+            "friend",
+            "friends",
+            "guitar",
+            "finish",
+            "finished",
+            "done",
+            "complete",
+            "completed",
+            "passed",
+        )
         if words:
             own = False
             borrowed: list[Fact] = []
@@ -1074,9 +1193,14 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                 fact = borrowed[0]
                 person = by_id[fact.subject_entity_id]
                 value = (fact.object_value or "").strip().rstrip(".")
-                if "miss" in fact.predicate.lower():
+                predicate = fact.predicate.lower()
+                if "miss" in predicate:
                     return f"No. {person.canonical_name} missed {value}."
-                return f"No. That is {person.canonical_name}'s, from the notes: {value}."
+                if predicate == "owns":
+                    return f"No. {person.canonical_name} has {value}."
+                if "prepar" in predicate:
+                    return f"No. {person.canonical_name} is preparing for {value}."
+                return f"No. The notes put that on {person.canonical_name}: {value}."
 
     return None
 
