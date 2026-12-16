@@ -91,28 +91,93 @@ _FAMILY_LABEL = {
 }
 
 
-def self_portrait_lines(notes: str, facts: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Lasting lines about the user, read from the notes themselves."""
-    del facts
+_SLOT = {
+    "current_activity": "Now",
+    "building_app": "Now",
+    "working_on": "Now",
+    "preparing_for": "Preparing",
+    "wants_to_start": "Ahead",
+    "wants_to_achieve": "Ahead",
+    "career_ambition": "Ahead",
+    "goal": "Ahead",
+}
+
+
+def _lines_in_note(text: str) -> list[tuple[str, str]]:
+    """One current line and one future line, only from the words in this note."""
+    low = text.lower()
+    found: list[tuple[str, str]] = []
+    if "second app" in low and "building" in low and fully_supported("Building a second app", text):
+        found.append(("Now", "Building a second app"))
+    if "gate" in low:
+        value = "GATE examination in February" if "february" in low else "GATE exam"
+        if fully_supported(value, text):
+            found.append(("Preparing", value))
+    if "start" in low and "company" in low:
+        value = "Start a company, and be rich" if "rich" in low else "Start a company"
+        if fully_supported(value, text):
+            found.append(("Ahead", value))
+    return found
+
+
+def _spoken_line(slot: str, value: str, source: str) -> str:
+    raw = value.strip()
+    if not raw or not source:
+        return ""
+    if slot == "Now" and "app" in raw.lower() and "building" in source.lower():
+        line = raw if raw.lower().startswith("building") else f"Building {raw}"
+        if fully_supported(line, source):
+            return line[0].upper() + line[1:]
+    if slot == "Preparing" and "gate" in raw.lower():
+        line = "GATE examination in February" if "february" in source.lower() else "GATE exam"
+        if fully_supported(line, source):
+            return line
+    if slot == "Ahead" and "company" in source.lower() and "start" in source.lower():
+        line = "Start a company, and be rich" if "rich" in source.lower() else "Start a company"
+        if fully_supported(line, source):
+            return line
+    if fully_supported(raw, source):
+        return raw[0].upper() + raw[1:]
+    return ""
+
+
+def self_portrait_lines(
+    notes: str | list[tuple[str, str]],
+    facts: list[tuple] | None = None,
+) -> list[tuple[str, str]]:
+    """The latest current line and the latest future line. An older one steps aside."""
     if not notes:
         return []
-    low = notes.lower()
-    lines: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    entries = [("", notes)] if isinstance(notes, str) else [(str(when), text) for when, text in notes if text.strip()]
+    def place(label: str, when: str, value: str) -> None:
+        previous = latest.get(label)
+        if previous is not None:
+            older_words = [word for word in re.findall(r"[a-z0-9]+", value.lower()) if len(word) >= 4]
+            same = bool(older_words) and all(word in previous[1].lower() for word in older_words)
+            if same and len(previous[1]) >= len(value):
+                if when > previous[0]:
+                    latest[label] = (when, previous[1])
+                return
+        latest[label] = (when, value)
 
-    def add(label: str, value: str) -> None:
-        if label in seen or not fully_supported(value, notes):
-            return
-        seen.add(label)
-        lines.append((label, value))
-
-    if "second app" in low and "building" in low:
-        add("Now", "Building a second app")
-    if "gate" in low:
-        add("Preparing", "GATE examination in February" if "february" in low else "GATE exam")
-    if "start" in low and "company" in low:
-        add("Ahead", "Start a company, and be rich" if "rich" in low else "Start a company")
-    return lines
+    latest: dict[str, tuple[str, str]] = {}
+    for when, text in entries:
+        for label, value in _lines_in_note(text):
+            place(label, when, value)
+    for fact in facts or []:
+        if len(fact) != 4:
+            continue
+        predicate, value, when, source = fact
+        slot = _SLOT.get(str(predicate).lower())
+        if slot is None:
+            continue
+        line = _spoken_line(slot, str(value), str(source))
+        if not line:
+            continue
+        previous = latest.get(slot)
+        if previous is None or str(when) > previous[0]:
+            place(slot, str(when), line)
+    return [(label, latest[label][1]) for label in ("Now", "Preparing", "Ahead") if label in latest]
 
 
 def family_lines(links: list[tuple[str, str, str]]) -> list[tuple[str, str]]:

@@ -71,6 +71,27 @@ def test_your_profile_keeps_family_and_the_lasting_lines():
     assert family_lines([("grandmother", "Sanyasamma", notes)]) == [("Grandmother", "Sanyasamma")]
     assert family_lines([("friend", "Jathin", "my best friend Jathin")]) == []
 
+    later = "I want to open a cafe."
+    moved = self_portrait_lines(
+        [
+            ("2026-01-01T00:00:00", notes),
+            ("2026-08-01T00:00:00", later),
+        ],
+        [("wants_to_start", "open a cafe", "2026-08-01T00:00:00", later)],
+    )
+    assert ("Now", "Building a second app") in moved
+    assert ("Preparing", "GATE examination in February") in moved
+    assert ("Ahead", "Open a cafe") in moved
+    assert all("company" not in value.lower() for _label, value in moved)
+    restated = self_portrait_lines(
+        [
+            ("2026-01-01T00:00:00", "My exam is coming up in February, gate examination."),
+            ("2026-06-01T00:00:00", "I just said that I'm preparing for gate exam."),
+        ],
+        [],
+    )
+    assert ("Preparing", "GATE examination in February") in restated
+
 
 def test_chanikya_attempt_and_manendra_work_are_single_facts():
     attempt = proposed_profile_facts("Chanikya", span_about("Chanikya", LONG_NOTE, ["Hemanth", "Jathin", "Chanikya"]))

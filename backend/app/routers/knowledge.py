@@ -914,18 +914,33 @@ def get_self_profile(
                 )
             )
         family = [{"role": role, "name": name} for role, name in family_lines(link_rows)]
-        notes = ""
+        dated_notes: list[tuple[str, str]] = []
+        source_by_id: dict[str, Source] = {}
         if note_ids:
-            notes = "\n".join(
-                text
-                for source in db.scalars(select(Source).where(Source.id.in_(note_ids))).all()
-                if (text := (source.raw_text or source.transcript_text or "").strip())
+            for source in db.scalars(
+                select(Source).where(Source.id.in_(note_ids)).order_by(Source.recorded_at.asc())
+            ).all():
+                text = (source.raw_text or source.transcript_text or "").strip()
+                if not text:
+                    continue
+                source_by_id[source.id] = source
+                dated_notes.append((source.recorded_at.isoformat(), text))
+        fact_rows = []
+        for fact in active_self:
+            source = source_by_id.get(fact.source_id)
+            if source is None:
+                continue
+            fact_rows.append(
+                (
+                    fact.predicate,
+                    fact.object_value,
+                    source.recorded_at.isoformat(),
+                    source.raw_text or source.transcript_text or "",
+                )
             )
         portrait = [
             {"label": label, "value": value}
-            for label, value in self_portrait_lines(
-                notes, [(fact.predicate, fact.object_value) for fact in active_self]
-            )
+            for label, value in self_portrait_lines(dated_notes, fact_rows)
         ]
         portrait.sort(key=lambda row: {"Now": 0, "Preparing": 1, "Learning": 2, "Ahead": 3}.get(row["label"], 9))
 
