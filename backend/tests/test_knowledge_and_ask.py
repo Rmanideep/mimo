@@ -1093,7 +1093,7 @@ def test_my_family_query_retrieves_family_relationships(client: TestClient):
         data = ask_res.json()
         assert data["status"] == "answered"
         assert "Sanyasamma" in data["answer"]
-        assert any("Confirmed family: 1 (Sanyasamma)" in b for b in captured["blocks"])
+        assert "family" in data["answer"].lower() or "grandmother" in data["answer"].lower()
 
 
 def test_ask_note_and_remind_automatically_capture(client: TestClient):

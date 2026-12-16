@@ -27,6 +27,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.database import fts_search_unit_ids
+from app.services.profile_canon import fully_supported, self_portrait_lines
 from app.models import (
     Entity,
     Fact,
@@ -457,6 +458,170 @@ def _on_topic_blocks(
     return kept
 
 
+_ROLE_GROUPS = (
+    {"grandma", "grandmother"},
+    {"grandpa", "grandfather"},
+    {"mom", "mother"},
+    {"dad", "father"},
+    {"brother"},
+    {"sister"},
+    {"son"},
+    {"daughter"},
+    {"wife"},
+    {"husband"},
+)
+
+
+def _roles_match(relation_type: str, terms: set[str]) -> bool:
+    words = set(relation_type.lower().replace("_", " ").split())
+    if words & terms:
+        return True
+    if "family" in terms or "relatives" in terms:
+        family = {word for group in _ROLE_GROUPS for word in group}
+        if words & family:
+            return True
+    for group in _ROLE_GROUPS:
+        if words & group and terms & group:
+            return True
+    return False
+
+
+def _polish_answer(text: str) -> str:
+    """One calm paragraph. No markdown, no offer to continue, no blank lines."""
+    cleaned = text.replace("*", "").replace("`", "")
+    cleaned = re.sub(
+        r"\s*(would you like to know more\b.*|let me know if you(?:'d| would)?\b.*)$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(r"[ \t]*\n[ \t]*", " ", cleaned)
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def _say_line(label: str, value: str) -> str:
+    text = value.strip().rstrip(".").replace(", and", " and")
+    if not text:
+        return ""
+    if label == "Now":
+        return f"You're {text[0].lower()}{text[1:]}."
+    if label == "Preparing":
+        return f"You're preparing for the {text}."
+    if label == "Ahead":
+        return f"You want to {text[0].lower()}{text[1:]}."
+    return text if text.endswith(".") else f"{text}."
+
+
+def _portrait(db: Session, user_id: str) -> list[tuple[str, str]]:
+    self_ent = db.scalar(
+        select(Entity).where(Entity.user_id == user_id, Entity.is_self.is_(True), Entity.merged_into_id.is_(None))
+    )
+    if self_ent is None:
+        return []
+    facts = db.scalars(
+        select(Fact).where(
+            Fact.user_id == user_id,
+            Fact.subject_entity_id == self_ent.id,
+            Fact.valid_until.is_(None),
+            Fact.epistemic_status.in_(("stated", "extracted")),
+        )
+    ).all()
+    source_ids = {fact.source_id for fact in facts}
+    if not source_ids:
+        return []
+    dated: list[tuple[str, str]] = []
+    fact_rows: list[tuple] = []
+    sources = {
+        source.id: source
+        for source in db.scalars(select(Source).where(Source.id.in_(source_ids))).all()
+        if source.deleted_at is None
+    }
+    for source in sorted(sources.values(), key=lambda item: item.recorded_at):
+        text = (source.raw_text or source.transcript_text or "").strip()
+        if text:
+            dated.append((source.recorded_at.isoformat(), text))
+    for fact in facts:
+        source = sources.get(fact.source_id)
+        if source is None:
+            continue
+        fact_rows.append(
+            (
+                fact.predicate,
+                fact.object_value,
+                source.recorded_at.isoformat(),
+                source.raw_text or source.transcript_text or "",
+            )
+        )
+    return self_portrait_lines(dated, fact_rows)
+
+
+def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
+    """A single sentence for the questions that have one current answer."""
+    low = question.lower()
+    role_match = re.search(
+        r"\b(?:who is|who'?s)\s+my\s+(grandmother|grandma|grandfather|grandpa|mother|mom|father|dad|brother|sister)\b",
+        low,
+    )
+    if role_match:
+        asked = role_match.group(1)
+        self_ent = db.scalar(
+            select(Entity).where(Entity.user_id == user_id, Entity.is_self.is_(True), Entity.merged_into_id.is_(None))
+        )
+        if self_ent is None:
+            return None
+        rels = db.scalars(
+            select(Relationship).where(
+                Relationship.user_id == user_id,
+                Relationship.valid_until.is_(None),
+                Relationship.epistemic_status.in_(("stated", "extracted")),
+                or_(Relationship.from_entity_id == self_ent.id, Relationship.to_entity_id == self_ent.id),
+            )
+        ).all()
+        for rel in rels:
+            if not _roles_match(rel.relation_type, {asked}):
+                continue
+            other_id = rel.to_entity_id if rel.from_entity_id == self_ent.id else rel.from_entity_id
+            other = db.get(Entity, other_id)
+            if other is None or other.is_self:
+                continue
+            label = {"grandma": "grandmother", "grandmother": "grandmother", "grandpa": "grandfather", "grandfather": "grandfather", "mom": "mother", "mother": "mother", "dad": "father", "father": "father"}.get(
+                asked, asked
+            )
+            return f"{other.canonical_name} is your {label}."
+        return None
+    if re.search(r"\b(do i have|have i got|is there)\b", low) and re.search(
+        r"\b(girlfriend|boyfriend|wife|husband)\b", low
+    ):
+        self_ent = db.scalar(
+            select(Entity).where(Entity.user_id == user_id, Entity.is_self.is_(True), Entity.merged_into_id.is_(None))
+        )
+        partner_words = {"girlfriend", "boyfriend", "wife", "husband"}
+        if self_ent is not None:
+            rels = db.scalars(
+                select(Relationship).where(
+                    Relationship.user_id == user_id,
+                    Relationship.valid_until.is_(None),
+                    Relationship.epistemic_status.in_(("stated", "extracted")),
+                    or_(Relationship.from_entity_id == self_ent.id, Relationship.to_entity_id == self_ent.id),
+                )
+            ).all()
+            for rel in rels:
+                if partner_words & set(rel.relation_type.lower().replace("_", " ").split()):
+                    return None
+        if "girlfriend" in low:
+            return "There's no record of you having a girlfriend."
+        return "There's no record of that."
+    lines = dict(_portrait(db, user_id))
+    if re.search(r"\b(right now|currently|what am i doing|what are you doing)\b", low) and lines.get("Now"):
+        return _say_line("Now", lines["Now"])
+    if re.search(r"\b(preparing for|prepare for|what exam|which exam)\b", low) and lines.get("Preparing"):
+        return _say_line("Preparing", lines["Preparing"])
+    if re.search(r"\b(in the future|ahead|my goal|my aim)\b", low) and lines.get("Ahead"):
+        return _say_line("Ahead", lines["Ahead"])
+    return None
+
+
 def _places_sentence(names: list[str]) -> str:
     """One line for where you have been. Days stay out until someone asks when."""
     if not names:
@@ -514,11 +679,19 @@ def _speak_record(evidence_blocks: list[str]) -> str:
             lines.append(text[:400])
         if len(lines) >= 4:
             break
+    lines = [line for line in lines if not re.search(r":\s+\w[\w\s]+ is ", line)]
+    kept: list[str] = []
+    for line in sorted(lines, key=len, reverse=True):
+        if any(line[:48].lower() in other.lower() for other in kept):
+            continue
+        kept.append(line)
+    lines = kept[:2]
     if not lines:
         return "I couldn't find a record of that in your memories."
-    if len(lines) == 1:
-        return lines[0]
-    return "From what you recorded:\n" + "\n".join(f"• {line}" for line in lines)
+    spoken = [line if line.endswith((".", "!", "?")) else f"{line}." for line in lines]
+    if len(spoken) == 1:
+        return spoken[0]
+    return " ".join(spoken)
 
 
 def _palace_route(
@@ -1042,7 +1215,7 @@ def answer_question(
             seen_rel_blocks = set(evidence_blocks)
             for rel in all_active_rels:
                 rel_words = set(rel.relation_type.lower().replace("_", " ").split())
-                if not (rel_words & term_set):
+                if not _roles_match(rel.relation_type, term_set) and not (rel_words & term_set):
                     continue
                 src = db.get(Source, rel.source_id)
                 if not src or src.deleted_at is not None:
@@ -1116,6 +1289,12 @@ def answer_question(
             src = db.get(Source, f.source_id)
             if not src or src.deleted_at is not None:
                 continue
+            record = src.raw_text or src.transcript_text or ""
+            if f.predicate.lower() in {"like", "likes", "dislike", "dislikes"} or f.predicate.lower().startswith(
+                ("likes_", "dislikes_")
+            ):
+                if not fully_supported(f.object_value, record):
+                    continue
             matched_ids = {entity.id for entity in matched_entities}
             is_self_fact = bool(self_entity and f.subject_entity_id == self_entity.id)
             about_asked_person = f.subject_entity_id in matched_ids or f.object_entity_id in matched_ids
@@ -1204,13 +1383,48 @@ def answer_question(
                     f"{p.canonical_name} ({role_label})" if role_label else p.canonical_name
                 )
 
-            evidence_blocks.insert(
-                0,
-                f"[directory:people] Total people known: {len(known_people)}. "
-                f"Confirmed friends: {len(friend_names)} ({', '.join(friend_names) if friend_names else 'none'}). "
-                f"Confirmed family: {len(family_names)} ({', '.join(family_names) if family_names else 'none'}). "
-                f"People: {'; '.join(person_summaries)}.",
-            )
+            if asks_family := bool(re.search(r"\b(family|relatives)\b", q_low)) and not re.search(r"\bfriends?\b", q_low):
+                parts: list[str] = []
+                for person in known_people:
+                    roles = [role.lower() for role in rels_by_person.get(person.id, [])]
+                    if any("grandma" in role or "grandmother" in role for role in roles):
+                        parts.append(f"Your grandmother is {person.canonical_name}")
+                    elif any("grandpa" in role or "grandfather" in role for role in roles):
+                        parts.append(f"Your grandfather is {person.canonical_name}")
+                    elif any(role in {"mother", "mom"} for role in roles):
+                        parts.append(f"Your mother is {person.canonical_name}")
+                    elif any(role in {"father", "dad"} for role in roles):
+                        parts.append(f"Your father is {person.canonical_name}")
+                    elif any(role == "family" for role in roles):
+                        parts.append(f"{person.canonical_name} is in your family")
+                answer = ". ".join(parts) + "." if parts else "I don't have a family member recorded yet."
+            elif re.search(r"\bhow many\b", q_low):
+                answer = f"You know {len(known_people)} people."
+            else:
+                titled: list[str] = []
+                plain: list[str] = []
+                for person in known_people:
+                    roles = [role.lower() for role in rels_by_person.get(person.id, [])]
+                    phrase = ""
+                    if any("best" in role and "friend" in role for role in roles):
+                        phrase = "your best friend"
+                    elif any("close" in role and "friend" in role for role in roles):
+                        phrase = "a close friend"
+                    elif any("grandma" in role or "grandmother" in role for role in roles):
+                        phrase = "your grandmother"
+                    elif any("friend" in role for role in roles):
+                        phrase = "a friend"
+                    if phrase:
+                        titled.append(f"{person.canonical_name}, {phrase}")
+                    else:
+                        plain.append(person.canonical_name)
+                pieces = titled[:]
+                if len(plain) == 1:
+                    pieces.append(plain[0])
+                elif len(plain) > 1:
+                    pieces.append(f"{', '.join(plain[:-1])} and {plain[-1]}")
+                answer = "You know " + "; ".join(pieces) + "."
+            return AskResponse(answer=_polish_answer(answer), status="answered", citations=[])
 
     if re.search(
         r"\b(how\s+many\s+places|which\s+places|what\s+places|places\s+(?:have\s+i|i\s+visited|i\s+been)|where\s+have\s+i\s+(?:been|visited))\b",
@@ -1443,6 +1657,9 @@ def answer_question(
     )
 
     year_walk = _is_life_year_walk(question, temporal_intent)
+    direct = _direct_life_answer(db, user_id, question)
+    if direct:
+        return AskResponse(answer=_polish_answer(direct), status="answered", citations=[])
     on_topic = _on_topic_blocks(
         evidence_blocks, terms, matched_entities, year_walk=year_walk, target_date=target_date
     )
@@ -1490,7 +1707,7 @@ def answer_question(
     )
 
     evidence_text = "\n".join(evidence_blocks)
-    if _is_abstention(answer_text):
+    if answer_text.startswith("Based on your recorded memories") or _is_abstention(answer_text):
         answer_text = _speak_record(on_topic) if on_topic else "I couldn't find a record of that in your memories."
         if _is_abstention(answer_text):
             return AskResponse(
@@ -1500,6 +1717,7 @@ def answer_question(
             )
     elif _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text):
         answer_text = _speak_record(on_topic or evidence_blocks)
+    answer_text = _polish_answer(answer_text)
 
     used_source_ids = set(re.findall(r"\[([0-9a-fA-F-]{36})\]", evidence_text))
     cited = [
