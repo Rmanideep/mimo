@@ -138,6 +138,8 @@ export interface SelfProfile {
   dislikes: string[];
   habits: string[];
   possessions: { item: string; note: string }[];
+  family?: { role: string; name: string }[];
+  portrait?: { label: string; value: string }[];
 }
 
 export interface ReminderItem {

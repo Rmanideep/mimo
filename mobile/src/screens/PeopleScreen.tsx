@@ -43,6 +43,26 @@ interface AuraSummary {
   topTrait: string | null;
 }
 
+function colorForRole(
+  rels: RelationshipItem[],
+): { dominantColor: string; softBg: string; borderTint: string } | null {
+  const types = rels.map((rel) => rel.relation_type.toLowerCase());
+  const hit = (pattern: RegExp) => types.some((label) => pattern.test(label));
+  if (hit(/grand|mother|father|\bmom\b|\bdad\b|brother|sister|\bson\b|daughter|spouse|wife|husband|\bfamily\b/)) {
+    return { dominantColor: "#8C4A3A", softBg: "#F8F1EC", borderTint: "#E4CFC4" };
+  }
+  if (hit(/best/)) {
+    return { dominantColor: "#285A68", softBg: "#ECF4F6", borderTint: "#C4DCE2" };
+  }
+  if (hit(/close/)) {
+    return { dominantColor: "#2F6A5A", softBg: "#E7F3EE", borderTint: "#C5E0D4" };
+  }
+  if (hit(/friend/)) {
+    return { dominantColor: "#4A7463", softBg: "#F0F6F2", borderTint: "#D2E3D9" };
+  }
+  return null;
+}
+
 function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null): AuraSummary {
   const facts = detail?.facts ?? [];
   const sources = detail?.sources ?? [];
@@ -87,33 +107,19 @@ function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null)
   const badPct = total === 0 ? 0 : Math.round((bad / total) * 100);
   const neutralPct = total === 0 ? 100 : Math.max(0, 100 - goodPct - badPct);
 
-  const hasKnownRelationship = rels.some((r) =>
-    /(friend|best|close|family|brother|sister|partner|colleague)/i.test(r.relation_type)
-  );
-  const knowsPerson = hasKnownRelationship || sources.length >= 2 || facts.length >= 3;
+  const roleColor = colorForRole(rels);
+  // Color follows the role the notes name. A pile of facts does not paint someone.
+  const fillPct = roleColor
+    ? Math.min(100, Math.max(42, sources.length * 10 + facts.length * 3 + closeRelBonus))
+    : 0;
 
-  // Color & warmth only emerge once you actually know them or share personal experiences
-  const fillPct = !knowsPerson
-    ? 0
-    : Math.min(100, Math.max(18, sources.length * 10 + facts.length * 3 + closeRelBonus));
-
-  // The deeper the acquaintance/friendship, the more peaceful and serene the palette feels:
-  // Soft mist (new) -> Calm sage (getting to know) -> Serene eucalyptus (close) -> Tranquil deep teal (inner circle)
   let dominantColor = "#6E7E78";
   let softBg = "#F3F5F4";
   let borderTint = "#DCE2DF";
-  if (fillPct >= 70) {
-    dominantColor = "#285A68";
-    softBg = "#ECF4F6";
-    borderTint = "#C4DCE2";
-  } else if (fillPct >= 45) {
-    dominantColor = "#366D69";
-    softBg = "#EEF6F4";
-    borderTint = "#CAE0DC";
-  } else if (fillPct >= 25 || good > 0) {
-    dominantColor = "#4A7463";
-    softBg = "#F0F6F2";
-    borderTint = "#D2E3D9";
+  if (roleColor) {
+    dominantColor = roleColor.dominantColor;
+    softBg = roleColor.softBg;
+    borderTint = roleColor.borderTint;
   }
 
   const activeFacts = facts.filter((f) => {
@@ -234,8 +240,10 @@ function composeDossier(
   name: string,
   facts: FactItem[],
   rels: RelationshipItem[],
+  subjectId?: string,
 ): Dossier {
   const active = facts.filter((fact) => {
+    if (subjectId && fact.subject_entity_id !== subjectId) return false;
     if (fact.valid_until) return false;
     if (!["stated", "extracted"].includes(fact.epistemic_status)) return false;
     const value = fact.object_value.replace(/_/g, " ").trim();
@@ -733,6 +741,16 @@ export function PeopleScreen({ userName }: { userName?: string }) {
 
   if (viewingSelf) {
     const youTitle = userName ? `${userName} (You)` : "You";
+    const family = selfProfile.family ?? [];
+    const portrait = selfProfile.portrait ?? [];
+    const youColor = family.length > 0 ? "#8C4A3A" : "#2F5E4E";
+    const extraLikes = selfProfile.likes.filter((like) => {
+      const written = like.toLowerCase();
+      return !portrait.some((line) => {
+        const value = line.value.toLowerCase();
+        return written.includes(value) || value.includes(written);
+      });
+    });
     return (
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
         <Pressable onPress={() => setViewingSelf(false)}>
@@ -743,99 +761,47 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           <View
             style={[
               styles.profileAvatarFallback,
-              { backgroundColor: "#DCE5E0", borderWidth: 1.5, borderColor: "#2F5E4E" },
+              { backgroundColor: "#F8F1EC", borderWidth: 1.5, borderColor: youColor },
             ]}
           >
-            <Text style={[styles.profileInitial, { color: "#2F5E4E" }]}>
+            <Text style={[styles.profileInitial, { color: youColor }]}>
               {(userName || "Y").slice(0, 1).toUpperCase()}
             </Text>
           </View>
           <Text style={styles.profileName}>{youTitle}</Text>
         </View>
 
-        {selfProfile.personality && selfProfile.personality.length > 0 ? (
-          <View style={styles.card}>
-            <Text style={styles.sectionLabel}>Personality</Text>
-            <View style={styles.pillWrap}>
-              {selfProfile.personality.map((trait, idx) => (
-                <View
-                  key={`${trait}-${idx}`}
-                  style={[
-                    styles.traitPill,
-                    { backgroundColor: "#F0F6F2", borderColor: "#D2E3D9" },
-                  ]}
-                >
-                  <Text style={styles.traitPillText}>{trait}</Text>
+        <View style={styles.card}>
+          {family.length === 0 && portrait.length === 0 && extraLikes.length === 0 && selfProfile.dislikes.length === 0 ? (
+            <Text style={styles.legendText}>Important details from your notes will show up here.</Text>
+          ) : (
+            <View>
+              {family.map((person) => (
+                <View key={`${person.role}-${person.name}`} style={styles.dossierRow}>
+                  <Text style={styles.dossierLabel}>{person.role}</Text>
+                  <Text style={styles.dossierValue}>{person.name}</Text>
                 </View>
               ))}
-            </View>
-          </View>
-        ) : null}
-
-        <View style={styles.card}>
-          <Text style={styles.sectionLabel}>Profile Development</Text>
-          {selfProfile.development.length === 0 ? (
-            <Text style={styles.legendText}>Your current & long-term goals will build gradually over time.</Text>
-          ) : (
-            <View style={{ gap: 10 }}>
-              {selfProfile.development.map((item) => (
-                <View key={item.id} style={{ gap: 5, paddingTop: 2 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center" }}>
-                    <View
-                      style={{
-                        backgroundColor:
-                          item.label.toLowerCase().includes("long")
-                            ? theme.colors.accentSoft
-                            : "rgba(25, 25, 23, 0.06)",
-                        paddingHorizontal: 9,
-                        paddingVertical: 3,
-                        borderRadius: theme.radius.pill,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 10,
-                          fontWeight: "700",
-                          letterSpacing: 0.6,
-                          textTransform: "uppercase",
-                          color:
-                            item.label.toLowerCase().includes("long")
-                              ? theme.colors.accentSage
-                              : theme.colors.textSecondary,
-                        }}
-                      >
-                        {item.label}
-                      </Text>
-                    </View>
-                  </View>
-                  <Text style={styles.bodyText}>{item.value}</Text>
+              {portrait.map((line) => (
+                <View key={`${line.label}-${line.value}`} style={styles.dossierRow}>
+                  <Text style={styles.dossierLabel}>{line.label}</Text>
+                  <Text style={styles.dossierValue}>{line.value}</Text>
+                </View>
+              ))}
+              {extraLikes.map((like) => (
+                <View key={like} style={styles.dossierRow}>
+                  <Text style={styles.dossierLabel}>Likes</Text>
+                  <Text style={styles.dossierValue}>{like}</Text>
+                </View>
+              ))}
+              {selfProfile.dislikes.map((dislike) => (
+                <View key={dislike} style={styles.dossierRow}>
+                  <Text style={styles.dossierLabel}>Dislikes</Text>
+                  <Text style={styles.dossierValue}>{dislike}</Text>
                 </View>
               ))}
             </View>
           )}
-        </View>
-
-        <View style={{ flexDirection: "row", gap: 10 }}>
-          <View style={[styles.card, { flex: 1, backgroundColor: "#F2F7F4", borderColor: "#D8E5DD" }]}>
-            <Text style={[styles.sectionLabel, { color: theme.colors.accentSage }]}>Likes</Text>
-            {selfProfile.likes.length === 0 ? (
-              <Text style={styles.legendText}>Nothing yet</Text>
-            ) : (
-              selfProfile.likes.map((l) => (
-                <Text key={l} style={styles.bodyText}>• {l}</Text>
-              ))
-            )}
-          </View>
-          <View style={[styles.card, { flex: 1, backgroundColor: "#FAF2F2", borderColor: "#ECD9D9" }]}>
-            <Text style={[styles.sectionLabel, { color: theme.colors.danger }]}>Dislikes</Text>
-            {selfProfile.dislikes.length === 0 ? (
-              <Text style={styles.legendText}>Nothing yet</Text>
-            ) : (
-              selfProfile.dislikes.map((d) => (
-                <Text key={d} style={styles.bodyText}>• {d}</Text>
-              ))
-            )}
-          </View>
         </View>
 
         <View style={styles.card}>
@@ -883,7 +849,12 @@ export function PeopleScreen({ userName }: { userName?: string }) {
   if (selected) {
     const otherPeople = people.filter((p) => p.id !== selected.entity.id);
     const aura = computeAura(selected);
-    const dossier = composeDossier(selected.entity.canonical_name, selected.facts, selected.relationships);
+    const dossier = composeDossier(
+      selected.entity.canonical_name,
+      selected.facts,
+      selected.relationships,
+      selected.entity.id,
+    );
     const activeVibe = (selected.entity.description || "").toLowerCase();
 
     return (
@@ -1159,7 +1130,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                   const l = rt.toLowerCase();
                   if (l.includes("best")) return 6;
                   if (l.includes("close")) return 5;
-                  if (l.includes("family") || l.includes("brother") || l.includes("sister") || l.includes("partner")) return 4;
+                  if (l.includes("family") || l.includes("grand") || l.includes("brother") || l.includes("sister") || l.includes("mother") || l.includes("father") || l.includes("partner")) return 4;
                   if (l.includes("friend")) return 3;
                   if (l.includes("colleague") || l.includes("coworker")) return 2;
                   return 1;
@@ -1239,8 +1210,21 @@ export function PeopleScreen({ userName }: { userName?: string }) {
       ) : null}
 
       {/* "You" Personal Profile Card */}
-      <Pressable style={[styles.personCard, styles.youCard]} onPress={() => setViewingSelf(true)}>
-        <View style={[styles.avatarFallback, styles.youAvatar]}>
+      <Pressable
+        style={[
+          styles.personCard,
+          styles.youCard,
+          (selfProfile.family ?? []).length > 0 && { borderColor: "#E4CFC4" },
+        ]}
+        onPress={() => setViewingSelf(true)}
+      >
+        <View
+          style={[
+            styles.avatarFallback,
+            styles.youAvatar,
+            (selfProfile.family ?? []).length > 0 && { borderColor: "#E4CFC4" },
+          ]}
+        >
           <Text style={[styles.avatarInitial, { color: "#FFFFFF" }]}>
             {(userName || "Y").slice(0, 1).toUpperCase()}
           </Text>
@@ -1249,6 +1233,11 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           <Text style={[styles.personName, { color: "#FFFFFF" }]}>
             {userName ? `${userName} (You)` : "You"}
           </Text>
+          {(selfProfile.portrait ?? [])[0] ? (
+            <Text style={styles.youMeta} numberOfLines={1}>
+              {(selfProfile.portrait ?? [])[0].value}
+            </Text>
+          ) : null}
         </View>
       </Pressable>
 
@@ -1315,6 +1304,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "rgba(182, 224, 204, 0.34)",
   },
+  youMeta: { fontSize: 13, color: "rgba(255,255,255,0.72)" },
   avatarImg: { width: 52, height: 52, borderRadius: 26 },
   avatarFallback: {
     width: 52,
@@ -1377,7 +1367,8 @@ const styles = StyleSheet.create({
     borderBottomColor: "rgba(22, 23, 21, 0.08)",
   },
   dossierLabel: {
-    width: 88,
+    width: 108,
+    flexShrink: 0,
     fontSize: 11,
     fontWeight: "700",
     letterSpacing: 0.6,

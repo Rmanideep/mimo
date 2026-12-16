@@ -26,6 +26,7 @@ from app.models import (
     Reminder,
     Source,
 )
+from app.services.profile_canon import family_lines, self_portrait_lines
 from app.schemas import (
     DisambiguationRead,
     DisambiguationResolveRequest,
@@ -299,7 +300,7 @@ def get_entity_detail(
         .where(
             Fact.user_id == user_id,
             Fact.epistemic_status.in_(("stated", "extracted")),
-            or_(Fact.subject_entity_id == entity_id, Fact.object_entity_id == entity_id),
+            Fact.subject_entity_id == entity_id,
         )
         .order_by(Fact.valid_from.asc())
     ).all()
@@ -870,6 +871,57 @@ def get_self_profile(
         elif interp.category == "recurring_habit" and interp.title not in habits:
             habits.append(interp.title.replace("Recurring habit: ", ""))
 
+    family: list[dict] = []
+    portrait: list[dict] = []
+    if self_ent is not None:
+        active_self = [
+            fact
+            for fact in self_facts
+            if fact.valid_until is None and fact.epistemic_status in {"stated", "extracted"}
+        ]
+        note_ids = {fact.source_id for fact in active_self}
+        family_rels = db.scalars(
+            select(Relationship).where(
+                Relationship.user_id == uid,
+                Relationship.valid_until.is_(None),
+                Relationship.epistemic_status.in_(("stated", "extracted")),
+                or_(
+                    Relationship.from_entity_id == self_ent.id,
+                    Relationship.to_entity_id == self_ent.id,
+                ),
+            )
+        ).all()
+        link_rows: list[tuple[str, str, str]] = []
+        for rel in family_rels:
+            other_id = rel.to_entity_id if rel.from_entity_id == self_ent.id else rel.from_entity_id
+            other = db.get(Entity, other_id)
+            source = db.get(Source, rel.source_id)
+            if other is None or source is None or source.deleted_at is not None:
+                continue
+            note_ids.add(rel.source_id)
+            link_rows.append(
+                (
+                    rel.relation_type,
+                    other.canonical_name,
+                    source.raw_text or source.transcript_text or "",
+                )
+            )
+        family = [{"role": role, "name": name} for role, name in family_lines(link_rows)]
+        notes = ""
+        if note_ids:
+            notes = "\n".join(
+                text
+                for source in db.scalars(select(Source).where(Source.id.in_(note_ids))).all()
+                if (text := (source.raw_text or source.transcript_text or "").strip())
+            )
+        portrait = [
+            {"label": label, "value": value}
+            for label, value in self_portrait_lines(
+                notes, [(fact.predicate, fact.object_value) for fact in active_self]
+            )
+        ]
+        portrait.sort(key=lambda row: {"Now": 0, "Preparing": 1, "Learning": 2, "Ahead": 3}.get(row["label"], 9))
+
     return {
         "personality": personality[:6],
         "development": development[:6],
@@ -877,6 +929,8 @@ def get_self_profile(
         "dislikes": dislikes[:10],
         "habits": habits[:10],
         "possessions": possessions[:12],
+        "family": family,
+        "portrait": portrait,
     }
 
 

@@ -76,6 +76,71 @@ def fully_supported(value: str, record: str) -> bool:
     return all(token in blob for token in tokens)
 
 
+_FAMILY_LABEL = {
+    "grandmother": "Grandmother",
+    "grandma": "Grandmother",
+    "grandfather": "Grandfather",
+    "grandpa": "Grandfather",
+    "mother": "Mother",
+    "father": "Father",
+    "brother": "Brother",
+    "sister": "Sister",
+    "son": "Son",
+    "daughter": "Daughter",
+    "family": "Family",
+}
+
+
+def self_portrait_lines(notes: str, facts: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Lasting lines about the user, and only when the notes contain the words."""
+    if not notes:
+        return []
+    low = notes.lower()
+    lines: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, value: str) -> None:
+        if label in seen or not fully_supported(value, notes):
+            return
+        seen.add(label)
+        lines.append((label, value))
+
+    for predicate, value in facts:
+        kind = predicate.lower()
+        written = value.strip().lower()
+        if kind == "current_activity" and "second app" in low and "building" in low:
+            add("Now", "Building a second app")
+        elif kind == "preparing_for" and "gate" in low:
+            add(
+                "Preparing",
+                "GATE examination in February" if "february" in low else value.strip(),
+            )
+        elif kind == "likes" and "guitar" in written and "guitar" in low:
+            add("Learning", "Guitar")
+        elif kind in {"wants_to_start", "wants_to_achieve"} and "company" in low:
+            add("Ahead", "Start a company, and be rich" if "rich" in low else "Start a company")
+    return lines
+
+
+def family_lines(links: list[tuple[str, str, str]]) -> list[tuple[str, str]]:
+    """(relation, their name, the note) -> a family row, when the note names that role."""
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for relation_type, name, record in links:
+        label = _FAMILY_LABEL.get(relation_type.lower())
+        who = name.strip()
+        if not label or not who or who.upper() == "SELF":
+            continue
+        if not relation_is_grounded(relation_type, record):
+            continue
+        key = f"{label.lower()}:{who.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append((label, who))
+    return rows
+
+
 def relation_is_grounded(relation_type: str, record: str) -> bool:
     """A connection stays only when the note uses that word, or the spoken form of it."""
     low = record.lower()

@@ -1,10 +1,12 @@
 """Person profiles keep one grounded line for a story, not a stack of labels."""
 
 from app.services.profile_canon import (
+    family_lines,
     fully_supported,
     is_circular,
     proposed_profile_facts,
     relation_is_grounded,
+    self_portrait_lines,
     span_about,
 )
 
@@ -41,6 +43,33 @@ def test_a_role_is_kept_only_when_the_note_says_it():
     assert not relation_is_grounded("friend", "Jagadesh hasn't called me for days.")
     assert not relation_is_grounded("acquaintance", "Chanikya is going to SSB")
     assert relation_is_grounded("grandmother", "My grandma is staying at our home")
+
+
+def test_your_profile_keeps_family_and_the_lasting_lines():
+    notes = (
+        "My grandma is staying at our home. Her name is Sanyasamma. "
+        "This is my second app which I'm building right now. "
+        "I want to start up a company and be rich. "
+        "My exam is coming up in February, gate examination. "
+        "I want to learn guitar."
+    )
+    portrait = self_portrait_lines(
+        notes,
+        [
+            ("current_activity", "building second app"),
+            ("preparing_for", "GATE exam"),
+            ("likes", "learning guitar"),
+            ("wants_to_start", "a company"),
+            ("has_feeling", "feverish feeling"),
+        ],
+    )
+    assert ("Now", "Building a second app") in portrait
+    assert ("Preparing", "GATE examination in February") in portrait
+    assert ("Learning", "Guitar") in portrait
+    assert ("Ahead", "Start a company, and be rich") in portrait
+    assert all(label != "Lately" for label, _value in portrait)
+    assert family_lines([("grandmother", "Sanyasamma", notes)]) == [("Grandmother", "Sanyasamma")]
+    assert family_lines([("friend", "Jathin", "my best friend Jathin")]) == []
 
 
 def test_chanikya_attempt_and_manendra_work_are_single_facts():

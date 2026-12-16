@@ -1216,8 +1216,12 @@ def test_rename_person_updates_reminders_sources_and_facts(client: TestClient):
     assert mem["raw_text"] == "Remind me to call Manindra tomorrow."
     assert "Manindra" in (upd.json().get("aliases") or [])
 
-    self_detail = client.get(f"/api/v1/entities/{manindra['id']}").json()
-    assert any("Manendra" in f["object_value"] for f in self_detail["facts"])
+    people = client.get("/api/v1/entities", params={"include_self": True}).json()
+    you = next(person for person in people if person["is_self"])
+    your_detail = client.get(f"/api/v1/entities/{you['id']}").json()
+    assert any("Manendra" in fact["object_value"] for fact in your_detail["facts"])
+    person_page = client.get(f"/api/v1/entities/{manindra['id']}").json()
+    assert all(fact["subject_entity_id"] == manindra["id"] for fact in person_page["facts"])
 
 
 def test_bitemporal_relationship_evolution_supersedes_lower_tier(client: TestClient):
@@ -1448,3 +1452,45 @@ def test_ungrounded_fact_is_not_written_into_the_graph(client: TestClient):
     self_ent = next(person for person in self_people if person["is_self"])
     self_detail = client.get(f"/api/v1/entities/{self_ent['id']}").json()
     assert any(fact["object_value"].lower() == "coffee" for fact in self_detail["facts"])
+
+
+def test_grandmother_is_yours_and_not_a_fact_about_her(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "grandma-direction",
+            "raw_text": "My grandma is staying at our home. Her name is Sanyasamma. She is short.",
+            "recorded_at": "2026-12-16T18:00:00Z",
+        },
+    ).json()["id"]
+    ext = {
+        "memory_units": [{
+            "content_text": "Grandma Sanyasamma is short and staying at our home.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Sanyasamma", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Sanyasamma", "predicate": "physical_attribute", "object_value": "short", "epistemic_status": "stated", "confidence": 0.95},
+                {"subject": "SELF", "predicate": "has_grandmother", "object_value": "Sanyasamma", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "relationships": [
+                {"from": "SELF", "to": "Sanyasamma", "relation_type": "grandmother", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=ext),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    grandma = next(person for person in people if person["canonical_name"] == "Sanyasamma")
+    detail = client.get(f"/api/v1/entities/{grandma['id']}").json()
+    assert any(fact["predicate"] == "physical_attribute" for fact in detail["facts"])
+    assert all(fact["predicate"] != "has_grandmother" for fact in detail["facts"])
+    assert any(rel["relation_type"] in {"grandmother", "grandma"} for rel in detail["relationships"])
+
+    profile = client.get("/api/v1/self-profile").json()
+    assert {"role": "Grandmother", "name": "Sanyasamma"} in profile["family"]
