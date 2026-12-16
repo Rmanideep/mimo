@@ -1,0 +1,1319 @@
+"""Hybrid retrieval engine for a personal memory palace.
+
+The palace is the user's own life, not a fictional building. Cognitive work on the
+method of loci (Maguire; Vector-HaSH, Nature 2025) says recall works when new
+memories bind to stable, distinctive loci. A 2026 critique of "MemPalace" systems
+shows that naming vector filters "wings" does not improve retrieval. Mimo therefore
+keeps loci real: a calendar year, a person, a place you stood in, and you.
+
+Architecture highlights:
+1. Deterministic temporal intent (Zep / LongMemEval) so "in 2026" and "right now" do not collapse.
+2. HippoRAG 2 bipartite graph (entities and passages) scored with Personalized PageRank.
+3. A-Mem neighbor expansion: a retrieved memory also brings the memories linked to it.
+4. Year corridor: a chronological walk of everything recorded in a year, selected by time, not by whether the year numeral appears in the text.
+5. Generative Agents triad (relevance, importance, recency) plus a LongMemEval abstention gate.
+6. A grounding lock after the language model: an answer that names a person or year absent from the evidence is replaced with the record itself.
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from difflib import SequenceMatcher
+import inspect
+import math
+import re
+
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from app.database import fts_search_unit_ids
+from app.models import (
+    Entity,
+    Fact,
+    Interpretation,
+    MemoryLink,
+    MemoryUnit,
+    MemoryUnitEntity,
+    Relationship,
+    Source,
+    User,
+)
+from app.schemas import AskResponse, ChatTurn, EntityRead, EvidenceCitation, PalaceStep
+from app.services.llm import (
+    cosine_similarity,
+    embed_text,
+    reply_conversational,
+    synthesize_grounded_answer,
+)
+
+_STOPWORDS = {
+    "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+    "did", "does", "do", "is", "are", "was", "were", "have", "has", "had",
+    "the", "a", "an", "in", "on", "at", "to", "for", "of", "with", "about", "abt",
+    "my", "me", "i", "myself", "you", "your", "yourself", "u", "ur", "r",
+    "any", "someone", "anyone", "that", "this", "there",
+    "can", "could", "would", "should", "tell", "know", "knows", "known",
+    "say", "said", "dint", "didnt", "dont", "pls", "please",
+    "currently", "now", "today", "latest", "right", "used", "before",
+    "explain", "detail", "details", "everything", "thing", "things", "stuff",
+}
+
+_CURRENT_TIME_MARKERS = ("currently", "right now", "nowadays", "these days", "latest", "now")
+_HISTORICAL_MARKERS = ("evolve", "evolution", "changed", "used to", "history", "over time", "before")
+
+
+@dataclass
+class TemporalIntent:
+    """Deterministic temporal scope extracted from a user question."""
+
+    target_year: int | None
+    mode: str  # current | year_scoped | evolution | all
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+
+def _parse_target_date(text: str) -> date | None:
+    """Parse an explicit calendar date (e.g. '15 th dec 2026', '2026-12-15', 'today', 'yesterday')."""
+    q = text.lower()
+    now_local = datetime.now().astimezone()
+    if re.search(r"\btoday\b", q):
+        return now_local.date()
+    if re.search(r"\byesterday\b", q):
+        return now_local.date() - timedelta(days=1)
+
+    iso_match = re.search(r"\b(19\d{2}|20\d{2})-(\d{1,2})-(\d{1,2})\b", q)
+    if iso_match:
+        try:
+            return date(int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3)))
+        except ValueError:
+            pass
+
+    dmy_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](19\d{2}|20\d{2})\b", q)
+    if dmy_match:
+        try:
+            return date(int(dmy_match.group(3)), int(dmy_match.group(2)), int(dmy_match.group(1)))
+        except ValueError:
+            pass
+
+    month_names = "|".join(_MONTH_MAP.keys())
+    # e.g. "15 th dec 2026", "15th december", "15 dec 2026"
+    m1 = re.search(rf"\b(\d{{1,2}})\s*(?:st|nd|rd|th)?\s+(?:of\s+)?({month_names})(?:,?\s+(19\d{{2}}|20\d{{2}}))?\b", q)
+    if m1:
+        day_val = int(m1.group(1))
+        month_val = _MONTH_MAP[m1.group(2)]
+        year_val = int(m1.group(3)) if m1.group(3) else now_local.year
+        try:
+            return date(year_val, month_val, day_val)
+        except ValueError:
+            pass
+
+    # e.g. "dec 15, 2026", "december 15th 2026"
+    m2 = re.search(rf"\b({month_names})\s+(\d{{1,2}})\s*(?:st|nd|rd|th)?(?:,?\s+(19\d{{2}}|20\d{{2}}))?\b", q)
+    if m2:
+        month_val = _MONTH_MAP[m2.group(1)]
+        day_val = int(m2.group(2))
+        year_val = int(m2.group(3)) if m2.group(3) else now_local.year
+        try:
+            return date(year_val, month_val, day_val)
+        except ValueError:
+            pass
+
+    return None
+
+
+def _is_self_profile_query(question: str) -> bool:
+    """Return True when the user is asking broadly about themselves / their own profile."""
+    q = question.lower().strip()
+    return bool(
+        re.search(
+            r"\b(about\s+myself|abt\s+myself|about\s+me|abt\s+me|my\s+profile|who\s+am\s+i|describe\s+me|know\s+about\s+me|know\s+abt\s+me|tell\s+me\s+about\s+me|what\s+do\s+i\s+like|my\s+likes|my\s+hobbies)\b",
+            q,
+        )
+    )
+
+
+def _is_live_web_query(question: str) -> bool:
+    """Return True when the user asks for live external/web data (weather, news, stocks, scores)."""
+    q = question.lower()
+    return bool(
+        re.search(
+            r"\b(weather|temperature|forecast|humidity|news|headlines|breaking news|stock price|stocks|share price|crypto|bitcoin|match score|cricket score|live score|traffic|flight status|search the web|from the web|on google)\b",
+            q,
+        )
+    )
+
+
+def _has_pronoun_reference(question: str) -> bool:
+    return bool(
+        re.search(r"\b(he|him|his|she|her|hers|they|them|their|theirs)\b", question.lower())
+    )
+
+
+def _is_followup_detail_query(question: str) -> bool:
+    q = question.lower().strip()
+    return bool(
+        re.search(
+            r"\b(entire\s+day|whole\s+day|that\s+day|all\s+day|explain|in\s+detail|details|elaborate|tell\s+me\s+more|what\s+else|more\s+about\s+(?:it|that|today|him|her|them)|what\s+about\s+(?:him|her|them|it|that)|i\s+asked|who\s+is\s+(?:he|she)|what\s+does\s+(?:he|she)\s+do|where\s+does\s+(?:he|she))\b",
+            q,
+        )
+    )
+
+
+def _relative_year(q_lower: str) -> int | None:
+    """Resolve 'last year', 'this year', and '3 years ago' to a calendar year."""
+    now_year = datetime.now().astimezone().year
+    if re.search(r"\blast year\b", q_lower):
+        return now_year - 1
+    if re.search(r"\bthis year\b", q_lower):
+        return now_year
+    ago = re.search(r"\b(\d{1,2})\s+years?\s+ago\b", q_lower)
+    if ago:
+        n = int(ago.group(1))
+        if 1 <= n <= 80:
+            return now_year - n
+    return None
+
+
+def _parse_temporal_intent(question: str) -> TemporalIntent:
+    q_lower = question.lower()
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", q_lower)
+    if year_match:
+        return TemporalIntent(target_year=int(year_match.group(1)), mode="year_scoped")
+    relative = _relative_year(q_lower)
+    if relative is not None:
+        return TemporalIntent(target_year=relative, mode="year_scoped")
+    if any(m in q_lower for m in _HISTORICAL_MARKERS):
+        return TemporalIntent(target_year=None, mode="evolution")
+    if any(re.search(rf"\b{re.escape(m)}\b", q_lower) for m in _CURRENT_TIME_MARKERS):
+        return TemporalIntent(target_year=None, mode="current")
+    return TemporalIntent(target_year=None, mode="all")
+
+
+_YEAR_WALK_RE = re.compile(
+    r"\b("
+    r"what happened|what was going on|what was i doing|what did i do|"
+    r"how was i|who did i meet|where was i|where did i go|"
+    r"trace|walk me through|my life in|memories from|look back|that year|my year"
+    r")\b"
+)
+
+
+def _is_life_year_walk(question: str, intent: TemporalIntent) -> bool:
+    """True when the user wants the whole year walked in order, not one fact from it.
+
+    A specific question that merely mentions a year ("career in 2026") stays on the
+    fact filter. Dumping the year would bury the answer in unrelated days (LoCoMo).
+    """
+    if intent.mode != "year_scoped" or intent.target_year is None:
+        return False
+    # A specific calendar day already has its own chronological walk.
+    if _parse_target_date(question) is not None:
+        return False
+    if _YEAR_WALK_RE.search(question.lower()):
+        return True
+    terms = _extract_query_terms(question)
+    non_year = [t for t in terms if not re.fullmatch(r"(19|20)\d{2}", t)]
+    return len(non_year) <= 1
+
+
+def _year_corridor(db: Session, user_id: str, year: int) -> tuple[list[str], list[tuple[Source, str]]]:
+    """Chronological walk of one year, keyed by when life happened.
+
+    Selection uses record time and event time. A memory filed in 2019 is found
+    even when the note never contains the digits 2019.
+    """
+    year_start = datetime(year, 1, 1, tzinfo=timezone.utc)
+    year_end = datetime(year, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    filed: dict[str, tuple[Source, str, datetime]] = {}
+
+    sources = db.scalars(
+        select(Source)
+        .where(Source.user_id == user_id, Source.deleted_at.is_(None))
+        .order_by(Source.recorded_at.asc())
+    ).all()
+    for src in sources:
+        recorded = _ensure_utc(src.recorded_at)
+        body = (src.raw_text or src.transcript_text or "").strip()
+        if body and year_start <= recorded <= year_end:
+            filed[src.id] = (src, body, recorded)
+
+    units = db.scalars(
+        select(MemoryUnit).where(
+            MemoryUnit.user_id == user_id,
+            MemoryUnit.event_time_start.is_not(None),
+        )
+    ).all()
+    for unit in units:
+        if unit.event_time_start is None or unit.source_id in filed:
+            continue
+        event_at = _ensure_utc(unit.event_time_start)
+        if not (year_start <= event_at <= year_end):
+            continue
+        src = db.get(Source, unit.source_id)
+        if src is None or src.deleted_at is not None:
+            continue
+        body = (unit.content_text or src.raw_text or src.transcript_text or "").strip()
+        if body:
+            filed[src.id] = (src, body, event_at)
+
+    ordered = sorted(filed.values(), key=lambda row: row[2])
+    shown = ordered[:24]
+    lines = [
+        f"[corridor:{year}] {len(ordered)} memories are filed in {year}. "
+        f"The lines below are {len(shown)} of them, in time order. "
+        "Do not invent anything for the ones not shown."
+    ]
+    citations: list[tuple[Source, str]] = []
+    for src, body, when in shown:
+        local_when = when.astimezone()
+        place = f" at {src.captured_place_name}" if src.captured_place_name else ""
+        stamp = local_when.strftime("%Y-%m-%d")
+        lines.append(f"[{src.id}] ({stamp}{place}, {src.source_type}) Memory: {body}")
+        citations.append((src, body))
+    if len(ordered) == 0:
+        return [], []
+    return lines, citations
+
+
+def _linked_neighbor_blocks(
+    db: Session,
+    user_id: str,
+    chosen_ids: list[str],
+    limit: int = 3,
+    skip_state_updates: bool = False,
+) -> list[tuple[str, Source, str]]:
+    """A-Mem box: once a memory is recalled, open the memories linked to it."""
+    if not chosen_ids:
+        return []
+    chosen = set(chosen_ids)
+    links = db.scalars(
+        select(MemoryLink).where(
+            MemoryLink.user_id == user_id,
+            or_(
+                MemoryLink.from_unit_id.in_(chosen_ids),
+                MemoryLink.to_unit_id.in_(chosen_ids),
+            ),
+        )
+    ).all()
+    opened: list[tuple[str, Source, str]] = []
+    seen = set(chosen)
+    for link in links:
+        if len(opened) >= limit:
+            break
+        if skip_state_updates and link.link_type == "state_update":
+            continue
+        if link.from_unit_id in chosen and link.to_unit_id in chosen:
+            continue
+        other_id = link.to_unit_id if link.from_unit_id in chosen else link.from_unit_id
+        if other_id in seen:
+            continue
+        other = db.get(MemoryUnit, other_id)
+        if other is None or other.user_id != user_id:
+            continue
+        src = db.get(Source, other.source_id)
+        if src is None or src.deleted_at is not None:
+            continue
+        seen.add(other_id)
+        reason = link.link_type.replace("_", " ")
+        block = (
+            f"[{src.id}] (linked memory, {reason}, recorded {src.recorded_at.date()}) "
+            f"Memory: {other.content_text}"
+        )
+        opened.append((block, src, other.content_text))
+    return opened
+
+
+def _answer_conflicts_with_record(
+    db: Session, user_id: str, question: str, answer: str, evidence_text: str
+) -> bool:
+    """Reject an answer that names a stored person or a year the record does not contain."""
+    if re.fullmatch(
+        r"(?is).{0,120}(couldn.?t find|could not find|wasn.?t recorded|was not recorded|not recorded|no record).{0,80}",
+        answer.strip(),
+    ):
+        return True
+    evidence_lower = evidence_text.lower()
+    names = db.scalars(
+        select(Entity.canonical_name).where(
+            Entity.user_id == user_id,
+            Entity.merged_into_id.is_(None),
+            Entity.is_self.is_(False),
+        )
+    ).all()
+    for name in names:
+        clean = (name or "").strip()
+        if len(clean) < 4 or clean.lower() in {"user", "self", "mimo", "memory palace"}:
+            continue
+        if re.search(rf"\b{re.escape(clean)}\b", answer, flags=re.IGNORECASE) and clean.lower() not in evidence_lower:
+            return True
+    question_years = set(re.findall(r"\b(?:19|20)\d{2}\b", question))
+    for year in re.findall(r"\b(?:19|20)\d{2}\b", answer):
+        if year not in evidence_text and year not in question_years:
+            return True
+    return False
+
+
+def _faithful_record(evidence_blocks: list[str]) -> str:
+    """Speak the retrieved record directly when the model would add something new."""
+    lines: list[str] = []
+    for block in evidence_blocks:
+        if block.startswith("[corridor:") or block.startswith("[directory:") or block.startswith("[profile:"):
+            cleaned = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
+        else:
+            cleaned = re.sub(r"^\[[^\]]+\]\s*(\([^)]*\)\s*)?", "", block).strip()
+        if cleaned and cleaned not in lines:
+            lines.append(cleaned[:360])
+        if len(lines) >= 8:
+            break
+    if not lines:
+        return "I couldn't find a record of that in your memories."
+    return "From what you recorded:\n" + "\n".join(f"• {line}" for line in lines)
+
+
+def _palace_route(
+    intent: TemporalIntent,
+    matched_entities: list[Entity],
+    include_self: bool,
+    citations: list[EvidenceCitation],
+    sources_by_id: dict[str, Source],
+) -> list[PalaceStep]:
+    """Label the loci the answer actually stood on. Labels are not used to retrieve."""
+    steps: list[PalaceStep] = []
+    seen: set[str] = set()
+
+    def add(wing: str, label: str) -> None:
+        key = f"{wing}:{label.strip().lower()}"
+        if not label.strip() or key in seen or len(steps) >= 6:
+            return
+        seen.add(key)
+        steps.append(PalaceStep(wing=wing, label=label.strip()))
+
+    if intent.mode == "year_scoped" and intent.target_year is not None:
+        add("time", str(intent.target_year))
+    elif intent.mode == "evolution":
+        add("time", "Across the years")
+    for entity in matched_entities:
+        if entity.entity_type == "place":
+            add("earth", entity.canonical_name)
+        elif entity.entity_type == "person" and not entity.is_self:
+            add("people", entity.canonical_name)
+        elif entity.entity_type not in {"person", "place"}:
+            add("knowledge", entity.canonical_name)
+    years: list[int] = []
+    for citation in citations:
+        src = sources_by_id.get(citation.source_id)
+        if src and src.captured_place_name:
+            add("earth", src.captured_place_name)
+        if citation.recorded_at is not None:
+            years.append(_ensure_utc(citation.recorded_at).year)
+    if years and intent.mode != "year_scoped":
+        earliest, latest = min(years), max(years)
+        add("time", str(earliest) if earliest == latest else f"{earliest}–{latest}")
+    if include_self:
+        add("self", "You")
+    return steps
+
+
+def _fact_matches_temporal_intent(fact: Fact, intent: TemporalIntent) -> bool:
+    """Apply Zep-style bi-temporal validity filtering."""
+    if intent.mode == "current":
+        return fact.valid_until is None
+    if intent.mode == "year_scoped" and intent.target_year is not None:
+        year_start = datetime(intent.target_year, 1, 1, tzinfo=timezone.utc)
+        year_end = datetime(intent.target_year, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+        v_from = _ensure_utc(fact.valid_from)
+        v_until = _ensure_utc(fact.valid_until) if fact.valid_until else None
+        return v_from <= year_end and (v_until is None or v_until >= year_start)
+    return True
+
+
+def _extract_query_terms(question: str) -> list[str]:
+    tokens = re.findall(r"[A-Za-z0-9']+", question.lower().replace("_", " "))
+    return [t for t in tokens if len(t) >= 2 and t not in _STOPWORDS]
+
+
+def _text_term_hits(text: str, terms: list[str]) -> int:
+    normalized = text.lower().replace("_", " ")
+    words = re.findall(r"[a-z0-9']+", normalized)
+    hits = 0
+    for t in terms:
+        if re.search(rf"\b{re.escape(t)}\b", normalized):
+            hits += 1
+        elif len(t) >= 4 and any(
+            w.startswith(t) or t.startswith(w) or SequenceMatcher(None, t, w).ratio() >= 0.84
+            for w in words
+            if len(w) >= 4
+        ):
+            hits += 1
+    return hits
+
+
+def _find_matching_entities(
+    db: Session, user_id: str, question: str, clarify_entity_id: str | None
+) -> tuple[list[Entity], list[Entity]]:
+    """Return (matched_entities, ambiguous_person_options)."""
+    if clarify_entity_id:
+        chosen = db.get(Entity, clarify_entity_id)
+        if chosen and chosen.user_id == user_id:
+            return [chosen], []
+
+    active_entities = db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.merged_into_id.is_(None),
+            Entity.is_self.is_(False),
+        )
+    ).all()
+
+    q_lower = question.lower()
+    q_compact = re.sub(r"[^a-z0-9]+", "", q_lower)
+    matched: list[Entity] = []
+    name_groups: dict[str, list[Entity]] = {}
+
+    for ent in active_entities:
+        candidates = [ent.canonical_name.lower(), *(a.lower() for a in (ent.aliases or []))]
+        for cname in candidates:
+            cname_compact = re.sub(r"[^a-z0-9]+", "", cname)
+            if (len(cname) >= 2 and re.search(rf"\b{re.escape(cname)}\b", q_lower)) or (
+                len(cname_compact) >= 5 and cname_compact in q_compact
+            ):
+                matched.append(ent)
+                if ent.entity_type == "person":
+                    base_key = cname.split(" (")[0]
+                    name_groups.setdefault(base_key, []).append(ent)
+                break
+
+    for group in name_groups.values():
+        if len(group) >= 2:
+            return [], group
+
+    # Fuzzy / space-insensitive fallback for Whisper/spacing variations
+    # (e.g. Manindra <-> Manendra, yelamanchili <-> El Manchi, airforce <-> Indian Air Force)
+    if not matched:
+        q_tokens = [t for t in re.findall(r"[a-z]{4,}", q_lower) if t not in _STOPWORDS]
+        for ent in active_entities:
+            if ent.entity_type not in {"person", "place", "organization"}:
+                continue
+            candidates = [ent.canonical_name.lower(), *(a.lower() for a in (ent.aliases or []))]
+            for cname in candidates:
+                base = cname.split(" (")[0].strip()
+                base_compact = base.replace(" ", "")
+                if len(base) < 4:
+                    continue
+                for tok in q_tokens:
+                    threshold = 0.78 if (ent.entity_type in {"place", "organization"} and len(tok) >= 7) else 0.84
+                    if (
+                        (len(tok) >= 6 and tok in base_compact)
+                        or SequenceMatcher(None, tok, base).ratio() >= threshold
+                        or SequenceMatcher(None, tok, base_compact).ratio() >= threshold
+                    ):
+                        matched.append(ent)
+                        if ent.entity_type == "person":
+                            name_groups.setdefault(base, []).append(ent)
+                        break
+                if ent in matched:
+                    break
+        for group in name_groups.values():
+            if len(group) >= 2:
+                return [], group
+
+    return matched, []
+
+
+def _run_personalized_pagerank(
+    db: Session,
+    user_id: str,
+    seed_entity_ids: list[str],
+    seed_unit_ids: list[str],
+    alpha: float = 0.85,
+    iterations: int = 15,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """HippoRAG 2 Personalized PageRank over bipartite Entity <-> MemoryUnit graph."""
+    adj: dict[str, list[tuple[str, float]]] = defaultdict(list)
+
+    def add_undirected(u: str, v: str, weight: float) -> None:
+        adj[u].append((v, weight))
+        adj[v].append((u, weight))
+
+    for rel in db.scalars(select(Relationship).where(Relationship.user_id == user_id)).all():
+        add_undirected(f"e:{rel.from_entity_id}", f"e:{rel.to_entity_id}", rel.confidence)
+
+    for mue in db.scalars(select(MemoryUnitEntity).where(MemoryUnitEntity.user_id == user_id)).all():
+        add_undirected(f"u:{mue.memory_unit_id}", f"e:{mue.entity_id}", 1.0)
+
+    for link in db.scalars(select(MemoryLink).where(MemoryLink.user_id == user_id)).all():
+        add_undirected(f"u:{link.from_unit_id}", f"u:{link.to_unit_id}", link.weight)
+
+    seed_weights: dict[str, float] = {}
+    for eid in seed_entity_ids:
+        seed_weights[f"e:{eid}"] = seed_weights.get(f"e:{eid}", 0.0) + 1.0
+    for uid in seed_unit_ids:
+        seed_weights[f"u:{uid}"] = seed_weights.get(f"u:{uid}", 0.0) + 0.5
+
+    total_seed = sum(seed_weights.values())
+    if total_seed == 0.0 or not adj:
+        return {}, {}
+
+    personalization = {node: w / total_seed for node, w in seed_weights.items()}
+    scores = dict(personalization)
+
+    for _ in range(iterations):
+        next_scores: dict[str, float] = {n: (1.0 - alpha) * w for n, w in personalization.items()}
+        for node, score in scores.items():
+            neighbors = adj.get(node)
+            if not neighbors:
+                continue
+            total_w = sum(w for _, w in neighbors) or 1.0
+            for neighbor, w in neighbors:
+                next_scores[neighbor] = next_scores.get(neighbor, 0.0) + alpha * score * (w / total_w)
+        scores = next_scores
+
+    entity_scores = {k[2:]: v for k, v in scores.items() if k.startswith("e:")}
+    unit_scores = {k[2:]: v for k, v in scores.items() if k.startswith("u:")}
+    return entity_scores, unit_scores
+
+
+def _looks_like_memory_query(
+    question: str, matched_entities: list[Entity], target_date: date | None = None
+) -> bool:
+    """Return True when the user is asking about personal memories, facts, people, places, or dates."""
+    if matched_entities or target_date is not None:
+        return True
+    q = question.lower().strip()
+    if re.search(
+        r"\b(my|mine|did i|have i|was i|were my|do i|iknow|anyone from|someone from|know anyone|i went|i met|i visited|i lent|i borrowed|i bought|i said|i told|memory|memories|remember|remind|lent|borrowed|visited|met|book|passport|entire day|whole day|that day|20\d\d|19\d\d|yesterday|last year|last month|last week)\b",
+        q,
+    ):
+        return True
+    if re.search(r"\b(who|whom|whose|when|where)\b", q) and not re.search(
+        r"\b(you|your|yours|mimo)\b", q
+    ):
+        return True
+    return False
+
+
+def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> str | None:
+    """Reply naturally to simple greetings, routine questions, and small-talk without hitting abstention."""
+    q = re.sub(r"[^a-z0-9\s]", "", question.lower()).strip()
+    if not q:
+        return None
+    user = db.get(User, user_id)
+    name_part = f" {user.display_name.strip()}" if (user and user.display_name) else ""
+    now = datetime.now().astimezone()
+
+    if q in {
+        "hi",
+        "hello",
+        "hey",
+        "hey mimo",
+        "ok mimo",
+        "mimo",
+        "yo",
+        "hii",
+        "hiii",
+        "namaste",
+        "good morning",
+        "good afternoon",
+        "good evening",
+    } or re.match(
+        r"^(?:hi|hello|hey|good morning|good afternoon|good evening|namaste)\b(?:\s+mimo|\s+there)?$",
+        q,
+    ):
+        return f"Hi{name_part}! I'm Mimo, your memory assistant. Ask me anything about people you've met, places you've been, or memories you've recorded."
+    if re.search(
+        r"\b(?:how\s+(?:are|r)\s+(?:you|u)|how\s+(?:is|s)\s+it\s+going|hows\s+it\s+going|whats\s+up|what\s+is\s+up|how\s+(?:is|s)\s+your\s+day|how\s+are\s+things|are\s+you\s+there|can\s+you\s+hear\s+me)\b",
+        q,
+    ):
+        return f"Doing great{name_part}! Ready whenever you want to recall a memory, person, place, or reminder."
+    if re.search(r"\b(?:what\s+(?:time|is\s+the\s+time)|whats\s+the\s+time|current\s+time|tell\s+me\s+the\s+time)\b", q):
+        return f"It's {now.strftime('%I:%M %p').lstrip('0')}."
+    if re.search(
+        r"\b(?:what\s+(?:day|date)\s+is\s+(?:it|today)|what\s+is\s+todays?\s+date|whats\s+(?:the\s+date|todays\s+date)|today\s+date|todays\s+date)\b",
+        q,
+    ):
+        return f"Today is {now.strftime('%A, %B %d, %Y')}."
+    if re.search(r"\b(?:who\s+(?:are|r)\s+(?:you|u)|what\s+are\s+you|what\s+is\s+your\s+name|whats\s+your\s+name|what\s+can\s+you\s+do|how\s+can\s+you\s+help|what\s+do\s+you\s+do)\b", q) or q == "help":
+        return "I'm Mimo — your personal memory assistant. I remember your notes, voice captures, people, places, and reminders, and I can also help with everyday questions."
+    if re.search(r"\b(?:who\s+am\s+i|what\s+is\s+my\s+name|whats\s+my\s+name)\b", q) and user and user.display_name:
+        return f"You're {user.display_name.strip()}!"
+    if re.search(r"\b(?:nice\s+to\s+meet\s+you|good\s+to\s+see\s+you)\b", q):
+        return f"Nice to see you too{name_part}! How can I help today?"
+    if q in {
+        "good",
+        "great",
+        "nice",
+        "awesome",
+        "cool",
+        "amazing",
+        "perfect",
+        "super",
+        "ok",
+        "okay",
+        "alright",
+        "got it",
+        "makes sense",
+        "good job",
+        "well done",
+        "nice job",
+        "nice work",
+        "great job",
+        "thats good",
+        "that is good",
+        "sounds good",
+    }:
+        return f"Glad to help{name_part}! Let me know whenever you want to check anything else."
+    if re.search(r"\b(?:thanks|thank\s+you|thx|ty)\b", q) and len(q.split()) <= 5:
+        return "You're welcome! Let me know whenever you want to look something up."
+    if re.search(r"\b(?:bye|goodbye|see\s+you|good\s+night)\b", q) and len(q.split()) <= 5:
+        return f"Take care{name_part}! Your memories are safe here."
+    return None
+
+
+def answer_question(
+    db: Session,
+    user_id: str,
+    question: str,
+    clarify_entity_id: str | None = None,
+    history: list[ChatTurn] | None = None,
+) -> AskResponse:
+    """Execute research-backed hybrid retrieval and return a strictly grounded, cited answer."""
+    greeting_reply = _conversational_greeting_reply(db, user_id, question)
+    if greeting_reply:
+        return AskResponse(answer=greeting_reply, status="answered")
+
+    if _is_live_web_query(question):
+        return AskResponse(
+            answer="I'm Mimo, your personal memory assistant — I can answer questions from your own recorded memories, not live information from the web.",
+            status="not_found",
+            citations=[],
+        )
+
+    matched_entities, ambiguous_people = _find_matching_entities(
+        db, user_id, question, clarify_entity_id
+    )
+    if ambiguous_people:
+        names = ", ".join(p.canonical_name for p in ambiguous_people)
+        return AskResponse(
+            answer=f"Multiple people in your memories match that name ({names}). Which one do you mean?",
+            status="needs_clarification",
+            clarification_options=[EntityRead.model_validate(p) for p in ambiguous_people],
+        )
+
+    target_date = _parse_target_date(question)
+    is_followup = _is_followup_detail_query(question)
+    has_pronoun = _has_pronoun_reference(question)
+    if history and (is_followup or has_pronoun):
+        if target_date is None:
+            for turn in reversed(history[-6:]):
+                parsed = _parse_target_date(turn.text)
+                if parsed is not None:
+                    target_date = parsed
+                    break
+        if not matched_entities:
+            for turn in reversed(history[-8:]):
+                prev_entities, _ = _find_matching_entities(db, user_id, turn.text, None)
+                if prev_entities:
+                    person_matches = [e for e in prev_entities if e.entity_type == "person"]
+                    matched_entities = person_matches if (has_pronoun and person_matches) else prev_entities
+                    break
+        # If user asks "explain in detail abt the entire day" without a prior date, default to today
+        if target_date is None and re.search(r"\b(entire\s+day|whole\s+day|all\s+day)\b", question.lower()):
+            target_date = datetime.now().astimezone().date()
+
+    temporal_intent = _parse_temporal_intent(question)
+    terms = _extract_query_terms(question)
+
+    # Identify SELF seed only when explicitly matched or querying evolution/history;
+    # avoid letting hub SELF pollute unrelated abstention queries.
+    self_entity = db.scalar(
+        select(Entity).where(Entity.user_id == user_id, Entity.is_self.is_(True))
+    )
+    seed_entity_ids = [e.id for e in matched_entities]
+    include_self_facts = False
+    if self_entity and (
+        any(re.search(rf"\b{w}\b", question.lower()) for w in ("i", "my", "me", "myself"))
+        or temporal_intent.mode in {"evolution", "current"}
+    ):
+        include_self_facts = True
+        if temporal_intent.mode == "evolution" and self_entity.id not in seed_entity_ids:
+            seed_entity_ids.append(self_entity.id)
+
+    # Bound candidate MemoryUnits via FTS5 BM25 + matched entity links + recent 250 units
+    # so retrieval stays fast even at 50,000+ memories over decades.
+    fts_ranked_ids = fts_search_unit_ids(db, user_id, terms, limit=60)
+    fts_rank_map = {uid: (len(fts_ranked_ids) - idx) / max(len(fts_ranked_ids), 1) for idx, uid in enumerate(fts_ranked_ids)}
+
+    linked_unit_ids = (
+        list(
+            db.scalars(
+                select(MemoryUnitEntity.memory_unit_id).where(
+                    MemoryUnitEntity.entity_id.in_(seed_entity_ids)
+                )
+            ).all()
+        )
+        if seed_entity_ids
+        else []
+    )
+    candidate_ids = set(fts_ranked_ids) | set(linked_unit_ids)
+
+    recent_units = db.scalars(
+        select(MemoryUnit)
+        .where(MemoryUnit.user_id == user_id)
+        .order_by(MemoryUnit.created_at.desc())
+        .limit(250)
+    ).all()
+    units_by_id = {u.id: u for u in recent_units}
+    missing_ids = [uid for uid in candidate_ids if uid not in units_by_id]
+    if missing_ids:
+        extra_units = db.scalars(
+            select(MemoryUnit).where(MemoryUnit.user_id == user_id, MemoryUnit.id.in_(missing_ids))
+        ).all()
+        for u in extra_units:
+            units_by_id[u.id] = u
+    all_units = list(units_by_id.values())
+    q_embed = embed_text(question)
+
+    unit_kw_scores: dict[str, float] = {}
+    unit_vec_scores: dict[str, float] = {}
+    unit_kw_hits: dict[str, int] = {}
+
+    for unit in all_units:
+        hits = _text_term_hits(unit.content_text, terms)
+        kw_score = (hits / max(len(terms), 1)) + 0.35 * fts_rank_map.get(unit.id, 0.0)
+        vec_score = cosine_similarity(q_embed, unit.embedding) if (q_embed and unit.embedding) else 0.0
+        unit_kw_hits[unit.id] = hits
+        unit_kw_scores[unit.id] = kw_score
+        unit_vec_scores[unit.id] = vec_score
+
+    superseded_unit_ids: set[str] = set()
+    if temporal_intent.mode == "current":
+        superseded_unit_ids = set(
+            db.scalars(
+                select(MemoryLink.to_unit_id).where(
+                    MemoryLink.user_id == user_id,
+                    MemoryLink.link_type == "state_update",
+                )
+            ).all()
+        )
+
+    # Strict seed selection for HippoRAG 2 PPR
+    min_required_hits = min(2, len(terms)) if terms else 1
+    seed_unit_ids = [
+        uid
+        for uid in unit_kw_scores
+        if (terms and unit_kw_hits[uid] >= min_required_hits)
+        or unit_vec_scores[uid] >= 0.55
+    ]
+
+    ppr_entity_scores, ppr_unit_scores = _run_personalized_pagerank(
+        db=db,
+        user_id=user_id,
+        seed_entity_ids=seed_entity_ids,
+        seed_unit_ids=seed_unit_ids,
+    )
+
+    evidence_blocks: list[str] = []
+    citations_by_source: dict[str, EvidenceCitation] = {}
+
+    def add_source_citation(source: Source, excerpt: str, epistemic_status: str) -> None:
+        if source.deleted_at is not None:
+            return
+        if source.id not in citations_by_source:
+            citations_by_source[source.id] = EvidenceCitation(
+                source_id=source.id,
+                source_type=source.source_type,
+                recorded_at=source.recorded_at,
+                excerpt=excerpt[:280],
+                epistemic_status=epistemic_status,
+            )
+
+    # 1. Ranked Graph Entities -> Relationships & Temporally-Filtered Facts
+    top_entity_ids = [
+        eid
+        for eid, score in sorted(ppr_entity_scores.items(), key=lambda x: x[1], reverse=True)
+        if score >= 0.01
+    ] or list(seed_entity_ids)
+
+    fact_entity_ids = list(top_entity_ids)
+    if include_self_facts and self_entity and self_entity.id not in fact_entity_ids:
+        fact_entity_ids.append(self_entity.id)
+
+    if fact_entity_ids:
+        entities_by_id = {
+            e.id: e
+            for e in db.scalars(select(Entity).where(Entity.user_id == user_id)).all()
+        }
+
+        if top_entity_ids:
+            rels = db.scalars(
+                select(Relationship).where(
+                    Relationship.user_id == user_id,
+                    or_(
+                        Relationship.from_entity_id.in_(top_entity_ids),
+                        Relationship.to_entity_id.in_(top_entity_ids),
+                    ),
+                )
+            ).all()
+            for rel in rels:
+                src = db.get(Source, rel.source_id)
+                if not src or src.deleted_at is not None:
+                    continue
+                from_name = entities_by_id[rel.from_entity_id].canonical_name if rel.from_entity_id in entities_by_id else rel.from_entity_id
+                to_name = entities_by_id[rel.to_entity_id].canonical_name if rel.to_entity_id in entities_by_id else rel.to_entity_id
+                evidence_blocks.append(
+                    f"[{src.id}] ({rel.epistemic_status}) Relationship: {from_name} --[{rel.relation_type}]--> {to_name}"
+                )
+                add_source_citation(src, src.raw_text or src.transcript_text or "", rel.epistemic_status)
+
+        # Also match active relationships whose relation_type matches query terms (e.g. "family", "colleague")
+        if terms:
+            family_syns = {"family", "grandma", "grandmother", "grandfather", "mother", "father", "mom", "dad", "brother", "sister", "sibling", "son", "daughter", "wife", "husband", "cousin"}
+            term_set = set(terms)
+            if "family" in term_set or "relatives" in term_set:
+                term_set |= family_syns
+            all_active_rels = db.scalars(
+                select(Relationship).where(Relationship.user_id == user_id, Relationship.valid_until.is_(None))
+            ).all()
+            seen_rel_blocks = set(evidence_blocks)
+            for rel in all_active_rels:
+                rel_words = set(rel.relation_type.lower().replace("_", " ").split())
+                if not (rel_words & term_set):
+                    continue
+                src = db.get(Source, rel.source_id)
+                if not src or src.deleted_at is not None:
+                    continue
+                from_name = entities_by_id[rel.from_entity_id].canonical_name if rel.from_entity_id in entities_by_id else rel.from_entity_id
+                to_name = entities_by_id[rel.to_entity_id].canonical_name if rel.to_entity_id in entities_by_id else rel.to_entity_id
+                block = f"[{src.id}] ({rel.epistemic_status}) Relationship: {from_name} --[{rel.relation_type}]--> {to_name}"
+                if block not in seen_rel_blocks:
+                    evidence_blocks.append(block)
+                    seen_rel_blocks.add(block)
+                add_source_citation(src, src.raw_text or src.transcript_text or "", rel.epistemic_status)
+
+        facts = db.scalars(
+            select(Fact)
+            .where(
+                Fact.user_id == user_id,
+                Fact.epistemic_status != "retracted",
+                or_(
+                    Fact.subject_entity_id.in_(fact_entity_ids),
+                    Fact.object_entity_id.in_(fact_entity_ids),
+                ),
+            )
+            .order_by(Fact.valid_from.asc())
+        ).all()
+
+        non_year_terms = [t for t in terms if not re.fullmatch(r"(19\d{2}|20\d{2})", t)]
+        is_self_overview = _is_self_profile_query(question)
+        if is_self_overview:
+            user_obj = db.get(User, user_id)
+            if user_obj:
+                profile_bits: list[str] = []
+                if user_obj.display_name:
+                    profile_bits.append(f"name is {user_obj.display_name}")
+                if user_obj.gender:
+                    profile_bits.append(f"gender is {user_obj.gender}")
+                if user_obj.date_of_birth:
+                    profile_bits.append(f"date of birth is {user_obj.date_of_birth}")
+                if profile_bits:
+                    evidence_blocks.append(f"[profile:{user_obj.id}] User Profile: {', '.join(profile_bits)}")
+
+        _TRANSIENT_SELF_PREFIXES = (
+            "has_feeling",
+            "developed_feeling",
+            "feeling",
+            "ate",
+            "has_reminder",
+            "reminder",
+            "plan_to_do",
+            "plan_to_complete",
+            "has_intention",
+            "has_left",
+            "needs_to_study",
+        )
+
+        for f in facts:
+            if not _fact_matches_temporal_intent(f, temporal_intent):
+                continue
+            # Prevent dumping unrelated SELF facts on weak predicate-only overlap (e.g. "favorite spacecraft" vs "favorite_coffee"),
+            # while always matching if a query term hits the fact's object_value (e.g. "maggi" in "cheese maggie")
+            # or if the user is asking broadly about themselves ("tell me abt myself").
+            if self_entity and f.subject_entity_id == self_entity.id and not matched_entities:
+                if is_self_overview and f.predicate.lower().startswith(_TRANSIENT_SELF_PREFIXES):
+                    continue
+                if temporal_intent.mode != "evolution" and not is_self_overview and non_year_terms:
+                    fact_text = f"{f.predicate} {f.object_value}"
+                    req_hits = min(2, len(non_year_terms))
+                    hits_total = _text_term_hits(fact_text, non_year_terms)
+                    hits_value = _text_term_hits(f.object_value, non_year_terms)
+                    if hits_total < req_hits and hits_value == 0:
+                        continue
+            src = db.get(Source, f.source_id)
+            if not src or src.deleted_at is not None:
+                continue
+            subj_name = entities_by_id[f.subject_entity_id].canonical_name if f.subject_entity_id in entities_by_id else "Entity"
+            validity = f"from {f.valid_from.date()}" + (f" until {f.valid_until.date()}" if f.valid_until else " (current)")
+            evidence_blocks.append(
+                f"[{src.id}] ({f.epistemic_status}, {validity}) Fact: {subj_name} {f.predicate} = {f.object_value}"
+            )
+            add_source_citation(src, src.raw_text or src.transcript_text or "", f.epistemic_status)
+
+    # 1b. Directory / count queries for People and Places ("how many people do i know?", "my family", "what places have i visited?")
+    q_low = question.lower()
+    if re.search(
+        r"\b(how\s+many\s+(?:people|persons|friends|contacts|family)|who\s+(?:do\s+i\s+know|are\s+(?:the\s+)?(?:people|my\s+friends|in\s+my\s+family)|all\s+do\s+i\s+know)|list\s+(?:all\s+)?(?:people|friends|family)|everyone\s+i\s+know|(?:all\s+)?my\s+(?:friends|family|relatives)|people\s+i\s+know)\b",
+        q_low,
+    ):
+        known_people = [
+            e
+            for e in db.scalars(
+                select(Entity).where(
+                    Entity.user_id == user_id,
+                    Entity.entity_type == "person",
+                    Entity.is_self.is_(False),
+                    Entity.merged_into_id.is_(None),
+                )
+            ).all()
+            if e.canonical_name.strip().lower() not in {"mimo", "memory palace"}
+        ]
+        if known_people:
+            # Include explicit relationship to SELF for each person so "friends" vs "people known" is exact
+            rels_by_person: dict[str, list[str]] = {}
+            if self_entity is not None:
+                self_rels = db.scalars(
+                    select(Relationship).where(
+                        Relationship.user_id == user_id,
+                        or_(
+                            Relationship.from_entity_id == self_entity.id,
+                            Relationship.to_entity_id == self_entity.id,
+                        ),
+                    )
+                ).all()
+                for rel in self_rels:
+                    other_id = rel.to_entity_id if rel.from_entity_id == self_entity.id else rel.from_entity_id
+                    rels_by_person.setdefault(other_id, []).append(rel.relation_type.replace("_", " "))
+
+                # Also check Facts expressing friendship/relationship (e.g. is_best_friend_of = SELF)
+                person_ids = [p.id for p in known_people]
+                if person_ids:
+                    rel_facts = db.scalars(
+                        select(Fact).where(
+                            Fact.user_id == user_id,
+                            Fact.epistemic_status != "retracted",
+                            Fact.subject_entity_id.in_(person_ids),
+                        )
+                    ).all()
+                    for rf in rel_facts:
+                        pred_l = rf.predicate.lower()
+                        val_l = rf.object_value.strip().lower()
+                        if ("friend" in pred_l or "brother" in pred_l or "sister" in pred_l or "colleague" in pred_l) and (
+                            val_l in {"self", "user", "me"} or rf.object_entity_id == self_entity.id
+                        ):
+                            clean_role = pred_l.removeprefix("is_").removesuffix("_of").replace("_", " ")
+                            rels_by_person.setdefault(rf.subject_entity_id, []).append(clean_role)
+
+            person_summaries: list[str] = []
+            friend_names: list[str] = []
+            family_names: list[str] = []
+            family_roles = {"family", "grandma", "grandmother", "grandfather", "mother", "father", "mom", "dad", "brother", "sister", "sibling", "son", "daughter", "wife", "husband", "spouse", "uncle", "aunt", "cousin"}
+            for p in known_people:
+                roles = list(dict.fromkeys(rels_by_person.get(p.id, [])))
+                if any("friend" in r.lower() for r in roles):
+                    friend_names.append(p.canonical_name)
+                if any(r.lower() in family_roles or "family" in r.lower() for r in roles):
+                    family_names.append(p.canonical_name)
+                role_label = ", ".join(roles) if roles else "relationship not specified"
+                person_summaries.append(f"{p.canonical_name} ({role_label})")
+
+            evidence_blocks.insert(
+                0,
+                f"[directory:people] Total people known: {len(known_people)}. "
+                f"Confirmed friends: {len(friend_names)} ({', '.join(friend_names) if friend_names else 'none'}). "
+                f"Confirmed family: {len(family_names)} ({', '.join(family_names) if family_names else 'none'}). "
+                f"People: {'; '.join(person_summaries)}.",
+            )
+
+    if re.search(
+        r"\b(how\s+many\s+places|which\s+places|what\s+places|places\s+(?:have\s+i|i\s+visited|i\s+been)|where\s+have\s+i\s+(?:been|visited))\b",
+        q_low,
+    ):
+        captured_places = db.scalars(
+            select(Source.captured_place_name).where(
+                Source.user_id == user_id,
+                Source.deleted_at.is_(None),
+                Source.captured_place_name.is_not(None),
+            )
+        ).all()
+        seen_place_keys: set[str] = set()
+        place_names: list[str] = []
+        for raw_name in captured_places:
+            clean = re.sub(r"\s+district$", "", (raw_name or "").strip(), flags=re.IGNORECASE).strip()
+            if clean and clean.lower() not in seen_place_keys:
+                seen_place_keys.add(clean.lower())
+                place_names.append(clean)
+        if place_names:
+            place_list = ", ".join(place_names)
+            evidence_blocks.insert(
+                0,
+                f"[directory:places] Total places visited (from capture locations): {len(place_names)}. Places: {place_list}.",
+            )
+
+    # 2. Verified multi-source Interpretations
+    interps = db.scalars(
+        select(Interpretation).where(
+            Interpretation.user_id == user_id,
+            Interpretation.epistemic_status != "dismissed",
+        )
+    ).all()
+    for interp in interps:
+        haystack = f"{interp.title} {interp.summary}".lower()
+        if any(t in haystack for t in terms) or any(
+            kw in question.lower() for kw in ("pattern", "habit", "evolve", "evolution", "changed", "like", "dislike")
+        ):
+            evidence_blocks.append(
+                f"[pattern:{interp.id}] ({interp.epistemic_status}, {interp.evidence_count} memories) {interp.title}: {interp.summary}"
+            )
+            for sid in (interp.supporting_source_ids or [])[:3]:
+                src = db.get(Source, sid)
+                if src:
+                    add_source_citation(src, interp.summary, interp.epistemic_status)
+
+    # 3. Generative Agents / LightMem Triad + Reciprocal Rank Fusion over MemoryUnits
+    # Abstention Gate: require strong unit evidence or matched entities
+    now_utc = datetime.now(timezone.utc)
+    candidate_units: list[tuple[float, MemoryUnit]] = []
+
+    for unit in all_units:
+        if temporal_intent.mode == "current" and unit.id in superseded_unit_ids:
+            continue
+
+        # Selective Forgetting (RSPM / FSFM): skip cold_archive units during broad everyday
+        # queries unless explicitly asking about historical years/evolution or matched entities.
+        if (
+            unit.memory_tier == "cold_archive"
+            and temporal_intent.mode not in {"year_scoped", "evolution"}
+            and not matched_entities
+        ):
+            continue
+
+        ppr_u = ppr_unit_scores.get(unit.id, 0.0)
+        kw_u = unit_kw_scores.get(unit.id, 0.0)
+        vec_u = unit_vec_scores.get(unit.id, 0.0)
+        hits_u = unit_kw_hits.get(unit.id, 0)
+
+        # LongMemEval Abstention Gate: reject weak single generic word overlap when no graph/vector support
+        has_strong_lexical = bool(terms) and (hits_u >= min(2, len(terms)))
+        has_strong_graph = ppr_u >= 0.03
+        has_strong_vec = vec_u >= 0.55
+
+        if not (has_strong_lexical or has_strong_graph or has_strong_vec):
+            continue
+
+        # Year scope bonus/filter if query asks about a specific year
+        unit_dt = _ensure_utc(unit.event_time_start or unit.created_at)
+        if temporal_intent.mode == "year_scoped" and temporal_intent.target_year is not None:
+            if unit_dt.year != temporal_intent.target_year and not has_strong_graph:
+                continue
+
+        age_days = max(0.0, (now_utc - unit_dt).total_seconds() / 86400.0)
+        recency_score = math.exp(-0.005 * age_days)
+        reinforcement = min(unit.access_count, 5) / 5.0
+
+        triad_score = (
+            0.40 * max(kw_u, vec_u)
+            + 0.30 * min(1.0, ppr_u * 8.0)
+            + 0.15 * unit.importance_score
+            + 0.10 * recency_score
+            + 0.05 * reinforcement
+        )
+        candidate_units.append((triad_score, unit))
+
+    candidate_units.sort(key=lambda pair: pair[0], reverse=True)
+    for _score, unit in candidate_units[:6]:
+        src = db.get(Source, unit.source_id)
+        if not src or src.deleted_at is not None:
+            continue
+        unit.access_count += 1
+        unit.last_accessed_at = now_utc
+        evidence_blocks.append(
+            f"[{src.id}] (recorded {src.recorded_at.date()}, importance {unit.importance_score:.2f}, {unit.time_precision}) Memory: {unit.content_text}"
+        )
+        add_source_citation(src, unit.content_text, "stated")
+
+    chosen_unit_ids = [unit.id for _score, unit in candidate_units[:6]]
+    for block, src, excerpt in _linked_neighbor_blocks(
+        db,
+        user_id,
+        chosen_unit_ids,
+        skip_state_updates=temporal_intent.mode == "current",
+    ):
+        evidence_blocks.append(block)
+        add_source_citation(src, excerpt, "stated")
+
+    if candidate_units:
+        db.commit()
+
+    # 4. Explicit calendar-date retrieval (e.g. "what did i do on 15 th dec 2026?", "entire day")
+    if target_date is not None:
+        day_sources = db.scalars(
+            select(Source)
+            .where(
+                Source.user_id == user_id,
+                Source.deleted_at.is_(None),
+            )
+            .order_by(Source.recorded_at.asc())
+        ).all()
+        seen_day_src_ids: set[str] = set()
+        day_blocks: list[str] = []
+        for src in day_sources:
+            local_rec = _ensure_utc(src.recorded_at).astimezone().date()
+            if local_rec != target_date:
+                continue
+            body = (src.raw_text or src.transcript_text or "").strip()
+            if not body:
+                continue
+            seen_day_src_ids.add(src.id)
+            local_time = _ensure_utc(src.recorded_at).astimezone().strftime("%I:%M %p").lstrip("0")
+            place_hint = f" at {src.captured_place_name}" if src.captured_place_name else ""
+            day_blocks.append(
+                f"[{src.id}] ({target_date.isoformat()} {local_time}{place_hint}) Full Memory: {body}"
+            )
+            add_source_citation(src, body, "stated")
+
+        for unit in all_units:
+            if unit.event_time_start is None or unit.source_id in seen_day_src_ids:
+                continue
+            if _ensure_utc(unit.event_time_start).astimezone().date() == target_date:
+                src = db.get(Source, unit.source_id)
+                if src and src.deleted_at is None:
+                    day_blocks.append(
+                        f"[{src.id}] (event on {target_date.isoformat()}) Memory: {unit.content_text}"
+                    )
+                    add_source_citation(src, unit.content_text, "stated")
+
+        if day_blocks:
+            # Put full chronological day records first so the LLM summarizes the entire day
+            evidence_blocks = day_blocks + evidence_blocks
+
+    if _is_life_year_walk(question, temporal_intent) and temporal_intent.target_year is not None:
+        corridor_lines, corridor_cites = _year_corridor(db, user_id, temporal_intent.target_year)
+        allowed_ids = {src.id for src, _excerpt in corridor_cites}
+        # A year walk answers from that year alone. Other hits (a 2026 note that
+        # shares a word with the question) would make the trace point at the wrong time.
+        if corridor_lines:
+            kept_blocks = [
+                block
+                for block in evidence_blocks
+                if any(f"[{source_id}]" in block for source_id in allowed_ids)
+            ]
+            evidence_blocks = corridor_lines + kept_blocks
+            citations_by_source = {
+                source_id: citation
+                for source_id, citation in citations_by_source.items()
+                if source_id in allowed_ids
+            }
+            for src, excerpt in corridor_cites:
+                add_source_citation(src, excerpt, "stated")
+        else:
+            evidence_blocks = []
+            citations_by_source = {}
+
+    # Fallback scan on un-extracted raw Sources only if strong lexical match
+    if not evidence_blocks and terms:
+        sources = db.scalars(
+            select(Source)
+            .where(
+                Source.user_id == user_id,
+                Source.deleted_at.is_(None),
+                Source.processing_status != "extracted",
+            )
+            .order_by(Source.recorded_at.desc())
+        ).all()
+        for src in sources:
+            body = (src.raw_text or src.transcript_text or "").strip()
+            if not body:
+                continue
+            hits = sum(1 for t in terms if re.search(rf"\b{re.escape(t)}\b", body.lower()))
+            if hits >= (2 if len(terms) >= 2 else 1):
+                evidence_blocks.append(f"[{src.id}] (recorded {src.recorded_at.date()}) Source: {body}")
+                add_source_citation(src, body, "stated")
+
+    history_dicts = (
+        [{"role": t.role, "text": t.text} for t in history[-6:]]
+        if history
+        else None
+    )
+
+    if not evidence_blocks:
+        if _looks_like_memory_query(question, matched_entities, target_date):
+            return AskResponse(
+                answer="I couldn't find a record of that in your memories.",
+                status="not_found",
+                citations=[],
+            )
+        user = db.get(User, user_id)
+        if history_dicts:
+            try:
+                chat_reply = reply_conversational(
+                    question, user.display_name if user else None, history=history_dicts
+                )
+            except TypeError:
+                chat_reply = reply_conversational(question, user.display_name if user else None)
+        else:
+            chat_reply = reply_conversational(question, user.display_name if user else None)
+        return AskResponse(
+            answer=chat_reply,
+            status="answered",
+            citations=[],
+        )
+
+    if history_dicts:
+        try:
+            answer_text = synthesize_grounded_answer(question, evidence_blocks, history=history_dicts)
+        except TypeError:
+            answer_text = synthesize_grounded_answer(question, evidence_blocks)
+    else:
+        answer_text = synthesize_grounded_answer(question, evidence_blocks)
+
+    evidence_text = "\n".join(evidence_blocks)
+    if _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text):
+        answer_text = _faithful_record(evidence_blocks)
+
+    cited = list(citations_by_source.values())
+    sources_by_id = {
+        citation.source_id: src
+        for citation in cited
+        if (src := db.get(Source, citation.source_id)) is not None
+    }
+    return AskResponse(
+        answer=answer_text,
+        status="answered",
+        citations=cited,
+        palace_route=_palace_route(
+            temporal_intent,
+            matched_entities,
+            include_self_facts,
+            cited,
+            sources_by_id,
+        ),
+    )
