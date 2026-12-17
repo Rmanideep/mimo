@@ -786,7 +786,7 @@ def extract_source_knowledge(
     Returns True if extraction succeeded, False if skipped/failed.
     """
     text = (source.raw_text or source.transcript_text or "").strip()
-    from app.services.note_tidy import tidy_for_extraction
+    from app.services.note_tidy import save_tidied_note, tidy_for_extraction
 
     protected = [
         entity.canonical_name
@@ -795,7 +795,9 @@ def extract_source_knowledge(
         ).all()
     ]
     tidied = tidy_for_extraction(text, protected)
-    record_text = (grounding_text if grounding_text is not None else tidied).strip()
+    save_tidied_note(source, tidied)
+    text = (source.raw_text or source.transcript_text or tidied).strip()
+    record_text = (grounding_text if grounding_text is not None else text).strip()
     if not text and override_payload is None:
         return False
 

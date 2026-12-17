@@ -65,6 +65,25 @@ def _format(text: str) -> str:
     return cleaned.strip()
 
 
+def save_tidied_note(source, tidied: str) -> None:
+    """Write the neat copy back onto the vault note. Names and unique words are unchanged."""
+    neat = (tidied or "").strip()
+    if not neat:
+        return
+    if source.source_type == "voice" and (source.transcript_text or "").strip():
+        if neat != source.transcript_text.strip():
+            source.transcript_text = neat
+        return
+    if (source.raw_text or "").strip():
+        if neat != source.raw_text.strip():
+            source.raw_text = neat
+        return
+    if source.source_type == "voice":
+        source.transcript_text = neat
+    else:
+        source.raw_text = neat
+
+
 def tidy_for_extraction(text: str, protected_names: list[str] | None = None) -> str:
     """Return a cleaner copy for the extractor. The stored note is left as it is."""
     if not text or not text.strip():

@@ -1078,6 +1078,17 @@ def test_extraction_copy_fixes_ordinary_spelling_and_keeps_names():
     assert "rabbi's" in tidied
 
 
+def test_a_cleaned_note_is_saved_and_then_extracted(client: TestClient):
+    created = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "tidy-save", "raw_text": "I recieve a gift from Kasak."},
+    ).json()
+    with patch("app.services.extraction.extract_structured_memory", return_value={"memory_units": []}):
+        assert client.post(f"/api/v1/memories/{created['id']}/extract").status_code == 200
+    saved = client.get(f"/api/v1/memories/{created['id']}").json()
+    assert saved["raw_text"] == "I receive a gift from Kasak."
+
+
 def test_called_as_does_not_invent_a_nickname(client: TestClient):
     from app.services.learning import parse_statements
 
