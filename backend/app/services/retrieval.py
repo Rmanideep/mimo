@@ -2450,10 +2450,22 @@ def _cast_word_fits(asked: str, cast_word: str) -> bool:
     return SequenceMatcher(None, asked, cast_word).ratio() >= 0.55
 
 
+def _stem(word: str) -> str:
+    """Drop a trailing ending so starred and starring meet, while mani stays mani."""
+    for ending in sorted(_WORD_ENDINGS, key=len, reverse=True):
+        if word.endswith(ending) and len(word) - len(ending) >= 4:
+            return word[: -len(ending)]
+    return word
+
+
 def _keyword_hit(term: str, keyword: str) -> bool:
-    if " " in keyword:
-        return any(_words_align(term, word) for word in keyword.split())
-    return _words_align(term, keyword)
+    words = keyword.split() if " " in keyword else [keyword]
+    for word in words:
+        if _words_align(term, word):
+            return True
+        if _stem(term) == _stem(word) and len(_stem(term)) >= 4:
+            return True
+    return False
 
 
 def _recorded_clock(source: Source) -> str:
@@ -2469,6 +2481,164 @@ def _join_names(names: list[str]) -> str:
     if len(names) == 2:
         return f"{names[0]} and {names[1]}"
     return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
+def _capture_excerpt(source: Source, needle: str) -> str:
+    """The original recording, or the part of a long one that holds the matched fact."""
+    body = (source.raw_text or source.transcript_text or "").strip()
+    if len(body) <= 500:
+        return body
+    spot = body.lower().find((needle or "").lower()) if needle else -1
+    if spot < 0:
+        return body[:500].rstrip()
+    start = max(0, spot - 120)
+    return body[start : start + 500].strip()
+
+
+def _records_from_graph(
+    db: Session,
+    user_id: str,
+    terms: list[str],
+    matched_entities: list[Entity],
+    locked_source_ids: set[str],
+) -> list[str] | None:
+    """Match question words to facts, then open the capture each fact came from.
+
+    Returns the pack for the prompt, an empty list when the graph has facts and
+    the question's words are not on them, or None when there is no graph yet.
+    """
+    ensure_graph_links(db, user_id)
+    has_facts = db.scalar(
+        select(Fact.id).where(Fact.user_id == user_id, Fact.valid_until.is_(None)).limit(1)
+    )
+    if not has_facts:
+        return None
+
+    name_words: set[str] = set()
+    asked_ids = {entity.id for entity in matched_entities}
+    for entity in matched_entities:
+        name_words.update(_extract_query_terms(entity.canonical_name))
+        for alias in entity.aliases or []:
+            name_words.update(_extract_query_terms(str(alias)))
+    specific = [term for term in terms if term not in name_words]
+
+    links = db.scalars(select(GraphLink).where(GraphLink.user_id == user_id)).all()
+    by_fact: dict[str, list[GraphLink]] = defaultdict(list)
+    for link in links:
+        by_fact[link.fact_id].append(link)
+
+    ranked: list[tuple[int, str]] = []
+    for fact_id, fact_links in by_fact.items():
+        source_id = fact_links[0].source_id
+        entity_ids = {link.entity_id for link in fact_links if link.entity_id}
+        hits = {
+            term
+            for term in terms
+            if any(_keyword_hit(term, link.keyword) for link in fact_links)
+        }
+        specific_hits = hits & set(specific)
+        on_person = bool(entity_ids & asked_ids)
+        on_locked = source_id in locked_source_ids
+        if locked_source_ids:
+            if not on_locked:
+                continue
+        elif specific:
+            if not specific_hits:
+                continue
+        elif asked_ids:
+            if not on_person and not hits:
+                continue
+        elif not hits:
+            continue
+        score = len(specific_hits) * 3 + len(hits) + (2 if on_person else 0) + (4 if on_locked else 0)
+        ranked.append((score, fact_id))
+
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    cap = 12 if locked_source_ids or not specific else 8
+    chosen_ids = [fact_id for _score, fact_id in ranked[:cap]]
+
+    rel_rows: list[tuple[str, str, str, str]] = []
+    relationships = db.scalars(
+        select(Relationship).where(
+            Relationship.user_id == user_id,
+            Relationship.valid_until.is_(None),
+            Relationship.epistemic_status.in_(("stated", "extracted")),
+        )
+    ).all()
+    for rel in relationships:
+        if locked_source_ids and rel.source_id not in locked_source_ids:
+            continue
+        role_words = [word for word in rel.relation_type.lower().replace("_", " ").split() if word]
+        role_hit = any(_keyword_hit(term, word) for term in specific for word in role_words)
+        on_person = rel.from_entity_id in asked_ids or rel.to_entity_id in asked_ids
+        if locked_source_ids or role_hit or (on_person and not specific):
+            rel_rows.append((rel.source_id, rel.from_entity_id, rel.to_entity_id, rel.relation_type))
+
+    if not chosen_ids and not rel_rows:
+        if locked_source_ids:
+            return None
+        if specific or asked_ids:
+            return []
+        return None
+
+    fact_rows = db.scalars(select(Fact).where(Fact.id.in_(chosen_ids))).all() if chosen_ids else []
+    fact_by_id = {fact.id: fact for fact in fact_rows}
+    entity_ids = {fact.subject_entity_id for fact in fact_rows}
+    entity_ids.update(fact.object_entity_id for fact in fact_rows if fact.object_entity_id)
+    for source_id, from_id, to_id, _role in rel_rows:
+        entity_ids.add(from_id)
+        entity_ids.add(to_id)
+    entities = {
+        entity.id: entity
+        for entity in db.scalars(select(Entity).where(Entity.id.in_(entity_ids))).all()
+    } if entity_ids else {}
+    source_ids = {fact.source_id for fact in fact_rows}
+    source_ids.update(source_id for source_id, _from_id, _to_id, _role in rel_rows)
+    sources = {
+        source.id: source
+        for source in db.scalars(
+            select(Source).where(Source.id.in_(source_ids), Source.deleted_at.is_(None))
+        ).all()
+    } if source_ids else {}
+
+    lines: list[str] = []
+    seen_sources: set[str] = set()
+
+    def add_capture(source: Source, needle: str) -> None:
+        if source.id in seen_sources:
+            return
+        seen_sources.add(source.id)
+        excerpt = _capture_excerpt(source, needle)
+        if excerpt:
+            lines.append(f"[{source.id}] Capture: {excerpt} {_memory_meta(source)}.")
+
+    for fact_id in chosen_ids:
+        fact = fact_by_id.get(fact_id)
+        if fact is None:
+            continue
+        source = sources.get(fact.source_id)
+        if source is None:
+            continue
+        subject = entities.get(fact.subject_entity_id)
+        subject_name = subject.canonical_name if subject is not None else "You"
+        if subject is not None and (subject.is_self or subject_name.upper() == "SELF"):
+            subject_name = "You"
+        lines.append(
+            f"[{source.id}] Fact: {subject_name} {fact.predicate.replace('_', ' ')} {fact.object_value}."
+        )
+        add_capture(source, fact.object_value)
+
+    for source_id, from_id, to_id, role in rel_rows:
+        source = sources.get(source_id)
+        if source is None:
+            continue
+        from_ent = entities.get(from_id)
+        to_ent = entities.get(to_id)
+        from_name = "You" if from_ent is None or from_ent.is_self else from_ent.canonical_name
+        to_name = "You" if to_ent is None or to_ent.is_self else to_ent.canonical_name
+        lines.append(f"[{source.id}] Relationship: {from_name} {role.replace('_', ' ')} {to_name}.")
+        add_capture(source, to_name)
+    return lines
 
 
 def _memory_meta(source: Source) -> str:
@@ -3452,7 +3622,17 @@ def answer_question(
     follow_on = bool(subject_words) and (has_pronoun or is_followup or asks_name)
     about_self = _is_self_profile_query(question)
     memory_query = _looks_like_memory_query(question, matched_entities, target_date) or about_self
-    if about_self:
+    cited_sources = _owned_sources(db, user_id, _cited_source_ids(history))
+    linked = _records_from_graph(
+        db,
+        user_id,
+        terms,
+        matched_entities,
+        {source.id for source in cited_sources} if _lock_to_cited(question, cited_sources) else set(),
+    )
+    if linked is not None and (memory_query or follow_on):
+        evidence_blocks = linked
+    elif about_self:
         # "Tell me about myself" already gathered the user's own facts.
         pass
     elif on_topic and (memory_query or follow_on or terms):
@@ -3469,27 +3649,27 @@ def answer_question(
         # A remark that is not a question must not be answered with a nearby note.
         evidence_blocks = []
 
-    if subject_words and (has_pronoun or asks_name or is_followup):
+    if linked is None and subject_words and (has_pronoun or asks_name or is_followup):
         evidence_blocks = [
             block for block in evidence_blocks if _text_term_hits(block, subject_words) > 0
         ]
 
-    cited_sources = _owned_sources(db, user_id, _cited_source_ids(history))
-    if _lock_to_cited(question, cited_sources):
+    if linked is None and _lock_to_cited(question, cited_sources):
         cited_ids = {source.id for source in cited_sources}
         evidence_blocks = [
             block for block in evidence_blocks if any(source_id in block for source_id in cited_ids)
         ]
 
-    if asked_people and target_date is None and not year_walk and evidence_blocks:
+    if linked is None and asked_people and target_date is None and not year_walk and evidence_blocks:
         narrowed = _evidence_about_people(evidence_blocks, asked_people)
         if narrowed:
             evidence_blocks = narrowed
 
-    if _user_only_question(question, matched_entities) and evidence_blocks:
+    if linked is None and _user_only_question(question, matched_entities) and evidence_blocks:
         evidence_blocks = _keep_user_blocks(evidence_blocks)
 
-    evidence_blocks = _vault_blocks(evidence_blocks, terms)
+    if linked is None:
+        evidence_blocks = _vault_blocks(evidence_blocks, terms)
 
     if not evidence_blocks:
         if memory_query or follow_on:

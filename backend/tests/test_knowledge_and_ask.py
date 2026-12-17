@@ -2498,3 +2498,51 @@ def test_a_small_edit_replaces_what_ask_says(client: TestClient):
     assert "flying officer" not in who["answer"].lower()
     assert "blue notebook" in who["answer"].lower()
     assert "1998-04-02" in birthday["answer"]
+
+
+def test_question_keywords_open_the_linked_capture(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "gate-key",
+            "raw_text": "The gate key is under the blue pot.",
+            "recorded_at": "2026-12-17T02:17:25Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "The gate key is under the blue pot.",
+            "knowledge_domain": "self",
+            "entities": [{"name": "gate", "type": "object", "is_named": True}],
+            "facts": [{
+                "subject": "SELF",
+                "predicate": "keeps_key",
+                "object_value": "under the blue pot at the gate",
+                "epistemic_status": "stated",
+                "confidence": 0.9,
+            }],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    seen: dict[str, list[str]] = {}
+
+    def fake_phrase(question: str, evidence: list[str], **kwargs):
+        seen["evidence"] = evidence
+        return "The gate key is under the blue pot."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_phrase):
+        answer = client.post("/api/v1/ask", json={"question": "where is the gate key"}).json()
+
+    assert answer["status"] == "answered"
+    blob = "\n".join(seen["evidence"])
+    assert "under the blue pot at the gate" in blob
+    assert "Capture:" in blob
+    assert "The gate key is under the blue pot." in blob
