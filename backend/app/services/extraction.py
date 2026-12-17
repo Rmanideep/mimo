@@ -816,7 +816,7 @@ def extract_source_knowledge(
                 ProcessingRun(
                     source_id=source.id,
                     stage="extract",
-                    model_name=settings.ollama_model,
+                    model_name=settings.gemini_model,
                     status="skipped",
                     error_message=str(exc),
                 )
@@ -1203,7 +1203,7 @@ def extract_source_knowledge(
         ProcessingRun(
             source_id=source.id,
             stage="extract",
-            model_name=settings.ollama_model,
+            model_name=settings.gemini_model,
             status="succeeded",
             duration_ms=elapsed_ms,
         )

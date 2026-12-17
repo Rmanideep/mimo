@@ -120,6 +120,7 @@ def _gemini_chat(
     temperature: float = 0.1,
     timeout: float = 45.0,
     model: str | None = None,
+    allow_substitute: bool = True,
 ) -> str:
     """Call Gemini REST API using the configured API key and model."""
     gen_config: dict[str, Any] = {"temperature": temperature}
@@ -128,7 +129,7 @@ def _gemini_chat(
 
     chosen_model = (model or settings.gemini_model).strip()
     models_to_try = [chosen_model]
-    if chosen_model != "gemini-flash-lite-latest":
+    if allow_substitute and chosen_model != "gemini-flash-lite-latest":
         models_to_try.append("gemini-flash-lite-latest")
 
     response = None
@@ -197,36 +198,24 @@ def extract_structured_memory(
     provider: str | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Extract structured memory units via the user's selected model, with a local fallback."""
+    """Extract structured memory units with Gemini only. A local model is not a fallback."""
     context_block = f"Recent Context:\n{recent_context.strip()}\n\n" if recent_context and recent_context.strip() else ""
     user_prompt = f"Recorded at: {recorded_at_iso}\n\n{context_block}Memory text:\n{text}"
-    chosen = (provider or settings.llm_provider or "auto").strip().lower()
-    if _use_gemini(chosen):
-        try:
-            content = _gemini_chat(
-                _EXTRACTION_SYSTEM_PROMPT,
-                user_prompt,
-                json_mode=True,
-                temperature=0.1,
-                timeout=90.0,
-                model=model if chosen == "gemini" else None,
-            )
-            return _parse_json_lenient(content)
-        except Exception as exc:
-            if chosen == "gemini":
-                raise LLMUnavailableError(f"Gemini extraction failed: {exc}") from exc
+    if not (settings.gemini_api_key or "").strip():
+        raise LLMUnavailableError("Gemini extraction requires GEMINI_API_KEY")
     try:
-        content = _ollama_chat(
-            model=model or settings.ollama_extract_model,
-            system_prompt=_EXTRACTION_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
+        content = _gemini_chat(
+            _EXTRACTION_SYSTEM_PROMPT,
+            user_prompt,
             json_mode=True,
             temperature=0.1,
-            timeout=180.0,
+            timeout=90.0,
+            model=settings.gemini_model,
+            allow_substitute=False,
         )
         return _parse_json_lenient(content)
     except Exception as exc:
-        raise LLMUnavailableError(f"Ollama extraction failed: {exc}") from exc
+        raise LLMUnavailableError(f"Gemini extraction failed: {exc}") from exc
 
 
 def extract_memory_from_photo(

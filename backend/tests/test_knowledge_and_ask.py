@@ -820,6 +820,23 @@ def test_gemini_provider_routing():
     assert "gemini-2.5-flash:generateContent" in calls[0][0]
     assert calls[0][1]["headers"]["x-goog-api-key"] == "test-gem-key"
 
+    failed: list[str] = []
+
+    def failing_post(url: str, **kwargs):
+        failed.append(url)
+        raise RuntimeError("gemini down")
+
+    with (
+        patch.object(settings, "gemini_api_key", "test-gem-key"),
+        patch.object(settings, "gemini_model", "gemini-3.8-flash"),
+        patch("app.services.llm.httpx.post", side_effect=failing_post),
+    ):
+        with pytest.raises(llm.LLMUnavailableError):
+            llm.extract_structured_memory("Met Hemanth", "2026-12-16T12:00:00Z")
+    assert failed
+    assert all("generativelanguage.googleapis.com" in url for url in failed)
+    assert all("11434" not in url for url in failed)
+
 
 def test_edit_memory_resyncs_knowledge_graph(client: TestClient):
     m = client.post(
