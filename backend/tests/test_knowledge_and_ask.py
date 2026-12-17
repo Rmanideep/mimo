@@ -1804,3 +1804,74 @@ def test_my_personality_does_not_use_someone_elses_traits(client: TestClient):
     assert own == "Your personality is calm."
     assert missing == "There's no personality recorded for you."
     assert "Jathin" not in own and "Jathin" not in missing
+
+
+def test_name_followup_stays_on_the_last_note_and_complaints_do_not_invent(client: TestClient):
+    """'His' means the last reply. A complaint is not a reason to read out another note."""
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "unnamed-dog",
+            "raw_text": "I have a golden retriever dog that was born on October 15th of last year.",
+            "recorded_at": "2025-10-15T10:00:00Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-note",
+            "raw_text": (
+                "My best friend name is Jathin and he is a flying officer in Indian Air Force. "
+                "Right now he is in Sulur in Tamil Nadu. He is flying Tejas. "
+                "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+            ),
+            "recorded_at": "2026-12-01T10:00:00Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "gate-note",
+            "raw_text": (
+                "I am kind of lazy and I don't know what's happening to me. "
+                "I want to start up a company. It's 7 in the morning in December and I need to prepare for the GATE exam."
+            ),
+            "recorded_at": "2026-12-16T07:00:00Z",
+        },
+    )
+    history = [
+        {"role": "user", "text": "do I have a dog"},
+        {
+            "role": "mimo",
+            "text": "Yes, you have a golden retriever dog that was born on October 15th of last year.",
+        },
+    ]
+    named = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
+    assert "no name recorded" in named["answer"].lower()
+    assert "Jathin" not in named["answer"]
+    assert "Tejas" not in named["answer"]
+    assert "Sulur" not in named["answer"]
+
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "named-dog",
+            "raw_text": "The golden retriever is named Bruno.",
+            "recorded_at": "2025-10-16T10:00:00Z",
+        },
+    )
+    known = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
+    assert known["answer"] == "His name is Bruno."
+    assert "Jathin" not in known["answer"]
+
+    outrage = client.post("/api/v1/ask", json={"question": "?what thehell", "history": history}).json()
+    assert outrage["answer"] == "You're right. I'll wait until you ask."
+    assert "sorry" not in outrage["answer"].lower()
+
+    pressing = client.post(
+        "/api/v1/ask",
+        json={"question": "i am asking you do u know it ?", "history": history},
+    ).json()
+    assert pressing["answer"] == "You're right. I'll wait until you ask."
+    assert "GATE" not in pressing["answer"]
+    assert "lazy" not in pressing["answer"]

@@ -58,6 +58,8 @@ _STOPWORDS = {
     "say", "said", "dint", "didnt", "dont", "pls", "please",
     "currently", "now", "today", "latest", "right", "used", "before",
     "explain", "detail", "details", "everything", "thing", "things", "stuff",
+    "am", "asking", "whats", "it", "its",
+    "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs",
 }
 
 _CURRENT_TIME_MARKERS = ("currently", "right now", "nowadays", "these days", "latest", "now")
@@ -1671,9 +1673,61 @@ def _plain_chat(question: str) -> str:
     q = question.lower().replace("'", "").replace("’", "")
     q = re.sub(r"\bushow\b", "you show", q)
     q = re.sub(r"\b(?:didnt|dint|didn)\b", "did not", q)
+    q = re.sub(r"\bthehell\b", "the hell", q)
+    q = re.sub(r"\bwtf\b", "what the hell", q)
     q = re.sub(r"\bu\b", "you", q)
     q = re.sub(r"[^a-z0-9\s]", " ", q)
     return re.sub(r"\s+", " ", q).strip()
+
+
+def _subject_words(text: str) -> list[str]:
+    """Distinctive words from the last reply, so 'his' stays on that subject."""
+    skip = _STOPWORDS | {
+        "yes", "born", "recorded", "last", "year", "every", "just", "okay",
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    }
+    words: list[str] = []
+    for word in re.findall(r"[a-z0-9']+", text.lower()):
+        if len(word) < 3 or word in skip or any(char.isdigit() for char in word):
+            continue
+        if word not in words:
+            words.append(word)
+    return words[:8]
+
+
+def _asks_for_a_name(question: str) -> bool:
+    q = _plain_chat(question)
+    return bool(
+        re.search(
+            r"\b(?:what(?:s| is) (?:his|her|their|its|the) name|(?:his|her|their|its) name)\b",
+            q,
+        )
+    )
+
+
+def _recorded_name(text: str) -> str | None:
+    """A name the note actually states. A nearby note that merely says 'name' does not count."""
+    match = re.search(
+        r"\b(?:named|called|name is|known as)\s+([A-Za-z][A-Za-z'-]{1,24})\b",
+        text,
+    )
+    if match is None:
+        return None
+    name = match.group(1)
+    if name.lower() in _STOPWORDS or name.lower() in {"dog", "friend", "birthday", "shop"}:
+        return None
+    return name
+
+
+def _missing_name_reply(question: str) -> str:
+    q = question.lower()
+    if re.search(r"\b(she|her|hers)\b", q):
+        return "There's no name recorded for her."
+    if re.search(r"\b(they|them|their)\b", q):
+        return "There's no name recorded for them."
+    return "There's no name recorded for him."
 
 
 def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> str | None:
@@ -1763,7 +1817,9 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
         "yeah that is right",
     }:
         return "Okay. Ask when you want something from your notes."
-    if re.search(
+    short_outrage = len(q.split()) <= 5 and bool(re.search(r"\bwhat the hell\b", q))
+    asking_back = bool(re.search(r"\bi am asking you\b", q)) or q in {"do you know it", "do you know that"}
+    if short_outrage or asking_back or re.search(
         r"\b(?:did not ask|was not asking|not what i asked|i did not mean|why did you (?:answer|say|show)|that is not what i)\b",
         q,
     ):
@@ -1813,26 +1869,34 @@ def answer_question(
     target_date = _parse_target_date(question)
     is_followup = _is_followup_detail_query(question)
     has_pronoun = _has_pronoun_reference(question)
-    if history and (is_followup or has_pronoun):
-        if target_date is None:
+    asks_name = _asks_for_a_name(question)
+    subject_words: list[str] = []
+    # "His" means the last thing Mimo said. An older person in the chat is not that subject,
+    # and a date inside that reply is not a request to dump that whole day.
+    if history and (is_followup or has_pronoun or asks_name):
+        previous = history[-1].text
+        subject_words = _subject_words(previous)
+        about_a_day = bool(
+            re.search(r"\b(entire\s+day|whole\s+day|all\s+day|that\s+day)\b", question.lower())
+        )
+        if target_date is None and about_a_day:
             for turn in reversed(history[-6:]):
                 parsed = _parse_target_date(turn.text)
                 if parsed is not None:
                     target_date = parsed
                     break
         if not matched_entities:
-            for turn in reversed(history[-8:]):
-                prev_entities, _ = _find_matching_entities(db, user_id, turn.text, None)
-                if prev_entities:
-                    person_matches = [e for e in prev_entities if e.entity_type == "person"]
-                    matched_entities = person_matches if (has_pronoun and person_matches) else prev_entities
-                    break
-        # If user asks "explain in detail abt the entire day" without a prior date, default to today
+            prev_entities, _ = _find_matching_entities(db, user_id, previous, None)
+            if prev_entities:
+                matched_entities = prev_entities[:3]
         if target_date is None and re.search(r"\b(entire\s+day|whole\s+day|all\s+day)\b", question.lower()):
             target_date = datetime.now().astimezone().date()
 
     temporal_intent = _parse_temporal_intent(question)
     terms = _extract_query_terms(question)
+    for word in subject_words:
+        if word not in terms:
+            terms.append(word)
 
     # Identify SELF seed only when explicitly matched or querying evolution/history;
     # avoid letting hub SELF pollute unrelated abstention queries.
@@ -2451,17 +2515,28 @@ def answer_question(
     asked_people = [
         entity for entity in matched_entities if entity.entity_type == "person" and not entity.is_self
     ]
-    if on_topic:
-        evidence_blocks = on_topic
-    elif _looks_like_memory_query(question, matched_entities, target_date):
-        return AskResponse(
-            answer="I couldn't find a record of that in your memories.",
-            status="not_found",
-            citations=[],
-        )
-    else:
+    follow_on = bool(subject_words) and (has_pronoun or is_followup or asks_name)
+    memory_query = _looks_like_memory_query(question, matched_entities, target_date)
+    if not memory_query and not follow_on:
         # A remark that is not a memory question must not be answered with a nearby note.
         evidence_blocks = []
+    elif on_topic:
+        evidence_blocks = on_topic
+    elif memory_query or follow_on:
+        if not (asks_name and (has_pronoun or subject_words)):
+            return AskResponse(
+                answer="I couldn't find a record of that in your memories.",
+                status="not_found",
+                citations=[],
+            )
+        evidence_blocks = []
+    else:
+        evidence_blocks = []
+
+    if subject_words and (has_pronoun or asks_name or is_followup):
+        evidence_blocks = [
+            block for block in evidence_blocks if _text_term_hits(block, subject_words) > 0
+        ]
 
     if asked_people and target_date is None and not year_walk and evidence_blocks:
         narrowed = _evidence_about_people(evidence_blocks, asked_people)
@@ -2474,8 +2549,18 @@ def answer_question(
         if personality:
             return AskResponse(answer=personality, status="answered", citations=[])
 
+    if asks_name and (has_pronoun or subject_words):
+        recorded = _recorded_name("\n".join(evidence_blocks))
+        if recorded:
+            q_low = question.lower()
+            whose = "Her" if re.search(r"\b(she|her|hers)\b", q_low) else (
+                "Their" if re.search(r"\b(they|them|their)\b", q_low) else "His"
+            )
+            return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=[])
+        return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=[])
+
     if not evidence_blocks:
-        if _looks_like_memory_query(question, matched_entities, target_date):
+        if memory_query or follow_on:
             return AskResponse(
                 answer="I couldn't find a record of that in your memories.",
                 status="not_found",
@@ -2487,7 +2572,6 @@ def answer_question(
             reply_conversational,
             question,
             user.display_name if user else None,
-            history=history_dicts,
             provider=prefs.get("llm_provider") or None,
             model=prefs.get("llm_model") or None,
         )
