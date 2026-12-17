@@ -92,13 +92,17 @@ def test_answer_graph_uses_the_format_prompt():
     assert answer == "Kasak Gohil is your girlfriend."
     assert "Their question can be anything" in seen["system"]
     assert "Let the question decide" in seen["system"]
+    assert "records and captures are the only source" in seen["system"]
     assert "Question: Who is my girlfriend?" in seen["user"]
+    assert "Records and captures:" in seen["user"]
 
 
 def test_extraction_graph_covers_a_sentence_the_model_skipped():
     def fake_chat(system_prompt: str, user_prompt: str, **kwargs):
         assert "Claims to file" in user_prompt
+        assert "File only words and details" in user_prompt
         assert "no closed list" in system_prompt
+        assert "Those are the only sources" in system_prompt
         return '{"memory_units": []}'
 
     with (
