@@ -1321,6 +1321,7 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
   }
 
   const visiblePeople = prioritizedPeople;
+  const hasFamily = (selfProfile.family ?? []).length > 0;
 
   return (
     <ScrollView
@@ -1342,12 +1343,11 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
         />
       ) : null}
 
-      {/* "You" Personal Profile Card */}
+      {/* "You" sits in the same glass as everyone else. */}
       <Pressable
-        style={[
+        style={({ pressed }) => [
           styles.personCard,
-          styles.youCard,
-          (selfProfile.family ?? []).length > 0 && { borderColor: "#E4CFC4" },
+          pressed && { opacity: 0.88, transform: [{ scale: 0.98 }] },
         ]}
         onPress={() => setViewingSelf(true)}
       >
@@ -1355,19 +1355,20 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
           style={[
             styles.avatarFallback,
             styles.youAvatar,
-            (selfProfile.family ?? []).length > 0 && { borderColor: "#E4CFC4" },
+            hasFamily && { backgroundColor: "#F8F1EC", borderColor: "#8C4A3A" },
           ]}
         >
-          <Text style={[styles.avatarInitial, { color: "#FFFFFF" }]}>
+          <Text style={[styles.avatarInitial, { color: hasFamily ? "#8C4A3A" : theme.colors.accentSage }]}>
             {(userName || "Y").slice(0, 1).toUpperCase()}
           </Text>
         </View>
         <View style={styles.personInfo}>
-          <Text style={[styles.personName, { color: "#FFFFFF" }]}>
-            {userName ? `${userName} (You)` : "You"}
+          <Text style={styles.personName}>
+            {userName || "You"}
+            {userName ? <Text style={styles.youTag}> (You)</Text> : null}
           </Text>
           {(selfProfile.portrait ?? [])[0] ? (
-            <Text style={styles.youMeta} numberOfLines={1}>
+            <Text style={styles.personMeta} numberOfLines={1}>
               {(selfProfile.portrait ?? [])[0].value}
             </Text>
           ) : null}
@@ -1424,20 +1425,12 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     backgroundColor: "#FAF9F6",
   },
-  youCard: {
-    backgroundColor: "rgba(17, 46, 36, 0.92)",
-    borderColor: "rgba(182, 224, 204, 0.28)",
-    shadowColor: "#0B2019",
-    shadowOpacity: 0.22,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 8 },
-  },
   youAvatar: {
-    backgroundColor: "rgba(182, 224, 204, 0.14)",
+    backgroundColor: "#F2F7F4",
     borderWidth: 1,
-    borderColor: "rgba(182, 224, 204, 0.34)",
+    borderColor: theme.colors.accentSage,
   },
-  youMeta: { fontSize: 13, color: "rgba(255,255,255,0.9)" },
+  youTag: { fontWeight: "500", color: theme.colors.textSecondary },
   youContent: { paddingBottom: 128 },
   youMonogram: {
     width: 72,
