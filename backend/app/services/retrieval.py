@@ -50,7 +50,7 @@ from app.services.llm import (
 _STOPWORDS = {
     "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
     "did", "does", "do", "is", "are", "was", "were", "have", "has", "had",
-    "the", "a", "an", "in", "on", "at", "to", "for", "of", "with", "about", "abt",
+    "the", "a", "an", "and", "too", "also", "in", "on", "at", "to", "for", "of", "with", "about", "abt",
     "my", "me", "i", "myself", "you", "your", "yourself", "u", "ur", "r",
     "any", "someone", "anyone", "that", "this", "there",
     "can", "could", "would", "should", "tell", "know", "knows", "known",
@@ -59,6 +59,8 @@ _STOPWORDS = {
     "explain", "detail", "details", "everything", "thing", "things", "stuff",
     "am", "asking", "whats", "it", "its",
     "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs",
+    "memory", "memories", "record", "recorded", "recording", "happen", "happened",
+    "happening", "check", "meant", "exact", "time", "date", "clock",
 }
 
 _CURRENT_TIME_MARKERS = ("currently", "right now", "nowadays", "these days", "latest", "now")
@@ -168,7 +170,10 @@ def _is_live_web_query(question: str) -> bool:
 
 def _has_pronoun_reference(question: str) -> bool:
     return bool(
-        re.search(r"\b(he|him|his|she|her|hers|they|them|their|theirs)\b", question.lower())
+        re.search(
+            r"\b(he|him|his|she|her|hers|they|them|their|theirs|this|that|it|its)\b",
+            question.lower(),
+        )
     )
 
 
@@ -1674,6 +1679,10 @@ def _plain_chat(question: str) -> str:
     q = re.sub(r"\b(?:didnt|dint|didn)\b", "did not", q)
     q = re.sub(r"\bthehell\b", "the hell", q)
     q = re.sub(r"\bwtf\b", "what the hell", q)
+    q = re.sub(r"\b(?:chdeck|chekc|chek|cek)\b", "check", q)
+    q = re.sub(r"\brighthand\b", "right and", q)
+    q = re.sub(r"\bment\b", "meant", q)
+    q = re.sub(r"\brecored\b", "recorded", q)
     q = re.sub(r"\bu\b", "you", q)
     q = re.sub(r"[^a-z0-9\s]", " ", q)
     return re.sub(r"\s+", " ", q).strip()
@@ -1682,7 +1691,9 @@ def _plain_chat(question: str) -> str:
 def _subject_words(text: str) -> list[str]:
     """Distinctive words from the last reply, so 'his' stays on that subject."""
     skip = _STOPWORDS | {
-        "yes", "born", "recorded", "last", "year", "every", "just", "okay",
+        "yes", "born", "recorded", "record", "recording", "memory", "memories",
+        "happen", "happened", "happening", "check", "meant", "exact", "being",
+        "time", "date", "clock", "last", "year", "every", "just", "okay",
         "january", "february", "march", "april", "may", "june", "july",
         "august", "september", "october", "november", "december",
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
@@ -1789,6 +1800,98 @@ def _resolve_question(question: str, history: list[ChatTurn] | None) -> str | No
     return question
 
 
+_CLOCK_NOW = re.compile(
+    r"(?:what time is it|what(?:s| is) the time|whats the time|current time|tell me the time|what is the time)"
+)
+
+
+def _asks_when_recorded(question: str) -> bool:
+    """True when the user wants the clock on the note, not a time written inside some other note."""
+    q = _plain_chat(question)
+    if _CLOCK_NOW.fullmatch(q):
+        return False
+    if q in {"time", "date", "when", "what time", "which time", "the time", "the date"}:
+        return True
+    return bool(
+        re.search(
+            r"\b(?:when did (?:this|that|it) happen|when was (?:this|that|it)|what time|which time|"
+            r"recorded when|is recorded when|record at which|date of the memory|time too|"
+            r"memory is record)\b",
+            q,
+        )
+    )
+
+
+def _history_focus_words(history: list[ChatTurn] | None) -> list[str]:
+    if not history:
+        return []
+    for turn in reversed(history):
+        if turn.role not in {"mimo", "assistant"}:
+            continue
+        words = _subject_words(turn.text)
+        if words:
+            return words
+    return []
+
+
+def _source_for_focus(db: Session, user_id: str, words: list[str]) -> Source | None:
+    if not words:
+        return None
+    sources = db.scalars(
+        select(Source).where(Source.user_id == user_id, Source.deleted_at.is_(None))
+    ).all()
+    best: Source | None = None
+    best_hits = 0
+    for source in sources:
+        body = (source.raw_text or source.transcript_text or "").strip()
+        if not body:
+            continue
+        hits = _text_term_hits(body, words)
+        if hits > best_hits:
+            best = source
+            best_hits = hits
+    if best is None or best_hits < 1:
+        return None
+    return best
+
+
+def _when_recorded_answer(
+    db: Session, user_id: str, question: str, history: list[ChatTurn] | None
+) -> AskResponse | None:
+    """Read the saved timestamp of the memory just discussed. Do not search the word 'time'."""
+    if not _asks_when_recorded(question):
+        return None
+    # A named topic in the question wins. Filler and typos fall back to the note just discussed.
+    source = _source_for_focus(db, user_id, _subject_words(_plain_chat(question)))
+    if source is None:
+        source = _source_for_focus(db, user_id, _history_focus_words(history))
+    if source is None or source.recorded_at is None:
+        if history:
+            return AskResponse(
+                answer="I couldn't find when that memory was recorded.",
+                status="not_found",
+                citations=[],
+            )
+        return None
+    local = _ensure_utc(source.recorded_at).astimezone()
+    day = f"{local.strftime('%B')} {local.day}, {local.year}"
+    clock = local.strftime("%I:%M %p").lstrip("0")
+    body = (source.raw_text or source.transcript_text or "").strip()
+    return AskResponse(
+        answer=f"That memory was recorded on {day} at {clock}.",
+        status="answered",
+        citations=[
+            EvidenceCitation(
+                source_id=source.id,
+                source_type=source.source_type,
+                recorded_at=source.recorded_at,
+                excerpt=body[:280],
+                epistemic_status="stated",
+            )
+        ],
+    )
+
+
 def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> str | None:
     """Reply naturally to simple greetings, routine questions, and small-talk without hitting abstention."""
     q = _plain_chat(question)
@@ -1822,7 +1925,7 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
         q,
     ):
         return f"Doing great{name_part}! Ready whenever you want to recall a memory, person, place, or reminder."
-    if re.search(r"\b(?:what\s+(?:time|is\s+the\s+time)|whats\s+the\s+time|current\s+time|tell\s+me\s+the\s+time)\b", q):
+    if _CLOCK_NOW.fullmatch(q):
         return f"It's {now.strftime('%I:%M %p').lstrip('0')}."
     if re.search(
         r"\b(?:what\s+(?:day|date)\s+is\s+(?:it|today)|what\s+is\s+todays?\s+date|whats\s+(?:the\s+date|todays\s+date)|today\s+date|todays\s+date)\b",
@@ -1907,6 +2010,10 @@ def answer_question(
             clarify_entity_id=clarify_entity_id,
             history=history,
         )
+
+    recorded = _when_recorded_answer(db, user_id, question, history)
+    if recorded is not None:
+        return recorded
 
     greeting_reply = _conversational_greeting_reply(db, user_id, question)
     if greeting_reply:

@@ -1884,3 +1884,57 @@ def test_name_followup_stays_on_the_last_note_and_complaints_do_not_invent(clien
     assert "GATE" not in pressing["answer"]
     assert "lazy" not in pressing["answer"]
     assert "Jathin" not in pressing["answer"]
+
+
+def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
+    """'When' and 'time' read the clock on the note under discussion."""
+    dog = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "dog-bitten",
+            "raw_text": "My golden retriever dog was bitten.",
+            "recorded_at": "2026-12-17T08:10:00Z",
+        },
+    ).json()
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "uncle-tcs",
+            "raw_text": "Met an unsolicited uncle advising me to join a company like TCS or Wipro, which I strongly disliked.",
+            "recorded_at": "2026-12-10T04:00:00Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "gate-morning",
+            "raw_text": "I need to prepare for the GATE exam. It's 7 in the morning.",
+            "recorded_at": "2026-12-16T01:30:00Z",
+        },
+    )
+    history = [
+        {"role": "user", "text": "what happened to my dog"},
+        {"role": "mimo", "text": "Your golden retriever dog was bitten."},
+    ]
+    asked = [
+        "okay when did this happen?",
+        "u can chdeck the date of the memory righthand time too",
+        "the memory is record at which time ?",
+        "i ment the dog bitten memory is recorded when?",
+        "time",
+    ]
+    # "time" is asked after Mimo has already said when the dog note was recorded.
+    spoken = list(history)
+    for question in asked:
+        got = client.post("/api/v1/ask", json={"question": question, "history": spoken}).json()
+        assert "December 17, 2026" in got["answer"], got["answer"]
+        assert "recorded" in got["answer"].lower()
+        assert " AM" in got["answer"] or " PM" in got["answer"]
+        assert "GATE" not in got["answer"]
+        assert "Wipro" not in got["answer"]
+        assert "TCS" not in got["answer"]
+        assert got["citations"][0]["source_id"] == dog["id"]
+        spoken = spoken + [
+            {"role": "user", "text": question},
+            {"role": "mimo", "text": got["answer"]},
+        ]
