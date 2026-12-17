@@ -2611,10 +2611,13 @@ def test_people_list_uses_people_on_the_graph(client: TestClient):
         refresh_graph_links(db, settings.default_user_id)
         db.commit()
 
-    def wrong_pack(question: str, evidence: list[str], **kwargs):
-        return "The names are Manideep and a random uncle."
+    packs: list[str] = []
 
-    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=wrong_pack):
+    def phrase_from_records(question: str, evidence: list[str], **kwargs):
+        packs.append("\n".join(evidence))
+        return "Kasak Gohil and Jathin are the people recorded."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_from_records):
         count = client.post(
             "/api/v1/ask",
             json={"question": "how many people have i known till now?"},
@@ -2635,9 +2638,13 @@ def test_people_list_uses_people_on_the_graph(client: TestClient):
         ).json()
 
     assert count["status"] == "answered"
-    assert count["answer"] == "You know 2 people."
-    for answer in (follow["answer"], listed["answer"]):
-        assert "Kasak Gohil" in answer
-        assert "Jathin" in answer
-        assert "Manideep" not in answer
-        assert "uncle" not in answer.lower()
+    assert count["answer"] == "Kasak Gohil and Jathin are the people recorded."
+    assert follow["answer"] == count["answer"]
+    assert listed["answer"] == count["answer"]
+    assert len(packs) == 3
+    for pack in packs:
+        assert "Person: Kasak Gohil." in pack
+        assert "Person: Jathin." in pack
+        assert "People recorded: " in pack
+        assert "Manideep" not in pack
+        assert "uncle" not in pack.lower()

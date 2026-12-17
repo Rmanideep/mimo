@@ -1300,17 +1300,6 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
     return None
 
 
-def _places_sentence(names: list[str]) -> str:
-    """One line for where you have been. Days stay out until someone asks when."""
-    if not names:
-        return "I don't have a place recorded yet."
-    if len(names) == 1:
-        return f"You've been to {names[0]}."
-    if len(names) == 2:
-        return f"You've been to {names[0]} and {names[1]}."
-    return f"You've been to {', '.join(names[:-1])}, and {names[-1]}."
-
-
 def _fact_sentence(subject: str, predicate: str, value: str) -> str:
     """One sentence that keeps a graph fact on the person it was recorded for."""
     text = value.strip().rstrip(".")
@@ -3299,10 +3288,12 @@ def answer_question(
             )
             add_source_citation(src, src.raw_text or src.transcript_text or "", f.epistemic_status)
 
-    # 1b. Directory / count queries for People and Places ("how many people do i know?", "my family", "what places have i visited?")
-    # A list of people comes from the person nodes. "name" and "met" are not a search for whoever those words happen to touch.
+    # A people question selects person nodes. The model writes the reply from that pack.
+    # "name" and "met" are not a search for whichever note happens to contain those words.
     q_low = question.lower()
-    if _people_roster_question(question, history):
+    roster_question = _people_roster_question(question, history)
+    roster_blocks: list[str] = []
+    if roster_question:
         known_people = [
             e
             for e in db.scalars(
@@ -3315,110 +3306,76 @@ def answer_question(
             ).all()
             if e.canonical_name.strip().lower() not in {"mimo", "memory palace"}
         ]
-        if known_people:
-            # Include explicit relationship to SELF for each person so "friends" vs "people known" is exact
-            rels_by_person: dict[str, list[str]] = {}
-            if self_entity is not None:
-                self_rels = db.scalars(
-                    select(Relationship).where(
-                        Relationship.user_id == user_id,
-                        Relationship.valid_until.is_(None),
-                        Relationship.epistemic_status.in_(("stated", "extracted")),
-                        or_(
-                            Relationship.from_entity_id == self_entity.id,
-                            Relationship.to_entity_id == self_entity.id,
-                        ),
-                    )
-                ).all()
-                for rel in self_rels:
-                    other_id = rel.to_entity_id if rel.from_entity_id == self_entity.id else rel.from_entity_id
-                    rels_by_person.setdefault(other_id, []).append(rel.relation_type.replace("_", " "))
-
-                # Also check Facts expressing friendship/relationship (e.g. is_best_friend_of = SELF)
-                person_ids = [p.id for p in known_people]
-                if person_ids:
-                    rel_facts = db.scalars(
-                        select(Fact).where(
-                            Fact.user_id == user_id,
-                            Fact.epistemic_status.in_(("stated", "extracted")),
-                            Fact.subject_entity_id.in_(person_ids),
-                        )
-                    ).all()
-                    for rf in rel_facts:
-                        pred_l = rf.predicate.lower()
-                        val_l = rf.object_value.strip().lower()
-                        if ("friend" in pred_l or "brother" in pred_l or "sister" in pred_l or "colleague" in pred_l) and (
-                            val_l in {"self", "user", "me"} or rf.object_entity_id == self_entity.id
-                        ):
-                            clean_role = pred_l.removeprefix("is_").removesuffix("_of").replace("_", " ")
-                            rels_by_person.setdefault(rf.subject_entity_id, []).append(clean_role)
-
-            person_summaries: list[str] = []
-            friend_names: list[str] = []
-            family_names: list[str] = []
-            family_roles = {"family", "grandma", "grandmother", "grandfather", "mother", "father", "mom", "dad", "brother", "sister", "sibling", "son", "daughter", "wife", "husband", "spouse", "uncle", "aunt", "cousin"}
-            for p in known_people:
-                roles = list(dict.fromkeys(rels_by_person.get(p.id, [])))
-                if any("friend" in r.lower() for r in roles):
-                    friend_names.append(p.canonical_name)
-                if any(r.lower() in family_roles or "family" in r.lower() for r in roles):
-                    family_names.append(p.canonical_name)
-                role_label = ", ".join(roles) if roles else ""
-                person_summaries.append(
-                    f"{p.canonical_name} ({role_label})" if role_label else p.canonical_name
+        rels_by_person: dict[str, list[tuple[str, str | None]]] = {}
+        if self_entity is not None and known_people:
+            self_rels = db.scalars(
+                select(Relationship).where(
+                    Relationship.user_id == user_id,
+                    Relationship.valid_until.is_(None),
+                    Relationship.epistemic_status.in_(("stated", "extracted")),
+                    or_(
+                        Relationship.from_entity_id == self_entity.id,
+                        Relationship.to_entity_id == self_entity.id,
+                    ),
                 )
+            ).all()
+            for rel in self_rels:
+                other_id = rel.to_entity_id if rel.from_entity_id == self_entity.id else rel.from_entity_id
+                rels_by_person.setdefault(other_id, []).append(
+                    (rel.relation_type.replace("_", " "), rel.source_id)
+                )
+            person_ids = [person.id for person in known_people]
+            rel_facts = db.scalars(
+                select(Fact).where(
+                    Fact.user_id == user_id,
+                    Fact.epistemic_status.in_(("stated", "extracted")),
+                    Fact.subject_entity_id.in_(person_ids),
+                )
+            ).all()
+            for rel_fact in rel_facts:
+                pred_l = rel_fact.predicate.lower()
+                val_l = rel_fact.object_value.strip().lower()
+                if ("friend" in pred_l or "brother" in pred_l or "sister" in pred_l or "colleague" in pred_l) and (
+                    val_l in {"self", "user", "me"} or rel_fact.object_entity_id == self_entity.id
+                ):
+                    clean_role = pred_l.removeprefix("is_").removesuffix("_of").replace("_", " ")
+                    rels_by_person.setdefault(rel_fact.subject_entity_id, []).append(
+                        (clean_role, rel_fact.source_id)
+                    )
 
-            if asks_family := bool(re.search(r"\b(family|relatives)\b", q_low)) and not re.search(r"\bfriends?\b", q_low):
-                parts: list[str] = []
-                for person in known_people:
-                    roles = [role.lower() for role in rels_by_person.get(person.id, [])]
-                    if any("grandma" in role or "grandmother" in role for role in roles):
-                        parts.append(f"Your grandmother is {person.canonical_name}")
-                    elif any("grandpa" in role or "grandfather" in role for role in roles):
-                        parts.append(f"Your grandfather is {person.canonical_name}")
-                    elif any(role in {"mother", "mom"} for role in roles):
-                        parts.append(f"Your mother is {person.canonical_name}")
-                    elif any(role in {"father", "dad"} for role in roles):
-                        parts.append(f"Your father is {person.canonical_name}")
-                    elif any(role == "family" for role in roles):
-                        parts.append(f"{person.canonical_name} is in your family")
-                answer = ". ".join(parts) + "." if parts else "I don't have a family member recorded yet."
-            elif re.search(r"\bhow many\b", q_low):
-                answer = f"You know {len(known_people)} people."
-            else:
-                titled: list[str] = []
-                plain: list[str] = []
-                for person in known_people:
-                    roles = [role.lower() for role in rels_by_person.get(person.id, [])]
-                    phrase = ""
-                    if any("best" in role and "friend" in role for role in roles):
-                        phrase = "your best friend"
-                    elif any("girlfriend" in role for role in roles):
-                        phrase = "your girlfriend"
-                    elif any("boyfriend" in role for role in roles):
-                        phrase = "your boyfriend"
-                    elif any("close" in role and "friend" in role for role in roles):
-                        phrase = "a close friend"
-                    elif any("grandma" in role or "grandmother" in role for role in roles):
-                        phrase = "your grandmother"
-                    elif any("friend" in role for role in roles):
-                        phrase = "a friend"
-                    if phrase:
-                        titled.append(f"{person.canonical_name}, {phrase}")
-                    else:
-                        plain.append(person.canonical_name)
-                pieces = titled[:]
-                if len(plain) == 1:
-                    pieces.append(plain[0])
-                elif len(plain) > 1:
-                    pieces.append(f"{', '.join(plain[:-1])} and {plain[-1]}")
-                answer = "You know " + "; ".join(pieces) + "."
-            return AskResponse(answer=_polish_answer(answer), status="answered", citations=[])
+        asks_family = bool(re.search(r"\b(family|relatives)\b", q_low)) and not re.search(
+            r"\bfriends?\b", q_low
+        )
+        family_roles = {
+            "family", "grandma", "grandmother", "grandfather", "mother", "father", "mom", "dad",
+            "brother", "sister", "sibling", "son", "daughter", "wife", "husband", "spouse",
+            "uncle", "aunt", "cousin",
+        }
+        included: list[Entity] = []
+        for person in known_people:
+            pairs = rels_by_person.get(person.id, [])
+            roles = list(dict.fromkeys(role for role, _source_id in pairs))
+            if asks_family and not any(
+                role.lower() in family_roles or "family" in role.lower() for role in roles
+            ):
+                continue
+            included.append(person)
+            source_id = next((source for _role, source in pairs if source), None)
+            prefix = f"[{source_id}] " if source_id else ""
+            for role in roles:
+                roster_blocks.append(f"{prefix}Relationship: You {role} {person.canonical_name}.")
+            roster_blocks.append(f"{prefix}Person: {person.canonical_name}.")
+        if included:
+            roster_blocks.append(
+                "People recorded: " + ", ".join(person.canonical_name for person in included) + "."
+            )
 
-    if re.search(
+    place_question = bool(re.search(
         r"\b(how\s+many\s+places|which\s+places|what\s+places|places\s+(?:have\s+i|i\s+visited|i\s+been)|where\s+have\s+i\s+(?:been|visited))\b",
         q_low,
-    ):
+    ))
+    place_blocks: list[str] = []
+    if place_question:
         captured_places = db.scalars(
             select(Source.captured_place_name).where(
                 Source.user_id == user_id,
@@ -3427,23 +3384,11 @@ def answer_question(
             )
         ).all()
         seen_place_keys: set[str] = set()
-        place_names: list[str] = []
         for raw_name in captured_places:
             clean = re.sub(r"\s+district$", "", (raw_name or "").strip(), flags=re.IGNORECASE).strip()
             if clean and clean.lower() not in seen_place_keys:
                 seen_place_keys.add(clean.lower())
-                place_names.append(clean)
-        if place_names:
-            return AskResponse(
-                answer=_places_sentence(place_names),
-                status="answered",
-                citations=[],
-            )
-        return AskResponse(
-            answer="I don't have a place recorded yet.",
-            status="not_found",
-            citations=[],
-        )
+                place_blocks.append(f"Place recorded: {clean}.")
 
     # 2. Verified multi-source Interpretations
     interps = db.scalars(
@@ -3663,7 +3608,11 @@ def answer_question(
         matched_entities,
         {source.id for source in cited_sources} if _lock_to_cited(question, cited_sources) else set(),
     )
-    if linked is not None and (memory_query or follow_on):
+    if roster_question:
+        evidence_blocks = roster_blocks
+    elif place_question:
+        evidence_blocks = place_blocks
+    elif linked is not None and (memory_query or follow_on):
         evidence_blocks = linked
     elif about_self:
         # "Tell me about myself" already gathered the user's own facts.
@@ -3682,26 +3631,26 @@ def answer_question(
         # A remark that is not a question must not be answered with a nearby note.
         evidence_blocks = []
 
-    if linked is None and subject_words and (has_pronoun or asks_name or is_followup):
+    if not roster_question and not place_question and linked is None and subject_words and (has_pronoun or asks_name or is_followup):
         evidence_blocks = [
             block for block in evidence_blocks if _text_term_hits(block, subject_words) > 0
         ]
 
-    if linked is None and _lock_to_cited(question, cited_sources):
+    if not roster_question and not place_question and linked is None and _lock_to_cited(question, cited_sources):
         cited_ids = {source.id for source in cited_sources}
         evidence_blocks = [
             block for block in evidence_blocks if any(source_id in block for source_id in cited_ids)
         ]
 
-    if linked is None and asked_people and target_date is None and not year_walk and evidence_blocks:
+    if not roster_question and not place_question and linked is None and asked_people and target_date is None and not year_walk and evidence_blocks:
         narrowed = _evidence_about_people(evidence_blocks, asked_people)
         if narrowed:
             evidence_blocks = narrowed
 
-    if linked is None and _user_only_question(question, matched_entities) and evidence_blocks:
+    if not roster_question and not place_question and linked is None and _user_only_question(question, matched_entities) and evidence_blocks:
         evidence_blocks = _keep_user_blocks(evidence_blocks)
 
-    if linked is None:
+    if not roster_question and not place_question and linked is None:
         evidence_blocks = _vault_blocks(evidence_blocks, terms)
 
     if not evidence_blocks:
