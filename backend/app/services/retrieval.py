@@ -1964,6 +1964,37 @@ def _asks_for_a_name(question: str) -> bool:
     )
 
 
+_PEOPLE_ROSTER = re.compile(
+    r"\b(?:"
+    r"how\s+many\s+(?:people|persons|friends|contacts|family)"
+    r"|who\s+(?:do\s+i\s+know|have\s+i\s+(?:met|known)|did\s+i\s+meet|are\s+(?:the\s+)?(?:people|my\s+friends|in\s+my\s+family)|all\s+do\s+i\s+know)"
+    r"|list\s+(?:all\s+)?(?:people|friends|family)"
+    r"|list\s+of\s+(?:the\s+)?names\s+of\s+(?:the\s+)?people"
+    r"|names\s+of\s+(?:the\s+)?(?:people|everyone)"
+    r"|people\s+i\s+(?:know|knew|(?:have\s+)?(?:met|known))"
+    r"|everyone\s+i\s+(?:know|met|have\s+met)"
+    r"|(?:all\s+)?my\s+(?:friends|family|relatives)"
+    r")\b"
+)
+
+# "list of names" after "how many people" is the same question, asked the way people actually talk.
+_SHORT_NAME_LIST = re.compile(
+    r"(?:please )?(?:can you |could you )?(?:give me |show me |tell me |what are |whats )?"
+    r"(?:the |their |all |a )?(?:full )?(?:list of |list )?(?:the |their )?"
+    r"(?:names|people|them|who are they)"
+)
+
+
+def _people_roster_question(question: str, history: list[ChatTurn] | None) -> bool:
+    """True when the user wants the people on the graph, including a short follow-up."""
+    if _PEOPLE_ROSTER.search(_plain_chat(question)):
+        return True
+    if history is None or _SHORT_NAME_LIST.fullmatch(_plain_chat(question)) is None:
+        return False
+    earlier = " ".join(_plain_chat(turn.text) for turn in history[-4:] if turn.text)
+    return _PEOPLE_ROSTER.search(earlier) is not None or re.search(r"\byou know \d+ people\b", earlier) is not None
+
+
 def _recorded_name(text: str) -> str | None:
     """A name the note actually states. A nearby note that merely says 'name' does not count."""
     match = re.search(
@@ -3269,11 +3300,9 @@ def answer_question(
             add_source_citation(src, src.raw_text or src.transcript_text or "", f.epistemic_status)
 
     # 1b. Directory / count queries for People and Places ("how many people do i know?", "my family", "what places have i visited?")
+    # A list of people comes from the person nodes. "name" and "met" are not a search for whoever those words happen to touch.
     q_low = question.lower()
-    if re.search(
-        r"\b(how\s+many\s+(?:people|persons|friends|contacts|family)|who\s+(?:do\s+i\s+know|are\s+(?:the\s+)?(?:people|my\s+friends|in\s+my\s+family)|all\s+do\s+i\s+know)|list\s+(?:all\s+)?(?:people|friends|family)|everyone\s+i\s+know|(?:all\s+)?my\s+(?:friends|family|relatives)|people\s+i\s+know)\b",
-        q_low,
-    ):
+    if _people_roster_question(question, history):
         known_people = [
             e
             for e in db.scalars(
@@ -3364,6 +3393,10 @@ def answer_question(
                     phrase = ""
                     if any("best" in role and "friend" in role for role in roles):
                         phrase = "your best friend"
+                    elif any("girlfriend" in role for role in roles):
+                        phrase = "your girlfriend"
+                    elif any("boyfriend" in role for role in roles):
+                        phrase = "your boyfriend"
                     elif any("close" in role and "friend" in role for role in roles):
                         phrase = "a close friend"
                     elif any("grandma" in role or "grandmother" in role for role in roles):
