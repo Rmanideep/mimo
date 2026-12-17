@@ -11,6 +11,8 @@ import {
   View,
 } from "react-native";
 
+import Svg, { Defs, G, LinearGradient, Path, Rect, Stop, Text as SvgText } from "react-native-svg";
+
 import { theme } from "../theme";
 import { LocalMemoryItem } from "../types";
 import { feel } from "../utils/feel";
@@ -21,7 +23,9 @@ interface Props {
 }
 
 const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-const WHEEL_ITEM_H = 46;
+const WHEEL_ITEM_H = 26;
+const BOOK_W = 236;
+const BOOK_H = 186;
 const FAN_PAGES = [
   { angle: -72, rise: 8 },
   { angle: -50, rise: 26 },
@@ -205,6 +209,69 @@ function SlidingWheel({ label, items, selectedIndex, onCommit, onActiveChange }:
         </Animated.View>
       </View>
     </View>
+  );
+}
+
+const CORNER = "M3 36 C3 16 8 7 32 3 M7 36 C7 18 12 11 32 7 M14 28 C16 18 18 14 26 12";
+
+function DiaryCover({ stamp }: { stamp: string }) {
+  const mid = BOOK_W / 2;
+  return (
+    <Svg width={BOOK_W} height={BOOK_H} viewBox={`0 0 ${BOOK_W} ${BOOK_H}`}>
+      <Defs>
+        <LinearGradient id="leather" x1="0" y1="0" x2="1" y2="1">
+          <Stop offset="0" stopColor="#A06840" />
+          <Stop offset="0.42" stopColor="#7A4626" />
+          <Stop offset="1" stopColor="#4A2916" />
+        </LinearGradient>
+        <LinearGradient id="brass" x1="0" y1="0" x2="0" y2="1">
+          <Stop offset="0" stopColor="#F3DDB0" />
+          <Stop offset="0.5" stopColor="#C4964C" />
+          <Stop offset="1" stopColor="#8A6230" />
+        </LinearGradient>
+        <LinearGradient id="strap" x1="0" y1="0" x2="0" y2="1">
+          <Stop offset="0" stopColor="#6E3C20" />
+          <Stop offset="0.5" stopColor="#4A2814" />
+          <Stop offset="1" stopColor="#6A381C" />
+        </LinearGradient>
+      </Defs>
+
+      <Rect x="12" y="174" width={BOOK_W - 24} height="12" rx="3" fill="#E7DCC8" />
+      <Rect x="18" y="177" width={BOOK_W - 36} height="1" fill="rgba(92,74,52,0.35)" />
+      <Rect x="18" y="181" width={BOOK_W - 36} height="1" fill="rgba(92,74,52,0.28)" />
+      <Rect x="0" y="0" width={BOOK_W} height="178" rx="8" fill="url(#leather)" />
+      <Path d="M20 48 C70 58 110 36 170 50" stroke="rgba(255,220,180,0.1)" strokeWidth="1.2" fill="none" />
+      <Path d="M28 150 C90 138 140 162 210 144" stroke="rgba(40,16,8,0.2)" strokeWidth="1.2" fill="none" />
+
+      <G stroke="url(#brass)" strokeWidth="1.5" fill="none" strokeLinecap="round">
+        <Path d={CORNER} />
+        <Path d={CORNER} transform={`translate(${BOOK_W} 0) scale(-1 1)`} />
+        <Path d={CORNER} transform="translate(0 178) scale(1 -1)" />
+        <Path d={CORNER} transform={`translate(${BOOK_W} 178) scale(-1 -1)`} />
+      </G>
+
+      <Rect x={mid - 68} y="22" width="136" height="46" rx="4" fill="url(#brass)" />
+      <Rect x={mid - 64} y="26" width="128" height="38" rx="2" fill="#5A341C" />
+      <Rect x={mid - 60} y="30" width="120" height="30" rx="1" fill="#F4E6C8" />
+      <SvgText x={mid} y="50" textAnchor="middle" fontSize="13" fontWeight="700" letterSpacing="2.4" fill="#3C2A18">
+        JOURNAL
+      </SvgText>
+
+      <SvgText x={mid} y="84" textAnchor="middle" fontSize="9" fontWeight="700" letterSpacing="1.4" fill="#F0DCC0">
+        {stamp}
+      </SvgText>
+
+      <Rect x="0" y="96" width={BOOK_W} height="14" fill="url(#strap)" />
+      <Rect x="0" y="96" width={BOOK_W} height="1" fill="rgba(243,221,176,0.28)" />
+      <Rect x="0" y="109" width={BOOK_W} height="1" fill="rgba(30,12,6,0.4)" />
+      <Rect x={mid - 24} y="98" width="48" height="8" rx="1" fill="#6A3C20" transform={`rotate(-16 ${mid} 102)`} />
+      <Rect x={mid - 24} y="98" width="48" height="8" rx="1" fill="#3E2412" transform={`rotate(16 ${mid} 102)`} />
+
+      <Path d={`M${mid} 112 V122`} stroke="#A8843E" strokeWidth="1.5" />
+      <Path d={`M${mid - 7} 130 a7 7 0 1 0 14 0 a7 7 0 1 0 -14 0`} fill="#E8D09A" stroke="#7A5A2C" strokeWidth="1.4" />
+      <Path d={`M${mid} 137 V166`} stroke="#C6A15A" strokeWidth="2.2" />
+      <Path d={`M${mid} 152 H${mid + 8} M${mid} 158 H${mid + 6} M${mid} 164 H${mid + 4}`} stroke="#C6A15A" strokeWidth="1.7" />
+    </Svg>
   );
 }
 
@@ -541,25 +608,7 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
       scrollEnabled={!wheelActive}
     >
       <Pressable style={styles.journal} onPress={triggerCinematicPageTurn}>
-        <View style={styles.journalPages}>
-          <View style={styles.journalPageLine} />
-          <View style={styles.journalPageLine} />
-          <View style={styles.journalPageLine} />
-        </View>
-        <View style={styles.journalCover}>
-          <View style={styles.journalSpine}>
-            <View style={styles.spineBand} />
-            <View style={styles.spineBand} />
-          </View>
-          <View style={styles.journalFace}>
-            <Text style={styles.coverMicro}>PERSONAL ARCHIVE</Text>
-            <View style={styles.coverRule} />
-            <Text style={styles.coverTitle}>Memory Book</Text>
-            <View style={styles.coverRule} />
-            <Text style={styles.coverStamp} numberOfLines={1}>{stamp}</Text>
-          </View>
-          <View style={styles.journalBand} />
-        </View>
+        <DiaryCover stamp={stamp} />
       </Pressable>
 
       <View style={styles.lockerPlate}>
@@ -601,108 +650,20 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   journal: {
-    width: 188,
-    height: 124,
-    position: "relative",
-  },
-  journalPages: {
-    position: "absolute",
-    top: 0,
-    bottom: 0,
-    left: 10,
-    right: 0,
-    backgroundColor: "#F3EEE3",
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: "#E4D8C4",
-    flexDirection: "row",
-    justifyContent: "flex-end",
-    alignItems: "stretch",
-    gap: 2,
-    paddingRight: 3,
-    paddingVertical: 16,
-  },
-  journalPageLine: {
-    width: 1,
-    backgroundColor: "rgba(92, 74, 52, 0.35)",
-  },
-  journalCover: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 8,
-    bottom: 0,
-    flexDirection: "row",
-    backgroundColor: "#2C261F",
-    borderRadius: 10,
-    overflow: "hidden",
-    shadowColor: "#14120E",
-    shadowOpacity: 0.22,
-    shadowRadius: 16,
-    shadowOffset: { width: 0, height: 10 },
-  },
-  journalSpine: {
-    width: 16,
-    backgroundColor: "#1C1814",
-    borderRightWidth: 1,
-    borderRightColor: "#3A332B",
-    alignItems: "center",
-    justifyContent: "space-evenly",
-    paddingVertical: 22,
-  },
-  spineBand: {
-    width: 8,
-    height: 2,
-    borderRadius: 1,
-    backgroundColor: "#4A4036",
-  },
-  journalFace: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 7,
-    paddingLeft: 8,
-    paddingRight: 26,
-  },
-  journalBand: {
-    position: "absolute",
-    top: 0,
-    bottom: 0,
-    right: 16,
-    width: 8,
-    backgroundColor: "#6B4636",
-  },
-  coverMicro: {
-    fontSize: 9,
-    fontWeight: "700",
-    letterSpacing: 1.6,
-    color: "#A39888",
-  },
-  coverRule: {
-    width: 64,
-    height: 1,
-    backgroundColor: "rgba(244, 241, 234, 0.42)",
-  },
-  coverTitle: {
-    fontSize: 18,
-    lineHeight: 22,
-    fontWeight: "600",
-    fontFamily: theme.fonts.serif,
-    color: "#F4F1EA",
-    textAlign: "center",
-  },
-  coverStamp: {
-    fontSize: 10,
-    fontWeight: "700",
-    letterSpacing: 1.1,
-    color: "#C9C0B2",
+    width: BOOK_W,
+    height: BOOK_H,
+    borderRadius: 8,
+    shadowColor: "#3A2416",
+    shadowOpacity: 0.32,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 12 },
   },
   lockerPlate: {
-    width: "100%",
+    width: 188,
     ...theme.glassCard,
-    borderRadius: 24,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
+    borderRadius: 18,
+    paddingVertical: 6,
+    paddingHorizontal: 8,
   },
   wheelsRow: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
   wheelCol: { flex: 1, alignItems: "center", gap: 6 },
@@ -733,7 +694,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   wheelGhostText: {
-    fontSize: 15,
+    fontSize: 13,
     color: theme.colors.textMuted,
     fontVariant: ["tabular-nums"],
   },
@@ -750,7 +711,7 @@ const styles = StyleSheet.create({
     borderColor: "rgba(22, 23, 21, 0.08)",
   },
   wheelActiveText: {
-    fontSize: 22,
+    fontSize: 16,
     fontWeight: "600",
     fontFamily: theme.fonts.serif,
     color: theme.colors.textPrimary,
