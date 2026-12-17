@@ -21,7 +21,7 @@ interface Props {
 }
 
 const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-const WHEEL_ITEM_H = 40;
+const WHEEL_ITEM_H = 36;
 const FAN_PAGES = [
   { angle: -72, rise: 8 },
   { angle: -50, rise: 26 },
@@ -534,7 +534,6 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   return (
     <View style={styles.stage}>
       <Pressable style={styles.journal} onPress={triggerCinematicPageTurn}>
-        <View style={styles.pageEdge} />
         <View style={styles.cover}>
           <View style={styles.spine} />
           <View style={styles.face}>
@@ -542,6 +541,7 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
             <Text style={styles.coverTitle}>Memory Book</Text>
             <Text style={styles.stamp} numberOfLines={1}>{stamp}</Text>
           </View>
+          <View style={styles.pageEdge} />
         </View>
       </Pressable>
 
@@ -578,48 +578,38 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
 const styles = StyleSheet.create({
   stage: {
     flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 22,
-    paddingBottom: 8,
-    gap: 16,
+    alignItems: "stretch",
+    justifyContent: "flex-start",
+    paddingHorizontal: 20,
+    paddingTop: 4,
+    gap: 14,
   },
   journal: {
     width: "100%",
-    height: 128,
-    position: "relative",
-  },
-  pageEdge: {
-    position: "absolute",
-    top: 0,
-    bottom: 0,
-    left: 10,
-    right: 0,
-    backgroundColor: "#E6E1D4",
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: "#D5CDBB",
+    height: 132,
   },
   cover: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 8,
-    bottom: 0,
+    flex: 1,
     flexDirection: "row",
     backgroundColor: "#1C1D1B",
-    borderRadius: 14,
+    borderRadius: 18,
     overflow: "hidden",
     shadowColor: "#14120E",
-    shadowOpacity: 0.24,
-    shadowRadius: 16,
-    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.22,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 8 },
   },
   spine: {
-    width: 14,
+    width: 16,
     backgroundColor: "#121311",
     borderRightWidth: 1,
     borderRightColor: "#2E302C",
+  },
+  pageEdge: {
+    width: 11,
+    backgroundColor: "#E4DDD0",
+    borderLeftWidth: 1,
+    borderLeftColor: "#CFC6B4",
   },
   face: {
     flex: 1,
@@ -650,7 +640,7 @@ const styles = StyleSheet.create({
   lockerPlate: {
     width: "100%",
     ...theme.glassCard,
-    borderRadius: 22,
+    borderRadius: 18,
     paddingVertical: 10,
     paddingHorizontal: 10,
   },
@@ -700,7 +690,7 @@ const styles = StyleSheet.create({
     borderColor: "rgba(22, 23, 21, 0.08)",
   },
   wheelActiveText: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: "600",
     fontFamily: theme.fonts.serif,
     color: theme.colors.textPrimary,
