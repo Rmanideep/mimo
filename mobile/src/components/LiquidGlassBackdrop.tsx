@@ -126,6 +126,6 @@ export function LiquidGlassBackdrop({
 
 const styles = StyleSheet.create({
   root: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
   },
 });

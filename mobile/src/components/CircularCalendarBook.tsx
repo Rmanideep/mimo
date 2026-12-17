@@ -710,7 +710,7 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
   },
   cinemaVeil: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: "#090909",
   },
   cinemaTitleBlock: {
