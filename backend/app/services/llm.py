@@ -112,6 +112,25 @@ def _use_gemini(provider: str | None = None) -> bool:
     return False
 
 
+# Free-tier models tried, in order, when the chosen one is unavailable.
+_FREE_TIER_GEMINI_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
+)
+
+
+def _models_to_try(chosen_model: str, allow_substitute: bool) -> list[str]:
+    models = [chosen_model]
+    if not allow_substitute:
+        return models
+    for name in _FREE_TIER_GEMINI_MODELS:
+        if name not in models:
+            models.append(name)
+    return models
+
+
 def _gemini_chat(
     system_prompt: str,
     user_prompt: str,
@@ -128,27 +147,41 @@ def _gemini_chat(
         gen_config["responseMimeType"] = "application/json"
 
     chosen_model = (model or settings.gemini_model).strip()
-    models_to_try = [chosen_model]
-    if allow_substitute and chosen_model != "gemini-flash-lite-latest":
-        models_to_try.append("gemini-flash-lite-latest")
+    models_to_try = _models_to_try(chosen_model, allow_substitute)
 
     response = None
+    last_error: Exception | None = None
     for model_name in models_to_try:
-        response = httpx.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-            headers={"x-goog-api-key": settings.gemini_api_key.strip()},
-            json={
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": gen_config,
-            },
-            timeout=timeout,
-        )
-        if response.status_code in {404, 429, 503} and model_name != models_to_try[-1]:
+        try:
+            response = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                headers={"x-goog-api-key": settings.gemini_api_key.strip()},
+                json={
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": gen_config,
+                },
+                timeout=timeout,
+            )
+        except httpx.TransportError as exc:
+            last_error = exc
             continue
-        response.raise_for_status()
+        if response.status_code in {404, 429, 500, 503} and model_name != models_to_try[-1]:
+            last_error = httpx.HTTPStatusError(
+                f"{response.status_code} from {model_name}",
+                request=response.request,
+                response=response,
+            )
+            continue
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            last_error = exc
+            response = None
+            continue
         break
-    assert response is not None
+    if response is None:
+        raise LLMUnavailableError(f"Gemini request failed: {last_error}")
     data = response.json()
     candidates = data.get("candidates") or []
     if not candidates:
@@ -211,7 +244,7 @@ def extract_structured_memory(
             temperature=0.1,
             timeout=90.0,
             model=settings.gemini_model,
-            allow_substitute=False,
+            allow_substitute=True,
         )
         return _parse_json_lenient(content)
     except Exception as exc:
