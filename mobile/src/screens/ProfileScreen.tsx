@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { Alert, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import React, { useEffect, useRef, useState } from "react";
+import { Alert, Animated, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
 import * as FileSystem from "expo-file-system";
 
 import {
@@ -14,8 +14,10 @@ import {
   updateUserBasics,
 } from "../services/api";
 import { syncWithServer } from "../services/sync";
+import { Rise } from "../components/Rise";
 import { theme } from "../theme";
 import { ReminderItem } from "../types";
+import { feel, loadSoundsPreference, setSoundsEnabled, soundsAreOn } from "../utils/feel";
 
 interface Props {
   session: AuthSession;
@@ -37,6 +39,54 @@ function computeAge(dobStr?: string | null): number | null {
   return age >= 0 && age < 130 ? age : null;
 }
 
+function ReminderLine({
+  reminder,
+  index,
+  onDone,
+}: {
+  reminder: ReminderItem;
+  index: number;
+  onDone: (id: string) => void;
+}) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  const shift = useRef(new Animated.Value(8)).current;
+  const when = (reminder.raw_time_phrase || "").trim();
+  const dueNow = /^now$/i.test(when);
+
+  useEffect(() => {
+    Animated.parallel([
+      Animated.timing(opacity, { toValue: 1, duration: 280, delay: index * 45, useNativeDriver: true }),
+      Animated.timing(shift, { toValue: 0, duration: 280, delay: index * 45, useNativeDriver: true }),
+    ]).start();
+  }, [index, opacity, shift]);
+
+  const finish = () => {
+    feel("success");
+    Animated.parallel([
+      Animated.timing(opacity, { toValue: 0, duration: 180, useNativeDriver: true }),
+      Animated.timing(shift, { toValue: -10, duration: 180, useNativeDriver: true }),
+    ]).start(() => onDone(reminder.id));
+  };
+
+  return (
+    <Animated.View
+      style={[
+        styles.reminderRow,
+        index === 0 && styles.reminderFirst,
+        { opacity, transform: [{ translateY: shift }] },
+      ]}
+    >
+      <View style={styles.reminderCopy}>
+        <Text style={styles.reminderTitle}>{reminder.title}</Text>
+        {when ? <Text style={[styles.reminderWhen, dueNow && styles.reminderNow]}>{when}</Text> : null}
+      </View>
+      <Pressable style={styles.donePill} onPress={finish}>
+        <Text style={styles.donePillText}>Done</Text>
+      </Pressable>
+    </Animated.View>
+  );
+}
+
 export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }: Props) {
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [showPrefs, setShowPrefs] = useState(false);
@@ -54,6 +104,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
     session.googleDriveFolder ?? "Mimo Memory Palace"
   );
   const [editModel, setEditModel] = useState(session.llmProvider || "auto");
+  const [soundsOn, setSoundsOn] = useState(soundsAreOn());
 
   const loadData = async () => {
     const url = await getServerUrl();
@@ -77,6 +128,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
 
   useEffect(() => {
     loadData();
+    loadSoundsPreference().then(setSoundsOn).catch(() => undefined);
   }, []);
 
   const handleSaveProfile = async () => {
@@ -127,6 +179,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
     await syncWithServer();
     await loadData();
     onSynced();
+    feel("success");
     setShowPrefs(false);
   };
 
@@ -178,7 +231,10 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
         </Text>
         <Pressable
           style={[styles.gearBtn, showPrefs && styles.gearBtnActive]}
-          onPress={() => setShowPrefs((v) => !v)}
+          onPress={() => {
+            feel("tap");
+            setShowPrefs((v) => !v);
+          }}
         >
           <Text style={[styles.gearGlyph, showPrefs && { color: "#FFFFFF" }]}>⚙</Text>
         </Pressable>
@@ -203,8 +259,26 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
 
       {/* Settings & Edit Profile Drawer */}
       {showPrefs ? (
+        <Rise>
         <View style={styles.card}>
-          <Text style={styles.sectionKicker}>EDIT PROFILE</Text>
+          <Text style={styles.sectionKicker}>FEEL</Text>
+          <View style={styles.dobRow}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={styles.prefLabel}>Soft sounds</Text>
+              <Text style={styles.quietSmall}>A quiet tick as you move. A small chime when something is kept.</Text>
+            </View>
+            <Switch
+              value={soundsOn}
+              onValueChange={(next) => {
+                setSoundsOn(next);
+                void setSoundsEnabled(next).then(() => {
+                  if (next) feel("success");
+                });
+              }}
+            />
+          </View>
+
+          <Text style={[styles.sectionKicker, { marginTop: 4 }]}>EDIT PROFILE</Text>
 
           <TextInput
             style={styles.input}
@@ -288,6 +362,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
             <Text style={styles.exportBtnText}>Download Backup (.json)</Text>
           </Pressable>
         </View>
+        </Rise>
       ) : null}
 
       <View style={styles.card}>
@@ -299,26 +374,14 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
             Say "Remind me to..." in a note and it will wait here.
           </Text>
         ) : (
-          reminders.map((reminder, index) => {
-            const when = (reminder.raw_time_phrase || "").trim();
-            const dueNow = /^now$/i.test(when);
-            return (
-              <View
-                key={reminder.id}
-                style={[styles.reminderRow, index === 0 && styles.reminderFirst]}
-              >
-                <View style={styles.reminderCopy}>
-                  <Text style={styles.reminderTitle}>{reminder.title}</Text>
-                  {when ? (
-                    <Text style={[styles.reminderWhen, dueNow && styles.reminderNow]}>{when}</Text>
-                  ) : null}
-                </View>
-                <Pressable style={styles.donePill} onPress={() => handleCompleteReminder(reminder.id)}>
-                  <Text style={styles.donePillText}>Done</Text>
-                </Pressable>
-              </View>
-            );
-          })
+          reminders.map((reminder, index) => (
+            <ReminderLine
+              key={reminder.id}
+              reminder={reminder}
+              index={index}
+              onDone={handleCompleteReminder}
+            />
+          ))
         )}
       </View>
     </ScrollView>

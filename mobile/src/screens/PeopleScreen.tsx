@@ -27,6 +27,7 @@ import {
   updateEntity,
 } from "../services/api";
 import { theme } from "../theme";
+import { feel } from "../utils/feel";
 import { EntityDetail, EntityItem, FactItem, RelationshipItem, SelfProfile } from "../types";
 
 const WARM_SIGNALS = ["great", "good", "kind", "funny", "fun", "helped", "happy", "inspired", "friend", "warm", "amazing", "love"];
@@ -517,7 +518,7 @@ function AnimatedPersonCard({
     Animated.spring(enterAnim, {
       toValue: 1,
       delay: Math.min(index * 65, 390),
-      useNativeDriver: false,
+      useNativeDriver: true,
       friction: 7,
     }).start();
   }, [enterAnim, index]);
@@ -543,7 +544,10 @@ function AnimatedPersonCard({
           styles.personCard,
           pressed && { opacity: 0.88, transform: [{ scale: 0.98 }] },
         ]}
-        onPress={onPress}
+        onPress={() => {
+          feel("open");
+          onPress();
+        }}
       >
         {person.avatar_url ? (
           <Image
@@ -870,7 +874,12 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
 
     return (
       <ScrollView style={styles.container} contentContainerStyle={[styles.content, styles.youContent]}>
-        <Pressable onPress={() => setViewingSelf(false)}>
+        <Pressable
+          onPress={() => {
+            feel("tap");
+            setViewingSelf(false);
+          }}
+        >
           <Text style={styles.backText}>← All People</Text>
         </Pressable>
 
@@ -981,7 +990,14 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
     return (
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
         <View style={styles.detailTopRow}>
-          <Pressable onPress={() => { setSelected(null); setShowMergePicker(false); setEditMode(false); }}>
+          <Pressable
+            onPress={() => {
+              feel("tap");
+              setSelected(null);
+              setShowMergePicker(false);
+              setEditMode(false);
+            }}
+          >
             <Text style={styles.backText}>← All People</Text>
           </Pressable>
           <View style={{ flexDirection: "row", gap: 14, alignItems: "center" }}>
@@ -1349,7 +1365,10 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
           styles.personCard,
           pressed && { opacity: 0.88, transform: [{ scale: 0.98 }] },
         ]}
-        onPress={() => setViewingSelf(true)}
+        onPress={() => {
+          feel("open");
+          setViewingSelf(true);
+        }}
       >
         <View
           style={[
