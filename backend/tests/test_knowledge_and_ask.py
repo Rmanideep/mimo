@@ -1076,6 +1076,7 @@ def test_extraction_copy_fixes_ordinary_spelling_and_keeps_names():
     assert "Sulur" in tidied
     assert "dock" in tidied
     assert "rabbi's" in tidied
+    assert tidy_for_extraction("She's five feet six inches.") == "She's five feet six inches."
 
 
 def test_a_cleaned_note_is_saved_and_then_extracted(client: TestClient):

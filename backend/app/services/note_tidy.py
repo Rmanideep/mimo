@@ -1,58 +1,32 @@
 """Tidy the copy of a note that is sent for extraction.
 
-The saved recording is not rewritten. Names and short or unique words stay
-as spoken. Only a clear one-letter slip in an ordinary word is repaired,
-along with spacing.
+The saved recording is tidied only for spacing and a few known slips.
+Names and unique words stay as spoken.
 """
 
-from pathlib import Path
 import re
 
-_WORDS: set[str] | None = None
-_DICT_PATH = Path("/usr/share/dict/words")
+# Only slips that are unmistakably the same word. A system dictionary
+# turned "inches" into "inched", so ordinary words are not guessed.
+_TYPOS = {
+    "recieve": "receive",
+    "seperate": "separate",
+    "occured": "occurred",
+    "untill": "until",
+    "becuase": "because",
+    "tommorow": "tomorrow",
+    "definately": "definitely",
+    "wich": "which",
+}
 
 
-def _dictionary() -> set[str]:
-    global _WORDS
-    if _WORDS is not None:
-        return _WORDS
-    words: set[str] = set()
-    if _DICT_PATH.exists():
-        for line in _DICT_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
-            word = line.strip().lower()
-            if word.isalpha() and len(word) >= 5:
-                words.add(word)
-    _WORDS = words
-    return words
-
-
-def _edits(word: str) -> tuple[set[str], set[str]]:
-    letters = "abcdefghijklmnopqrstuvwxyz"
-    splits = [(word[:i], word[i:]) for i in range(len(word) + 1)]
-    deletes = {left + right[1:] for left, right in splits if right}
-    transposes = {left + right[1] + right[0] + right[2:] for left, right in splits if len(right) > 1}
-    replaces = {left + char + right[1:] for left, right in splits if right for char in letters}
-    inserts = {left + char + right for left, right in splits for char in letters}
-    return transposes, deletes | transposes | replaces | inserts
-
-
-def _fix_token(token: str, protected: set[str], words: set[str]) -> str:
-    if not token.isalpha() or len(token) < 6:
+def _fix_token(token: str, protected: set[str]) -> str:
+    if not token.isalpha():
         return token
     lower = token.lower()
-    if lower in protected or lower in words:
+    if lower in protected or token[:1].isupper():
         return token
-    # A capital letter inside the note is a name or a unique word.
-    if token[:1].isupper() and not token.isupper():
-        return token
-    transposes, edits = _edits(lower)
-    swapped = [item for item in transposes if item in words]
-    if len(swapped) == 1:
-        return swapped[0]
-    hits = [item for item in edits if item in words]
-    if len(hits) != 1:
-        return token
-    return hits[0]
+    return _TYPOS.get(lower, token)
 
 
 def _format(text: str) -> str:
@@ -91,10 +65,9 @@ def tidy_for_extraction(text: str, protected_names: list[str] | None = None) -> 
     protected = {name.strip().lower() for name in (protected_names or []) if name and name.strip()}
     for name in list(protected):
         protected.update(part for part in re.findall(r"[a-z']+", name) if len(part) >= 3)
-    words = _dictionary()
     formatted = _format(text)
 
     def replace(match: re.Match[str]) -> str:
-        return _fix_token(match.group(0), protected, words)
+        return _fix_token(match.group(0), protected)
 
     return re.sub(r"[A-Za-z']+", replace, formatted)
