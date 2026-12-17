@@ -2770,22 +2770,6 @@ def answer_question(
             history=history,
         )
 
-    linked = _answer_from_keyword_links(db, user_id, question, history)
-    if linked is not None:
-        return linked
-
-    described = _describe_person_reply(db, user_id, question, history)
-    if described is not None:
-        return described
-
-    focused = _focus_reply(db, user_id, question, history)
-    if focused is not None:
-        return focused
-
-    recorded = _when_recorded_answer(db, user_id, question, history)
-    if recorded is not None:
-        return recorded
-
     greeting_reply = _conversational_greeting_reply(db, user_id, question)
     if greeting_reply:
         return AskResponse(answer=greeting_reply, status="answered")
@@ -3459,9 +3443,6 @@ def answer_question(
     )
 
     year_walk = _is_life_year_walk(question, temporal_intent)
-    direct = _direct_life_answer(db, user_id, question) or _careful_answer(db, user_id, question)
-    if direct:
-        return AskResponse(answer=_polish_answer(direct), status="answered", citations=[])
     on_topic = _on_topic_blocks(
         evidence_blocks, terms, matched_entities, year_walk=year_walk, target_date=target_date
     )
@@ -3507,59 +3488,8 @@ def answer_question(
 
     if _user_only_question(question, matched_entities) and evidence_blocks:
         evidence_blocks = _keep_user_blocks(evidence_blocks)
-        personality = _personality_answer(question, evidence_blocks)
-        if personality:
-            return AskResponse(answer=personality, status="answered", citations=[])
-
-    if asks_name and (has_pronoun or subject_words):
-        recorded = _recorded_name("\n".join(evidence_blocks))
-        kept_ids = re.findall(r"\[([0-9a-fA-F-]{36})\]", "\n".join(evidence_blocks))
-        kept = _owned_sources(db, user_id, kept_ids[:1])
-        kept_citations = [_citation_for(source) for source in kept]
-        if recorded:
-            q_low = question.lower()
-            whose = "Her" if re.search(r"\b(she|her|hers)\b", q_low) else (
-                "Their" if re.search(r"\b(they|them|their)\b", q_low) else "His"
-            )
-            return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=kept_citations)
-        return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=kept_citations)
 
     evidence_blocks = _vault_blocks(evidence_blocks, terms)
-
-    flight_line = _flight_reply(question, evidence_blocks, subject_words)
-    if flight_line is not None:
-        kept_ids = [
-            source_id
-            for block in evidence_blocks
-            if "flies" in block.lower() or "aircraft" in block.lower() or "flying" in block.lower()
-            for source_id in re.findall(r"\[([0-9a-fA-F-]{36})\]", block)
-        ]
-        kept = _owned_sources(db, user_id, kept_ids[:1])
-        return AskResponse(
-            answer=flight_line,
-            status="answered",
-            citations=[_citation_for(source) for source in kept],
-        )
-
-    name_groups = _alias_groups(db, user_id)
-    birthday_line = _birthday_reply(question, evidence_blocks, name_groups)
-    if birthday_line is not None:
-        asked = _asked_person_birthday(question) or ""
-        known = _known_names(asked, name_groups)
-        kept_ids = [
-            source_id
-            for block in evidence_blocks
-            if any(re.search(rf"\b{re.escape(name)}\b", block, flags=re.IGNORECASE) for name in known)
-            and "birthday" in block.lower()
-            for source_id in re.findall(r"\[([0-9a-fA-F-]{36})\]", block)
-        ]
-        kept = _owned_sources(db, user_id, kept_ids[:1])
-        found = not birthday_line.startswith("There's no birthday")
-        return AskResponse(
-            answer=birthday_line,
-            status="answered" if found else "not_found",
-            citations=[_citation_for(source) for source in kept],
-        )
 
     if not evidence_blocks:
         if memory_query or follow_on:
@@ -3582,21 +3512,17 @@ def answer_question(
     )
 
     evidence_text = "\n".join(evidence_blocks)
-    repaired = _repair_mixed_graph_answer(question, evidence_blocks, answer_text)
-    if repaired:
-        answer_text = repaired
-    if _user_only_question(question, matched_entities):
-        answer_text = _ground_user_answer(answer_text, evidence_blocks)
-    if answer_text.startswith("Based on your recorded memories") or _is_abstention(answer_text):
-        answer_text = _speak_record(evidence_blocks) if evidence_blocks else "I couldn't find a record of that in your memories."
-        if _is_abstention(answer_text):
-            return AskResponse(
-                answer="I couldn't find a record of that in your memories.",
-                status="not_found",
-                citations=[],
-            )
-    elif _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text):
-        answer_text = _speak_record(evidence_blocks)
+    if (
+        not answer_text
+        or answer_text.startswith("Based on your recorded memories")
+        or _is_abstention(answer_text)
+        or _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text)
+    ):
+        return AskResponse(
+            answer="I couldn't find a record of that in your memories.",
+            status="not_found",
+            citations=[],
+        )
     answer_text = _polish_answer(answer_text)
 
     used_source_ids = set(re.findall(r"\[([0-9a-fA-F-]{36})\]", evidence_text))
