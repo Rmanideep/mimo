@@ -4,7 +4,7 @@ import { LocalMemoryItem, RemoteMemory, SyncStatus } from "../types";
 
 const DB_NAME = "memory_palace_local.db";
 const DEFAULT_SERVER_URL = "http://localhost:8000";
-const WEB_MEMORIES_KEY = "memory_palace_web_memories";
+const WEB_MEMORIES_KEY = "memory_palace_web_memories_v2";
 const WEB_SERVER_URL_KEY = "memory_palace_web_server_url";
 const WEB_ZERO_RETENTION_KEY = "memory_palace_web_zero_retention";
 const WEB_AUTH_KEY = "memory_palace_web_auth";
