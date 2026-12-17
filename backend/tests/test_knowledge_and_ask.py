@@ -1093,7 +1093,7 @@ def test_my_family_query_retrieves_family_relationships(client: TestClient):
         data = ask_res.json()
         assert data["status"] == "answered"
         assert "Sanyasamma" in data["answer"]
-        assert any("Confirmed family: 1 (Sanyasamma)" in b for b in captured["blocks"])
+        assert "family" in data["answer"].lower() or "grandmother" in data["answer"].lower()
 
 
 def test_ask_note_and_remind_automatically_capture(client: TestClient):
@@ -1216,8 +1216,12 @@ def test_rename_person_updates_reminders_sources_and_facts(client: TestClient):
     assert mem["raw_text"] == "Remind me to call Manindra tomorrow."
     assert "Manindra" in (upd.json().get("aliases") or [])
 
-    self_detail = client.get(f"/api/v1/entities/{manindra['id']}").json()
-    assert any("Manendra" in f["object_value"] for f in self_detail["facts"])
+    people = client.get("/api/v1/entities", params={"include_self": True}).json()
+    you = next(person for person in people if person["is_self"])
+    your_detail = client.get(f"/api/v1/entities/{you['id']}").json()
+    assert any("Manendra" in fact["object_value"] for fact in your_detail["facts"])
+    person_page = client.get(f"/api/v1/entities/{manindra['id']}").json()
+    assert all(fact["subject_entity_id"] == manindra["id"] for fact in person_page["facts"])
 
 
 def test_bitemporal_relationship_evolution_supersedes_lower_tier(client: TestClient):
@@ -1448,3 +1452,252 @@ def test_ungrounded_fact_is_not_written_into_the_graph(client: TestClient):
     self_ent = next(person for person in self_people if person["is_self"])
     self_detail = client.get(f"/api/v1/entities/{self_ent['id']}").json()
     assert any(fact["object_value"].lower() == "coffee" for fact in self_detail["facts"])
+
+
+def test_a_new_like_does_not_erase_the_earlier_ones(client: TestClient):
+    first = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "like-1", "raw_text": "I like cheese maggi.", "recorded_at": "2026-12-01T10:00:00Z"},
+    ).json()["id"]
+    second = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "like-2", "raw_text": "I want to start learning guitar.", "recorded_at": "2026-12-02T10:00:00Z"},
+    ).json()["id"]
+    ext_1 = {
+        "memory_units": [{
+            "content_text": "I like cheese maggi.",
+            "knowledge_domain": "self",
+            "entities": [],
+            "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "cheese maggi", "epistemic_status": "stated", "confidence": 0.95}],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    ext_2 = {
+        "memory_units": [{
+            "content_text": "I want to start learning guitar.",
+            "knowledge_domain": "self",
+            "entities": [],
+            "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "learning guitar", "epistemic_status": "stated", "confidence": 0.95}],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=[ext_1, ext_2]),
+    ):
+        assert client.post(f"/api/v1/memories/{first}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{second}/extract").status_code == 200
+
+    likes = client.get("/api/v1/self-profile").json()["likes"]
+    assert "cheese maggi" in likes
+    assert "learning guitar" in likes
+
+
+def test_grandmother_is_yours_and_not_a_fact_about_her(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "grandma-direction",
+            "raw_text": "My grandma is staying at our home. Her name is Sanyasamma. She is short.",
+            "recorded_at": "2026-12-16T18:00:00Z",
+        },
+    ).json()["id"]
+    ext = {
+        "memory_units": [{
+            "content_text": "Grandma Sanyasamma is short and staying at our home.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Sanyasamma", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Sanyasamma", "predicate": "physical_attribute", "object_value": "short", "epistemic_status": "stated", "confidence": 0.95},
+                {"subject": "SELF", "predicate": "has_grandmother", "object_value": "Sanyasamma", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "relationships": [
+                {"from": "SELF", "to": "Sanyasamma", "relation_type": "grandmother", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=ext),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    grandma = next(person for person in people if person["canonical_name"] == "Sanyasamma")
+    detail = client.get(f"/api/v1/entities/{grandma['id']}").json()
+    assert any(fact["predicate"] == "physical_attribute" for fact in detail["facts"])
+    assert all(fact["predicate"] != "has_grandmother" for fact in detail["facts"])
+    assert any(rel["relation_type"] in {"grandmother", "grandma"} for rel in detail["relationships"])
+
+    profile = client.get("/api/v1/self-profile").json()
+    assert {"role": "Grandmother", "name": "Sanyasamma"} in profile["family"]
+
+
+def test_tricky_questions_stay_with_the_person_who_was_named(client: TestClient):
+    jagadesh = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jagadesh-convocation",
+            "raw_text": (
+                "Jagadesh hasn't called me for days. He had a hairline fracture of the left leg. "
+                "He couldn't come to the convocation on 8th December 2026."
+            ),
+            "recorded_at": "2026-12-16T12:00:00Z",
+        },
+    ).json()["id"]
+    jathin = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-birthday",
+            "raw_text": "Jathin is my best friend. He dated an air hostess. They had a breakup. His birthday is on April 13th.",
+            "recorded_at": "2026-12-15T12:00:00Z",
+        },
+    ).json()["id"]
+    phone = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "nokia-phone",
+            "raw_text": "I have Apple earphones and a Nokia 106 4G keypad mobile.",
+            "recorded_at": "2026-12-16T13:00:00Z",
+        },
+    ).json()["id"]
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "guitar-cost",
+            "raw_text": "Last year my friend gifted me a guitar which costed him around 10,000 rupees. I'm very much interested.",
+            "recorded_at": "2026-12-16T14:00:00Z",
+        },
+    )
+
+    extracts = [
+        {
+            "memory_units": [{
+                "content_text": "Jagadesh missed the convocation.",
+                "knowledge_domain": "people",
+                "entities": [{"name": "Jagadesh", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Jagadesh", "predicate": "missed_event", "object_value": "the convocation on 8th December 2026", "epistemic_status": "stated", "confidence": 0.95},
+                    {"subject": "Jagadesh", "predicate": "has_condition", "object_value": "hairline fracture of the left leg", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": "Jathin is a best friend who dated an air hostess.",
+                "knowledge_domain": "people",
+                "entities": [{"name": "Jathin", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Jathin", "predicate": "birthday", "object_value": "April 13th", "epistemic_status": "stated", "confidence": 0.95},
+                    {"subject": "Jathin", "predicate": "relationship_note", "object_value": "Dated an air hostess. They had a breakup.", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "relationships": [
+                    {"from": "SELF", "to": "Jathin", "relation_type": "best_friend", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": "Owns earphones and a Nokia mobile.",
+                "knowledge_domain": "self",
+                "entities": [],
+                "facts": [
+                    {"subject": "SELF", "predicate": "owns", "object_value": "Apple earphones", "epistemic_status": "stated", "confidence": 0.95},
+                    {"subject": "SELF", "predicate": "owns", "object_value": "Nokia 106 4G keypad mobile", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{jagadesh}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{jathin}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{phone}/extract").status_code == 200
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", return_value="HALLUCINATED"),
+    ):
+        missed = client.post("/api/v1/ask", json={"question": "Did I miss my convocation?"}).json()
+        friend = client.post("/api/v1/ask", json={"question": "Is Jagadesh my friend?"}).json()
+        birthday = client.post("/api/v1/ask", json={"question": "What's my birthday?"}).json()
+        owned = client.post("/api/v1/ask", json={"question": "What phone do I use?"}).json()
+        cost = client.post("/api/v1/ask", json={"question": "How much did the guitar cost?"}).json()
+        breakup = client.post("/api/v1/ask", json={"question": "Did Jathin and I break up?"}).json()
+
+    assert missed["answer"].startswith("No. Jagadesh missed")
+    assert "you missed" not in missed["answer"].lower()
+    assert "don't call Jagadesh your friend" in friend["answer"]
+    assert "April" not in birthday["answer"]
+    assert "no record of your birthday" in birthday["answer"].lower()
+    assert "Nokia" in owned["answer"]
+    assert "earphones" not in owned["answer"].lower()
+    assert "guitar" in cost["answer"]
+    assert "much" not in cost["answer"].lower()
+    assert "10,000" in cost["answer"]
+    assert "best friend" in breakup["answer"]
+    assert "air hostess" in breakup["answer"]
+
+
+def test_a_new_note_uses_the_same_rules(client: TestClient):
+    """A person and a thing that were never special-cased still stay on the right side."""
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "riya-camera",
+            "raw_text": "Riya got a camera today. I want to be a photographer.",
+            "recorded_at": "2026-12-17T09:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Riya got a camera. The user wants to be a photographer.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Riya", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Riya", "predicate": "owns", "object_value": "a camera", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", return_value="HALLUCINATED"),
+    ):
+        got = client.post("/api/v1/ask", json={"question": "Did I get a camera?"}).json()
+        mine = client.post("/api/v1/ask", json={"question": "What camera do I use?"}).json()
+        sister = client.post("/api/v1/ask", json={"question": "Is Riya my sister?"}).json()
+        wish = client.post("/api/v1/ask", json={"question": "Am I a photographer?"}).json()
+
+    assert got["answer"].startswith("No. Riya has")
+    assert "you got" not in got["answer"].lower()
+    assert "Riya" in mine["answer"]
+    assert "no record of you having one" in mine["answer"].lower()
+    assert "don't call Riya your sister" in sister["answer"]
+    assert "photographer" in wish["answer"]
+    assert "want to be" in wish["answer"].lower()
+    assert "HALLUCINATED" not in got["answer"]

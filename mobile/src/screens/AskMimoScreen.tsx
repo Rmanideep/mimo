@@ -15,7 +15,7 @@ import { Audio } from "expo-av";
 import { getServerUrl } from "../db/localQueue";
 import { askMimoText, askMimoVoice } from "../services/api";
 import { theme } from "../theme";
-import { AskResponse } from "../types";
+import { AskResponse, EvidenceCitation } from "../types";
 
 export interface ChatMessage {
   id: string;
@@ -48,6 +48,20 @@ interface SpeechRecLike {
   onerror: (() => void) | null;
   start: () => void;
   stop: () => void;
+}
+
+function wantsTheRecord(question?: string): boolean {
+  return /\b(when|what day|which day|what date|show me|the notes)\b/i.test(question || "");
+}
+
+function uniqueDays(citations: EvidenceCitation[]): EvidenceCitation[] {
+  const seen = new Set<string>();
+  return citations.filter((citation) => {
+    const day = new Date(citation.recorded_at).toDateString();
+    if (seen.has(day)) return false;
+    seen.add(day);
+    return true;
+  });
 }
 
 export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) {
@@ -299,9 +313,9 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                   </View>
                 ) : null}
 
-                {m.response && m.response.citations.length > 0 ? (
+                {m.response && m.response.citations.length > 0 && wantsTheRecord(m.originalQuestion) ? (
                   <View style={styles.chipRow}>
-                    {m.response.citations.slice(0, 3).map((cit) => (
+                    {uniqueDays(m.response.citations).slice(0, 3).map((cit) => (
                       <Pressable
                         key={cit.source_id}
                         style={styles.chip}

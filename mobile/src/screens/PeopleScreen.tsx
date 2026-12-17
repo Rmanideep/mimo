@@ -27,7 +27,7 @@ import {
   updateEntity,
 } from "../services/api";
 import { theme } from "../theme";
-import { EntityDetail, EntityItem, FactItem, SelfProfile } from "../types";
+import { EntityDetail, EntityItem, FactItem, RelationshipItem, SelfProfile } from "../types";
 
 const WARM_SIGNALS = ["great", "good", "kind", "funny", "fun", "helped", "happy", "inspired", "friend", "warm", "amazing", "love"];
 const DIFFICULT_SIGNALS = ["bad", "hurt", "stressed", "conflict", "argument", "disappointed", "difficult", "angry", "failed", "tense"];
@@ -41,6 +41,26 @@ interface AuraSummary {
   softBg: string;
   borderTint: string;
   topTrait: string | null;
+}
+
+function colorForRole(
+  rels: RelationshipItem[],
+): { dominantColor: string; softBg: string; borderTint: string } | null {
+  const types = rels.map((rel) => rel.relation_type.toLowerCase());
+  const hit = (pattern: RegExp) => types.some((label) => pattern.test(label));
+  if (hit(/grand|mother|father|\bmom\b|\bdad\b|brother|sister|\bson\b|daughter|spouse|wife|husband|\bfamily\b/)) {
+    return { dominantColor: "#8C4A3A", softBg: "#F8F1EC", borderTint: "#E4CFC4" };
+  }
+  if (hit(/best/)) {
+    return { dominantColor: "#285A68", softBg: "#ECF4F6", borderTint: "#C4DCE2" };
+  }
+  if (hit(/close/)) {
+    return { dominantColor: "#2F6A5A", softBg: "#E7F3EE", borderTint: "#C5E0D4" };
+  }
+  if (hit(/friend/)) {
+    return { dominantColor: "#4A7463", softBg: "#F0F6F2", borderTint: "#D2E3D9" };
+  }
+  return null;
 }
 
 function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null): AuraSummary {
@@ -87,33 +107,19 @@ function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null)
   const badPct = total === 0 ? 0 : Math.round((bad / total) * 100);
   const neutralPct = total === 0 ? 100 : Math.max(0, 100 - goodPct - badPct);
 
-  const hasKnownRelationship = rels.some((r) =>
-    /(friend|best|close|family|brother|sister|partner|colleague)/i.test(r.relation_type)
-  );
-  const knowsPerson = hasKnownRelationship || sources.length >= 2 || facts.length >= 3;
+  const roleColor = colorForRole(rels);
+  // Color follows the role the notes name. A pile of facts does not paint someone.
+  const fillPct = roleColor
+    ? Math.min(100, Math.max(42, sources.length * 10 + facts.length * 3 + closeRelBonus))
+    : 0;
 
-  // Color & warmth only emerge once you actually know them or share personal experiences
-  const fillPct = !knowsPerson
-    ? 0
-    : Math.min(100, Math.max(18, sources.length * 10 + facts.length * 3 + closeRelBonus));
-
-  // The deeper the acquaintance/friendship, the more peaceful and serene the palette feels:
-  // Soft mist (new) -> Calm sage (getting to know) -> Serene eucalyptus (close) -> Tranquil deep teal (inner circle)
   let dominantColor = "#6E7E78";
   let softBg = "#F3F5F4";
   let borderTint = "#DCE2DF";
-  if (fillPct >= 70) {
-    dominantColor = "#285A68";
-    softBg = "#ECF4F6";
-    borderTint = "#C4DCE2";
-  } else if (fillPct >= 45) {
-    dominantColor = "#366D69";
-    softBg = "#EEF6F4";
-    borderTint = "#CAE0DC";
-  } else if (fillPct >= 25 || good > 0) {
-    dominantColor = "#4A7463";
-    softBg = "#F0F6F2";
-    borderTint = "#D2E3D9";
+  if (roleColor) {
+    dominantColor = roleColor.dominantColor;
+    softBg = roleColor.softBg;
+    borderTint = roleColor.borderTint;
   }
 
   const activeFacts = facts.filter((f) => {
@@ -142,50 +148,312 @@ function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null)
     "age_category",
     "attempt_count",
   ]);
-  const eventOrRolePreds = new Set([
-    "has_injury",
-    "attempting_exam",
-    "current_goal",
-    "occupation",
-    "works_as",
-    "works_for",
-    "works_at",
-    "owns",
-    "residence_location",
-    "has_relationship_with",
-  ]);
 
-  const newestSources = [...sources].sort(
-    (a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime()
-  );
-  const newestSource = newestSources[0];
   const factsByNewest = [...activeFacts].sort(
     (a, b) => new Date(b.valid_from).getTime() - new Date(a.valid_from).getTime()
   );
-  const meaningfulFacts = factsByNewest.filter(
-    (f) => !traitOrFillerPreds.has(f.predicate.toLowerCase())
-  );
-
-  const latestSourceFact = newestSource
-    ? meaningfulFacts.find(
-        (f) => f.source_id === newestSource.id && eventOrRolePreds.has(f.predicate.toLowerCase())
-      ) ?? meaningfulFacts.find((f) => f.source_id === newestSource.id)
-    : undefined;
-
-  const fallbackFact =
-    meaningfulFacts.find((f) => eventOrRolePreds.has(f.predicate.toLowerCase())) ??
-    meaningfulFacts[0];
-
-  const highlightFact = latestSourceFact ?? fallbackFact;
+  const meaningfulFacts = factsByNewest.filter((f) => {
+    const pred = f.predicate.toLowerCase();
+    if (traitOrFillerPreds.has(pred)) return false;
+    if (/relationship|girlfriend|boyfriend/.test(pred)) return false;
+    return true;
+  });
+  const cardPriority = [
+    "occupation",
+    "works_as",
+    "profession",
+    "organization",
+    "work_status",
+    "preparing_for",
+    "has_condition",
+    "location",
+    "current_location",
+    "hometown",
+    "staying_at",
+  ];
+  const highlightFact =
+    cardPriority
+      .map((pred) => meaningfulFacts.find((f) => f.predicate.toLowerCase() === pred))
+      .find((fact) => fact != null) ?? meaningfulFacts[0];
   const statedHighlight =
     highlightFact && ["stated", "extracted"].includes(highlightFact.epistemic_status)
       ? highlightFact
       : null;
   const topTrait: string | null = statedHighlight
-    ? statedHighlight.object_value.replace(/_/g, " ").trim()
+    ? statedHighlight.predicate.toLowerCase() === "staying_at"
+      ? `Staying at ${statedHighlight.object_value.replace(/_/g, " ").trim()}`
+      : statedHighlight.object_value.replace(/_/g, " ").trim()
     : null;
 
   return { goodPct, neutralPct, badPct, fillPct, dominantColor, softBg, borderTint, topTrait };
+}
+
+interface DossierRow {
+  label: string;
+  value: string;
+}
+
+interface Dossier {
+  identity: string | null;
+  note: string | null;
+  traits: string[];
+  rows: DossierRow[];
+}
+
+const ROW_LABELS: Record<string, string> = {
+  birthday: "Birthday",
+  has_birthday: "Birthday",
+  has_birthdate: "Birthday",
+  location: "Based in",
+  current_location: "Based in",
+  state: "State",
+  hometown: "From",
+  origin_location: "From",
+  staying_at: "Staying",
+  organization: "Organization",
+  employer: "Organization",
+  works_at: "Organization",
+  works_for: "Organization",
+  flies: "Aircraft",
+  flies_vehicle: "Aircraft",
+  operates_vehicle: "Aircraft",
+  owns: "Owns",
+  likes: "Likes",
+  interest: "Likes",
+  has_condition: "Health",
+  has_injury: "Health",
+  missed_event: "Missed",
+  preparing_for: "Preparing",
+  attempting_exam: "Preparing",
+  current_goal: "Now",
+  work_status: "Work",
+  occupation_status: "Work",
+  background: "Background",
+  age_group: "Age",
+  physical_attribute: "Appearance",
+  physical_trait: "Appearance",
+  height: "Appearance",
+  recent_note: "Lately",
+  visited_from: "Visited from",
+};
+
+const TRAIT_PREDS = new Set(["personality_trait", "has_trait", "trait", "personality", "leadership_quality"]);
+const IDENTITY_PREDS = new Set(["occupation", "works_as", "profession", "rank", "role"]);
+
+function composeDossier(
+  name: string,
+  facts: FactItem[],
+  rels: RelationshipItem[],
+  subjectId?: string,
+): Dossier {
+  const active = facts.filter((fact) => {
+    if (subjectId && fact.subject_entity_id !== subjectId) return false;
+    if (fact.valid_until) return false;
+    if (!["stated", "extracted"].includes(fact.epistemic_status)) return false;
+    const value = fact.object_value.replace(/_/g, " ").trim();
+    if (!value || ["true", "false", "yes", "no", "self", "none"].includes(value.toLowerCase())) return false;
+    if (new RegExp(`\\b${name}\\b`, "i").test(value) && value.toLowerCase() !== name.toLowerCase()) return false;
+    return true;
+  });
+
+  const relToYou = rels
+    .filter((rel) => (rel.from_entity_name === "SELF" || rel.to_entity_name === "SELF") && !isFamilyRelation(rel.relation_type))
+    .map((rel) => rel.relation_type.replace(/_/g, " "))
+    .sort((a, b) => {
+      const rank = (label: string) =>
+        label.includes("best") ? 4 : label.includes("close") ? 3 : label.includes("friend") ? 2 : 1;
+      return rank(b) - rank(a);
+    })[0];
+
+  const occupation = active.find((fact) => IDENTITY_PREDS.has(fact.predicate.toLowerCase()));
+  const identity = [relToYou, occupation?.object_value.replace(/_/g, " ").replace(/\s*\/\s*/g, " · ").trim()]
+    .filter((part): part is string => Boolean(part))
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" · ");
+
+  const noteFacts = active.filter((fact) => {
+    const pred = fact.predicate.toLowerCase();
+    return pred === "relationship_note" || pred === "past_relationship" || /^(girlfriend|boyfriend|wife|husband|partner)_/.test(pred);
+  });
+  const bareRole = active.find(
+    (fact) =>
+      ["has_relationship_with", "had_relationship_with"].includes(fact.predicate.toLowerCase()) &&
+      ["girlfriend", "boyfriend", "partner"].includes(fact.object_value.trim().toLowerCase())
+  );
+  const noteParts = noteFacts.map((fact) => fact.object_value.replace(/_/g, " ").trim());
+  if (bareRole && noteParts.length === 0) noteParts.push(bareRole.object_value.replace(/_/g, " ").trim());
+  const note = noteParts.length ? noteParts.join(". ").replace(/\.\./g, ".") : null;
+
+  const traits = active
+    .filter((fact) => TRAIT_PREDS.has(fact.predicate.toLowerCase()))
+    .map((fact) => fact.object_value.replace(/_/g, " ").trim())
+    .filter((value, index, all) => all.findIndex((item) => item.toLowerCase() === value.toLowerCase()) === index);
+
+  const used = new Set<string>([
+    ...(occupation ? [occupation.id] : []),
+    ...noteFacts.map((fact) => fact.id),
+    ...(bareRole ? [bareRole.id] : []),
+    ...active.filter((fact) => TRAIT_PREDS.has(fact.predicate.toLowerCase())).map((fact) => fact.id),
+  ]);
+
+  const rowOrder = Object.keys(ROW_LABELS);
+  const rows = active
+    .filter((fact) => !used.has(fact.id))
+    .filter((fact) => !["has_relationship_with", "had_relationship_with", "mentioned", "relation", "role"].includes(fact.predicate.toLowerCase()))
+    .map((fact) => ({
+      fact,
+      label: ROW_LABELS[fact.predicate.toLowerCase()] ?? fact.predicate.replace(/_/g, " "),
+      value: fact.object_value.replace(/_/g, " ").trim(),
+    }))
+    .filter((row, index, all) => all.findIndex((item) => item.value.toLowerCase() === row.value.toLowerCase()) === index)
+    .sort((a, b) => {
+      const ai = rowOrder.indexOf(a.fact.predicate.toLowerCase());
+      const bi = rowOrder.indexOf(b.fact.predicate.toLowerCase());
+      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    })
+    .map(({ label, value }) => ({ label, value }))
+    .reduce<DossierRow[]>((merged, row) => {
+      const existing = merged.find((item) => item.label === row.label);
+      if (existing) {
+        if (!existing.value.toLowerCase().includes(row.value.toLowerCase())) {
+          existing.value = `${existing.value} · ${row.value}`;
+        }
+        return merged;
+      }
+      merged.push(row);
+      return merged;
+    }, []);
+
+  return { identity: identity || null, note, traits, rows };
+}
+
+const ROW_SECTION: Record<string, string> = {
+  Now: "Right now",
+  Preparing: "Right now",
+  Work: "Right now",
+  Staying: "Right now",
+  Lately: "Right now",
+  Organization: "Work",
+  Aircraft: "Work",
+  Birthday: "Life",
+  From: "Life",
+  "Based in": "Life",
+  State: "Life",
+  "Visited from": "Life",
+  Age: "Life",
+  Appearance: "Life",
+  Background: "Life",
+  Health: "Life",
+  Missed: "Life",
+  Likes: "Likes",
+  Owns: "Owns",
+};
+
+function groupRows(rows: DossierRow[]): { title: string; rows: DossierRow[] }[] {
+  const order = ["Right now", "Work", "Life", "Likes", "Owns", "Details"];
+  const groups = new Map<string, DossierRow[]>();
+  for (const row of rows) {
+    const title = ROW_SECTION[row.label] ?? "Details";
+    const list = groups.get(title) ?? [];
+    list.push(row);
+    groups.set(title, list);
+  }
+  return order.filter((title) => groups.has(title)).map((title) => ({ title, rows: groups.get(title) ?? [] }));
+}
+
+function isFamilyRelation(relationType: string): boolean {
+  return /\b(family|grandma|grandmother|grandfather|grandpa|grandson|granddaughter|grandchild|mother|father|mom|dad|brother|sister|son|daughter|sibling|spouse|wife|husband)\b/.test(
+    relationType.toLowerCase().replace(/_/g, " "),
+  );
+}
+
+function familyRole(relationType: string): string {
+  const raw = relationType.toLowerCase().replace(/_/g, " ");
+  if (/grandma|grandmother/.test(raw)) return "Grandmother";
+  if (/grandpa|grandfather/.test(raw)) return "Grandfather";
+  if (/grandson/.test(raw)) return "Grandson";
+  if (/granddaughter/.test(raw)) return "Granddaughter";
+  if (/grandchild/.test(raw)) return "Grandchild";
+  if (/\bmom\b|mother/.test(raw)) return "Mother";
+  if (/\bdad\b|father/.test(raw)) return "Father";
+  if (/brother/.test(raw)) return "Brother";
+  if (/sister/.test(raw)) return "Sister";
+  if (/\bson\b/.test(raw)) return "Son";
+  if (/daughter/.test(raw)) return "Daughter";
+  if (/wife/.test(raw)) return "Wife";
+  if (/husband/.test(raw)) return "Husband";
+  return raw.replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function inverseFamilyRole(relationType: string, gender?: string | null): string {
+  const raw = relationType.toLowerCase().replace(/_/g, " ");
+  const g = (gender || "").trim().toLowerCase();
+  const female = g === "female";
+  const unspecified = g === "" || g === "male";
+  if (/grandma|grandmother|grandpa|grandfather/.test(raw)) {
+    if (female) return "Granddaughter";
+    if (unspecified) return "Grandson";
+    return "Grandchild";
+  }
+  if (/\bmom\b|mother|\bdad\b|father/.test(raw)) {
+    if (female) return "Daughter";
+    if (unspecified) return "Son";
+    return "Child";
+  }
+  if (/brother|sister/.test(raw)) return female ? "Sister" : "Brother";
+  if (/wife/.test(raw)) return female ? "Wife" : "Husband";
+  if (/husband/.test(raw)) return female ? "Wife" : "Husband";
+  if (/\bson\b|daughter/.test(raw)) return "Parent";
+  return familyRole(relationType);
+}
+
+function roleOfPerson(rel: RelationshipItem, subjectId: string, gender?: string | null): string {
+  const namedId = rel.from_entity_id === subjectId ? rel.to_entity_id : rel.from_entity_id;
+  return namedId === rel.to_entity_id ? familyRole(rel.relation_type) : inverseFamilyRole(rel.relation_type, gender);
+}
+
+function groupedPeers(rels: RelationshipItem[], subjectId: string): { family: RelationshipItem[]; others: RelationshipItem[] } {
+  const rank = (relationType: string) => {
+    const label = relationType.toLowerCase();
+    if (label.includes("best")) return 6;
+    if (label.includes("close")) return 5;
+    if (isFamilyRelation(relationType)) return 4;
+    if (label.includes("friend")) return 3;
+    if (label.includes("colleague") || label.includes("coworker")) return 2;
+    return 1;
+  };
+  const byPeer = new Map<string, RelationshipItem>();
+  for (const rel of rels) {
+    if (/(will_|play|activity|invited|called|bought)/.test(rel.relation_type.toLowerCase())) continue;
+    const peerId = rel.from_entity_id === subjectId ? rel.to_entity_id : rel.from_entity_id;
+    const current = byPeer.get(peerId);
+    if (!current || rank(rel.relation_type) > rank(current.relation_type)) byPeer.set(peerId, rel);
+  }
+  const links = Array.from(byPeer.values()).filter((rel) => {
+    const other = rel.from_entity_id === subjectId ? rel.to_entity_name : rel.from_entity_name;
+    return !/^(uncle|random uncle|uncle's son)$/i.test(other.trim());
+  });
+  return {
+    family: links.filter((rel) => isFamilyRelation(rel.relation_type)),
+    others: links.filter((rel) => !isFamilyRelation(rel.relation_type)),
+  };
+}
+
+function ProfileSection({
+  title,
+  tone,
+  children,
+}: {
+  title: string;
+  tone?: "family";
+  children: React.ReactNode;
+}) {
+  return (
+    <View style={[styles.card, tone === "family" && { backgroundColor: "#F8F1EC", borderColor: "#E4CFC4" }]}>
+      <Text style={[styles.sectionLabel, tone === "family" && { color: "#8C4A3A" }]}>{title}</Text>
+      {children}
+    </View>
+  );
 }
 
 function AppleCardBackdrop({ aura, id }: { aura: AuraSummary; id: string }) {
@@ -305,48 +573,7 @@ function AnimatedPersonCard({
   );
 }
 
-function classifyPossession(item: string, note: string): {
-  icon: string;
-  category: string;
-  bg: string;
-  border: string;
-} {
-  const low = item.toLowerCase();
-  const nLow = (note || "").toLowerCase();
-  if (nLow.includes("lent")) {
-    return { icon: "🤝", category: "Lent", bg: "#FDF6EC", border: "#EAD7B7" };
-  }
-  if (/\b(bike|motorcycle|scooter|car|royal enfield|helmet|vehicle)\b/.test(low)) {
-    return { icon: "🏍️", category: "Ride", bg: "#FAF3EB", border: "#E8D5C0" };
-  }
-  if (nLow === "book" || /\b(book|novel|hurt me|never lie|atomic habits|psychology of money)\b/.test(low)) {
-    return { icon: "📚", category: "Book", bg: "#F2F7F4", border: "#D5E5DB" };
-  }
-  if (/\b(mouse)\b/.test(low)) {
-    return { icon: "🖱️", category: "Accessory", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(keyboard)\b/.test(low)) {
-    return { icon: "⌨️", category: "Accessory", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(watch|watches|smartwatch)\b/.test(low)) {
-    return { icon: "⌚", category: "Wearable", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(earphones|airpods|headphones|earbuds|speaker|audio)\b/.test(low)) {
-    return { icon: "🎧", category: "Audio", bg: "#F4F2FA", border: "#DDD6EC" };
-  }
-  if (/\b(ipad|tablet|iphone|nokia|mobile|phone|smartphone)\b/.test(low)) {
-    return { icon: "📱", category: "Device", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(camera|gopro|dslr)\b/.test(low)) {
-    return { icon: "📷", category: "Gear", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(macbook|laptop|desktop|pc|monitor|charger|portronics|tonics|gadget)\b/.test(low)) {
-    return { icon: "💻", category: "Tech", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  return { icon: "✨", category: "Item", bg: "#F7F6F2", border: theme.colors.border };
-}
-
-export function PeopleScreen({ userName }: { userName?: string }) {
+export function PeopleScreen({ userName, userGender }: { userName?: string; userGender?: string | null }) {
   const [people, setPeople] = useState<EntityItem[]>([]);
   const [detailsMap, setDetailsMap] = useState<Record<string, EntityDetail>>({});
   const [selected, setSelected] = useState<EntityDetail | null>(null);
@@ -617,8 +844,32 @@ export function PeopleScreen({ userName }: { userName?: string }) {
 
   if (viewingSelf) {
     const youTitle = userName ? `${userName} (You)` : "You";
+    const family = selfProfile.family ?? [];
+    const portrait = selfProfile.portrait ?? [];
+    const youColor = family.length > 0 ? "#8C4A3A" : "#2F5E4E";
+    const ownedGroups = new Map<string, string[]>();
+    const ownOrder = ["Ride", "Desk", "Phone", "Books", "Other"];
+    for (const possession of selfProfile.possessions) {
+      const low = possession.item.toLowerCase();
+      const group = /\b(bike|enfield|motorcycle|scooter)\b/.test(low)
+        ? "Ride"
+        : /\b(book|never lie|hurt me)\b/.test(low)
+          ? "Books"
+          : /\b(nokia|phone|mobile)\b/.test(low)
+            ? "Phone"
+            : /\b(macbook|ipad|mouse|earphones|earphone|headphones|headphone|laptop)\b/.test(low)
+              ? "Desk"
+              : "Other";
+      const current = ownedGroups.get(group) ?? [];
+      current.push(possession.item);
+      ownedGroups.set(group, current);
+    }
+    const ownedSections = ownOrder
+      .filter((group) => ownedGroups.has(group))
+      .map((group) => ({ group, items: ownedGroups.get(group) ?? [] }));
+
     return (
-      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      <ScrollView style={styles.container} contentContainerStyle={[styles.content, styles.youContent]}>
         <Pressable onPress={() => setViewingSelf(false)}>
           <Text style={styles.backText}>← All People</Text>
         </Pressable>
@@ -626,97 +877,61 @@ export function PeopleScreen({ userName }: { userName?: string }) {
         <View style={styles.profileHeader}>
           <View
             style={[
-              styles.profileAvatarFallback,
-              { backgroundColor: "#DCE5E0", borderWidth: 1.5, borderColor: "#2F5E4E" },
+              styles.youMonogram,
+              { backgroundColor: "#F8F1EC", borderColor: youColor },
             ]}
           >
-            <Text style={[styles.profileInitial, { color: "#2F5E4E" }]}>
+            <Text style={[styles.youMonogramLetter, { color: youColor }]}>
               {(userName || "Y").slice(0, 1).toUpperCase()}
             </Text>
           </View>
           <Text style={styles.profileName}>{youTitle}</Text>
         </View>
 
-        {selfProfile.personality && selfProfile.personality.length > 0 ? (
+        {family.length === 0 && portrait.length === 0 ? (
           <View style={styles.card}>
-            <Text style={styles.sectionLabel}>Personality</Text>
-            <View style={styles.pillWrap}>
-              {selfProfile.personality.map((trait, idx) => (
-                <View
-                  key={`${trait}-${idx}`}
-                  style={[
-                    styles.traitPill,
-                    { backgroundColor: "#F0F6F2", borderColor: "#D2E3D9" },
-                  ]}
-                >
-                  <Text style={styles.traitPillText}>{trait}</Text>
-                </View>
-              ))}
-            </View>
+            <Text style={styles.legendText}>Important details from your notes will show up here.</Text>
           </View>
         ) : null}
+        {family.length > 0 ? (
+          <ProfileSection title="Family" tone="family">
+            {family.map((person) => (
+              <View key={`${person.role}-${person.name}`} style={styles.youMoment}>
+                <Text style={[styles.youMomentLabel, { color: "#8C4A3A" }]}>{person.role}</Text>
+                <Text style={styles.youMomentValue}>{person.name}</Text>
+              </View>
+            ))}
+          </ProfileSection>
+        ) : null}
+        {portrait.length > 0 ? (
+          <ProfileSection title="Right now">
+            {portrait.map((line) => (
+              <View key={`${line.label}-${line.value}`} style={styles.youMoment}>
+                <Text style={styles.youMomentLabel}>{line.label}</Text>
+                <Text style={styles.youMomentValue}>{line.value.replace(", and", " and")}</Text>
+              </View>
+            ))}
+          </ProfileSection>
+        ) : null}
 
-        <View style={styles.card}>
-          <Text style={styles.sectionLabel}>Profile Development</Text>
-          {selfProfile.development.length === 0 ? (
-            <Text style={styles.legendText}>Your current & long-term goals will build gradually over time.</Text>
-          ) : (
-            <View style={{ gap: 10 }}>
-              {selfProfile.development.map((item) => (
-                <View key={item.id} style={{ gap: 5, paddingTop: 2 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center" }}>
-                    <View
-                      style={{
-                        backgroundColor:
-                          item.label.toLowerCase().includes("long")
-                            ? theme.colors.accentSoft
-                            : "rgba(25, 25, 23, 0.06)",
-                        paddingHorizontal: 9,
-                        paddingVertical: 3,
-                        borderRadius: theme.radius.pill,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 10,
-                          fontWeight: "700",
-                          letterSpacing: 0.6,
-                          textTransform: "uppercase",
-                          color:
-                            item.label.toLowerCase().includes("long")
-                              ? theme.colors.accentSage
-                              : theme.colors.textSecondary,
-                        }}
-                      >
-                        {item.label}
-                      </Text>
-                    </View>
-                  </View>
-                  <Text style={styles.bodyText}>{item.value}</Text>
-                </View>
-              ))}
-            </View>
-          )}
-        </View>
-
-        <View style={{ flexDirection: "row", gap: 10 }}>
-          <View style={[styles.card, { flex: 1, backgroundColor: "#F2F7F4", borderColor: "#D8E5DD" }]}>
+        <View style={styles.youPair}>
+          <View style={[styles.card, styles.youPairCard, styles.youLikes]}>
             <Text style={[styles.sectionLabel, { color: theme.colors.accentSage }]}>Likes</Text>
             {selfProfile.likes.length === 0 ? (
-              <Text style={styles.legendText}>Nothing yet</Text>
+              <Text style={styles.youQuiet}>Nothing yet</Text>
             ) : (
-              selfProfile.likes.map((l) => (
-                <Text key={l} style={styles.bodyText}>• {l}</Text>
+              selfProfile.likes.map((like) => (
+                <Text key={like} style={styles.youTaste}>{like}</Text>
               ))
             )}
           </View>
-          <View style={[styles.card, { flex: 1, backgroundColor: "#FAF2F2", borderColor: "#ECD9D9" }]}>
+          <View style={[styles.card, styles.youPairCard, styles.youDislikes]}>
             <Text style={[styles.sectionLabel, { color: theme.colors.danger }]}>Dislikes</Text>
             {selfProfile.dislikes.length === 0 ? (
-              <Text style={styles.legendText}>Nothing yet</Text>
+              <Text style={styles.youQuiet}>Nothing yet</Text>
             ) : (
-              selfProfile.dislikes.map((d) => (
-                <Text key={d} style={styles.bodyText}>• {d}</Text>
+              selfProfile.dislikes.map((dislike) => (
+                <Text key={dislike} style={styles.youTaste}>{dislike}</Text>
               ))
             )}
           </View>
@@ -727,28 +942,14 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           {selfProfile.possessions.length === 0 ? (
             <Text style={styles.legendText}>Books, tech, rides, and gear you own appear here.</Text>
           ) : (
-            <View style={styles.possessionGrid}>
-              {selfProfile.possessions.map((p, idx) => {
-                const meta = classifyPossession(p.item, p.note);
-                return (
-                  <View
-                    key={`${p.item}-${idx}`}
-                    style={[
-                      styles.possessionChip,
-                      { backgroundColor: meta.bg, borderColor: meta.border },
-                    ]}
-                  >
-                    <Text style={styles.possessionIcon}>{meta.icon}</Text>
-                    <View style={{ flex: 1, gap: 2 }}>
-                      <Text style={styles.possessionTitle} numberOfLines={3}>
-                        {p.item}
-                      </Text>
-                      <Text style={styles.factChipLabel}>{meta.category}</Text>
-                    </View>
-                  </View>
-                );
-              })}
-            </View>
+            ownedSections.map(({ group, items }) => (
+              <View key={group} style={styles.youMoment}>
+                <Text style={styles.youMomentLabel}>{group}</Text>
+                {items.map((item) => (
+                  <Text key={item} style={styles.youMomentValue}>{item}</Text>
+                ))}
+              </View>
+            ))
           )}
         </View>
 
@@ -767,6 +968,14 @@ export function PeopleScreen({ userName }: { userName?: string }) {
   if (selected) {
     const otherPeople = people.filter((p) => p.id !== selected.entity.id);
     const aura = computeAura(selected);
+    const dossier = composeDossier(
+      selected.entity.canonical_name,
+      selected.facts,
+      selected.relationships,
+      selected.entity.id,
+    );
+    const links = groupedPeers(selected.relationships, selected.entity.id);
+    const sections = groupRows(dossier.rows);
     const activeVibe = (selected.entity.description || "").toLowerCase();
 
     return (
@@ -883,6 +1092,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
             </View>
           )}
           <Text style={styles.profileName}>{selected.entity.canonical_name}</Text>
+          {dossier.identity ? <Text style={styles.identityLine}>{dossier.identity}</Text> : null}
           {selected.entity.aliases && selected.entity.aliases.length > 0 ? (
             <Text style={styles.legendText}>
               Also known as: {selected.entity.aliases.join(", ")}
@@ -899,6 +1109,20 @@ export function PeopleScreen({ userName }: { userName?: string }) {
             </Text>
           </Pressable>
         </View>
+
+        {!editMode && links.family.length > 0 ? (
+          <ProfileSection title="Family" tone="family">
+            {links.family.map((rel) => {
+              const other = rel.from_entity_id === selected.entity.id ? rel.to_entity_name : rel.from_entity_name;
+              return (
+                <View key={rel.id} style={styles.dossierRow}>
+                  <Text style={styles.dossierLabel}>{roleOfPerson(rel, selected.entity.id, userGender)}</Text>
+                  <Text style={styles.dossierValue}>{other === "SELF" ? userName || "You" : other}</Text>
+                </View>
+              );
+            })}
+          </ProfileSection>
+        ) : null}
 
         {/* About Person (Grouped Personality, Role & Interests — tap in Edit mode to edit any raw fact) */}
         {(() => {
@@ -930,32 +1154,12 @@ export function PeopleScreen({ userName }: { userName?: string }) {
             return true;
           });
 
-          const personalityFacts = cleanFacts.filter((f) =>
-            ["personality_trait", "has_trait", "trait", "personality"].includes(f.predicate.toLowerCase())
-          );
-          const hiddenPreds = new Set([
-            "personality_trait",
-            "has_trait",
-            "trait",
-            "personality",
-            "visited_from",
-            "traveled_from",
-            "came_from",
-            "arrived_from",
-            "traveling_from",
-            "mentioned",
-            "attempt_count",
-          ]);
-          const personalFacts = cleanFacts.filter(
-            (f) => !hiddenPreds.has(f.predicate.toLowerCase())
-          );
-
-          const hasCurated = personalityFacts.length > 0 || personalFacts.length > 0;
+          if (!editMode && !dossier.note && dossier.traits.length === 0) return null;
 
           return (
             <View style={styles.card}>
               <Text style={styles.sectionLabel}>
-                About {selected.entity.canonical_name}{editMode ? " (tap any detail to edit)" : ""}
+                {editMode ? `About ${selected.entity.canonical_name} (tap any detail to edit)` : "About"}
               </Text>
               {editMode ? (
                 cleanFacts.length === 0 ? (
@@ -987,85 +1191,24 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                     })}
                   </View>
                 )
-              ) : !hasCurated ? (
+              ) : !dossier.note && dossier.traits.length === 0 ? (
                 <Text style={styles.legendText}>No details recorded yet.</Text>
               ) : (
                 <View style={{ gap: 12 }}>
-                  {personalityFacts.length > 0 ? (
-                    <View style={{ gap: 6 }}>
-                      <Text style={styles.factChipLabel}>Personality</Text>
-                      <View style={styles.pillWrap}>
-                        {personalityFacts.map((f) => (
-                          <View
-                            key={f.id}
-                            style={[
-                              styles.traitPill,
-                              { backgroundColor: aura.softBg, borderColor: aura.borderTint },
-                            ]}
-                          >
-                            <Text style={styles.traitPillText}>{fmt(f.object_value)}</Text>
-                          </View>
-                        ))}
-                      </View>
-                    </View>
-                  ) : null}
-
-                  {personalFacts.length > 0 ? (
-                    <View style={{ gap: 8 }}>
-                      <Text style={styles.factChipLabel}>Personal Details</Text>
-                      <View style={styles.factGrid}>
-                        {personalFacts.map((f) => {
-                          const predMap: Record<string, string> = {
-                            origin_location: "From",
-                            from: "From",
-                            hometown: "Hometown",
-                            location: "Location",
-                            current_location: "Location",
-                            birthday: "Birthday",
-                            has_birthday: "Birthday",
-                            has_birthdate: "Birthday",
-                            occupation: "Occupation",
-                            occupation_status: "Status",
-                            profession: "Profession",
-                            works_as: "Role",
-                            works_at: "Works at",
-                            works_for: "Works at",
-                            organization: "Organization",
-                            rank: "Rank",
-                            role: "Role",
-                            flies: "Aircraft",
-                            flies_vehicle: "Aircraft",
-                            owns: "Owns",
-                            attempting_exam: "Preparing for",
-                            current_goal: "Current Goal",
-                            has_injury: "Health",
-                            has_relationship_with: "Personal",
-                            had_relationship_with: "Past",
-                            likes: "Likes",
-                            like: "Likes",
-                            has_skill: "Skill",
-                            skill: "Skill",
-                            hobby: "Hobby",
-                            interest: "Interest",
-                          };
-                          const label = predMap[f.predicate.toLowerCase()] ?? fmt(f.predicate);
-                          const val = fmt(f.object_value);
-                          const isWide = val.length > 18 || label.length > 16;
-                          return (
-                            <View
-                              key={f.id}
-                              style={[
-                                styles.factChip,
-                                isWide ? styles.factChipWide : styles.factChipHalf,
-                                { backgroundColor: aura.softBg, borderColor: aura.borderTint },
-                              ]}
-                            >
-                              <Text style={styles.factChipLabel}>{label}</Text>
-                              <Text style={styles.factChipValue}>{val}</Text>
-                            </View>
-                          );
-                        })}
-                      </View>
+                  {dossier.note ? <Text style={styles.noteText}>{dossier.note}</Text> : null}
+                  {dossier.traits.length > 0 ? (
+                    <View style={styles.pillWrap}>
+                      {dossier.traits.map((trait) => (
+                        <View
+                          key={trait}
+                          style={[
+                            styles.traitPill,
+                            { backgroundColor: aura.softBg, borderColor: aura.borderTint },
+                          ]}
+                        >
+                          <Text style={styles.traitPillText}>{trait}</Text>
+                        </View>
+                      ))}
                     </View>
                   ) : null}
                 </View>
@@ -1105,37 +1248,44 @@ export function PeopleScreen({ userName }: { userName?: string }) {
           );
         })()}
 
-        {selected.relationships.length > 0 ? (
+        {!editMode
+          ? sections.map((group) => (
+              <ProfileSection key={group.title} title={group.title}>
+                {group.title === "Likes" ? (
+                  <View style={styles.pillWrap}>
+                    {group.rows.map((row) => (
+                      <View key={row.value} style={[styles.traitPill, { backgroundColor: aura.softBg, borderColor: aura.borderTint }]}>
+                        <Text style={styles.traitPillText}>{row.value}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : (
+                  group.rows.map((row) => (
+                    <View key={`${row.label}-${row.value}`} style={styles.dossierRow}>
+                      {group.title === "Owns" ? null : <Text style={styles.dossierLabel}>{row.label}</Text>}
+                      <Text style={styles.dossierValue}>{row.value}</Text>
+                    </View>
+                  ))
+                )}
+              </ProfileSection>
+            ))
+          : null}
+
+        {!editMode &&
+        links.family.length === 0 &&
+        !dossier.note &&
+        dossier.traits.length === 0 &&
+        sections.length === 0 ? (
+          <View style={styles.card}>
+            <Text style={styles.legendText}>No details recorded yet.</Text>
+          </View>
+        ) : null}
+
+        {links.others.length > 0 ? (
           <View style={styles.card}>
             <Text style={styles.sectionLabel}>Connections</Text>
             <View style={styles.pillWrap}>
-              {(() => {
-                const rankRel = (rt: string): number => {
-                  const l = rt.toLowerCase();
-                  if (l.includes("best")) return 6;
-                  if (l.includes("close")) return 5;
-                  if (l.includes("family") || l.includes("brother") || l.includes("sister") || l.includes("partner")) return 4;
-                  if (l.includes("friend")) return 3;
-                  if (l.includes("colleague") || l.includes("coworker")) return 2;
-                  return 1;
-                };
-                const byPeer = new Map<string, typeof selected.relationships[number]>();
-                for (const r of selected.relationships) {
-                  const rl = r.relation_type.toLowerCase();
-                  if (/(will_|play|activity|invited|called|bought)/.test(rl)) continue;
-                  const peerId =
-                    r.from_entity_id === selected.entity.id ? r.to_entity_id : r.from_entity_id;
-                  const cur = byPeer.get(peerId);
-                  if (!cur || rankRel(r.relation_type) > rankRel(cur.relation_type)) {
-                    byPeer.set(peerId, r);
-                  }
-                }
-                return Array.from(byPeer.values())
-                  .filter((r) => {
-                    const other = r.from_entity_id === selected.entity.id ? r.to_entity_name : r.from_entity_name;
-                    return !/^(uncle|random uncle|uncle's son)$/i.test(other.trim());
-                  })
-                  .map((r) => {
+              {links.others.map((r) => {
                   const fromLabel = r.from_entity_name === "SELF" ? (userName || "You") : r.from_entity_name;
                   const toLabel = r.to_entity_name === "SELF" ? (userName || "You") : r.to_entity_name;
                   const isOutgoing = r.from_entity_id === selected.entity.id;
@@ -1162,8 +1312,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
                       ) : null}
                     </View>
                   );
-                });
-              })()}
+                })}
             </View>
           </View>
         ) : null}
@@ -1172,6 +1321,7 @@ export function PeopleScreen({ userName }: { userName?: string }) {
   }
 
   const visiblePeople = prioritizedPeople;
+  const hasFamily = (selfProfile.family ?? []).length > 0;
 
   return (
     <ScrollView
@@ -1193,17 +1343,35 @@ export function PeopleScreen({ userName }: { userName?: string }) {
         />
       ) : null}
 
-      {/* "You" Personal Profile Card */}
-      <Pressable style={[styles.personCard, styles.youCard]} onPress={() => setViewingSelf(true)}>
-        <View style={[styles.avatarFallback, styles.youAvatar]}>
-          <Text style={[styles.avatarInitial, { color: "#FFFFFF" }]}>
+      {/* "You" sits in the same glass as everyone else. */}
+      <Pressable
+        style={({ pressed }) => [
+          styles.personCard,
+          pressed && { opacity: 0.88, transform: [{ scale: 0.98 }] },
+        ]}
+        onPress={() => setViewingSelf(true)}
+      >
+        <View
+          style={[
+            styles.avatarFallback,
+            styles.youAvatar,
+            hasFamily && { backgroundColor: "#F8F1EC", borderColor: "#8C4A3A" },
+          ]}
+        >
+          <Text style={[styles.avatarInitial, { color: hasFamily ? "#8C4A3A" : theme.colors.accentSage }]}>
             {(userName || "Y").slice(0, 1).toUpperCase()}
           </Text>
         </View>
         <View style={styles.personInfo}>
-          <Text style={[styles.personName, { color: "#FFFFFF" }]}>
-            {userName ? `${userName} (You)` : "You"}
+          <Text style={styles.personName}>
+            {userName || "You"}
+            {userName ? <Text style={styles.youTag}> (You)</Text> : null}
           </Text>
+          {(selfProfile.portrait ?? [])[0] ? (
+            <Text style={styles.personMeta} numberOfLines={1}>
+              {(selfProfile.portrait ?? [])[0].value}
+            </Text>
+          ) : null}
         </View>
       </Pressable>
 
@@ -1257,19 +1425,47 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     backgroundColor: "#FAF9F6",
   },
-  youCard: {
-    backgroundColor: "rgba(17, 46, 36, 0.92)",
-    borderColor: "rgba(182, 224, 204, 0.28)",
-    shadowColor: "#0B2019",
-    shadowOpacity: 0.22,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 8 },
-  },
   youAvatar: {
-    backgroundColor: "rgba(182, 224, 204, 0.14)",
+    backgroundColor: "#F2F7F4",
     borderWidth: 1,
-    borderColor: "rgba(182, 224, 204, 0.34)",
+    borderColor: theme.colors.accentSage,
   },
+  youTag: { fontWeight: "500", color: theme.colors.textSecondary },
+  youContent: { paddingBottom: 128 },
+  youMonogram: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    borderWidth: 1.5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  youMonogramLetter: { fontSize: 30, fontWeight: "700", fontFamily: theme.fonts.serif },
+  youMoment: { gap: 2 },
+  youMomentLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.8,
+    textTransform: "uppercase",
+    color: theme.colors.textMuted,
+  },
+  youMomentValue: {
+    fontSize: 17,
+    lineHeight: 24,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
+  youPair: { flexDirection: "row", gap: 10, alignItems: "flex-start" },
+  youPairCard: { flex: 1 },
+  youLikes: { backgroundColor: "#F2F7F4", borderColor: "#D8E5DD" },
+  youDislikes: { backgroundColor: "#FAF2F2", borderColor: "#ECD9D9" },
+  youTaste: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
+  youQuiet: { fontSize: 15, lineHeight: 22, fontFamily: theme.fonts.serif, color: theme.colors.textMuted },
   avatarImg: { width: 52, height: 52, borderRadius: 26 },
   avatarFallback: {
     width: 52,
@@ -1310,6 +1506,43 @@ const styles = StyleSheet.create({
   },
   profileInitial: { fontSize: 38, fontWeight: "700", fontFamily: theme.fonts.serif, color: theme.colors.accentSage },
   profileName: { ...theme.type.h1, fontFamily: theme.fonts.serif, color: theme.colors.textPrimary },
+  identityLine: {
+    fontSize: 15,
+    lineHeight: 22,
+    textAlign: "center",
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textSecondary,
+  },
+  noteText: {
+    fontSize: 17,
+    lineHeight: 24,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
+  dossierRow: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: 12,
+    paddingVertical: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "rgba(22, 23, 21, 0.08)",
+  },
+  dossierLabel: {
+    width: 108,
+    flexShrink: 0,
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.6,
+    textTransform: "uppercase",
+    color: theme.colors.textMuted,
+  },
+  dossierValue: {
+    flex: 1,
+    fontSize: 16,
+    lineHeight: 22,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
   photoBtn: {
     backgroundColor: theme.colors.surfaceMuted,
     paddingHorizontal: 14,
