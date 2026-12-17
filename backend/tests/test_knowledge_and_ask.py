@@ -1753,3 +1753,54 @@ def test_someone_elses_job_is_not_spoken_as_yours(client: TestClient):
     assert "Hemanth" in who["answer"]
     assert "pilot" in who["answer"].lower()
     assert "girlfriend" not in who["answer"].lower()
+
+
+def test_my_personality_does_not_use_someone_elses_traits(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-traits",
+            "raw_text": "Jathin is overconfident and confident.",
+            "recorded_at": "2026-12-17T11:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Jathin is overconfident and confident.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Jathin", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Jathin", "predicate": "personality_trait", "object_value": "overconfident", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "Jathin", "predicate": "personality_trait", "object_value": "confident", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        asked = client.post("/api/v1/ask", json={"question": "tell me about my personality"}).json()
+        again = client.post("/api/v1/ask", json={"question": "i am asking abt my personality?"}).json()
+
+    assert "Jathin" not in asked["answer"]
+    assert "Jathin" not in again["answer"]
+    assert not again["answer"].lower().startswith("no.")
+
+    from app.services.retrieval import _keep_user_blocks, _personality_answer
+
+    blocks = [
+        "[id] (stated, from 2026-12-17 (current)) Fact: Jathin personality_trait = overconfident",
+        "[id] (stated, from 2026-12-17 (current)) Fact: Jathin personality_trait = happy",
+        "[id] (stated, from 2026-12-17 (current)) Fact: SELF personality_trait = calm",
+    ]
+    own = _personality_answer("tell me about my personality", _keep_user_blocks(blocks))
+    missing = _personality_answer("i am asking abt my personality?", _keep_user_blocks(blocks[:2]))
+    assert own == "Your personality is calm."
+    assert missing == "There's no personality recorded for you."
+    assert "Jathin" not in own and "Jathin" not in missing

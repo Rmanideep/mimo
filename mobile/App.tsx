@@ -288,7 +288,6 @@ export default function App() {
             experienceCounts={experienceCounts}
             memorySignatures={memorySignatures}
           />
-          <View style={styles.topBar} />
           <View style={styles.phoneNotch} />
           <View style={styles.phoneScreen}>{mainContent}</View>
         </View>
@@ -336,16 +335,7 @@ const styles = StyleSheet.create({
     shadowRadius: 30,
     shadowOffset: { width: 0, height: 14 },
   },
-  phoneScreen: { flex: 1, paddingTop: 46, zIndex: 2 },
-  topBar: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    height: 48,
-    backgroundColor: theme.colors.canvas,
-    zIndex: 1,
-  },
+  phoneScreen: { flex: 1, paddingTop: 46, zIndex: 1 },
   phoneNotch: {
     position: "absolute",
     top: 12,

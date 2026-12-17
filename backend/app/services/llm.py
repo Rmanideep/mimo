@@ -363,6 +363,7 @@ def synthesize_grounded_answer(
         "If the user asks a specific detail about a known person (like their job/occupation) and that specific detail is not in the evidence, state clearly that it wasn't recorded without dumping unrelated trivia. "
         "If the user asks broadly about themselves (e.g. 'tell me about myself'), give a concise 2-3 sentence personality and profile summary (their character, core interests, and goals) rather than listing every individual task, chore, or transient event. "
         "If the evidence does not answer the question, simply say you couldn't find a record of it. "
+        "Never add a personality, a value, or a feeling that is not written in the evidence. "
         "A fact stays with the subject named on that line. Do not give one person's job, place, or relationship to someone else, or to the user. "
         "Never invent a person, place, date, or event that is not in the evidence. "
         "Never merge two separate memories into one event. "

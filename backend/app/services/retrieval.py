@@ -1276,6 +1276,50 @@ def _graph_facts(blocks: list[str]) -> list[tuple[str, str, str]]:
     return found
 
 
+def _user_only_question(question: str, matched: list[Entity]) -> bool:
+    """True when the question is about the user and does not name someone else."""
+    for entity in matched:
+        if entity.entity_type != "person" or entity.is_self:
+            continue
+        if re.search(rf"\b{re.escape(entity.canonical_name)}\b", question, flags=re.IGNORECASE):
+            return False
+    if _is_self_profile_query(question):
+        return True
+    return bool(re.search(r"\b(my|myself)\b", question.lower()))
+
+
+def _keep_user_blocks(blocks: list[str]) -> list[str]:
+    """A question about you only keeps facts recorded on you."""
+    kept: list[str] = []
+    for block in blocks:
+        lowered = block.lower()
+        if "fact:" in lowered:
+            match = re.search(r"fact:\s+(\S+)", lowered)
+            if match and match.group(1) in {"self", "user"}:
+                kept.append(block)
+            continue
+        if lowered.startswith("[profile:"):
+            kept.append(block)
+    return kept
+
+
+def _personality_answer(question: str, blocks: list[str]) -> str | None:
+    if not re.search(r"\bpersonalit", question.lower()):
+        return None
+    traits = [
+        value.strip().rstrip(".")
+        for subject, predicate, value in _graph_facts(blocks)
+        if subject.upper() in {"SELF", "USER"}
+        and ("personal" in predicate.lower() or predicate.lower() in {"trait", "has_trait"})
+        and value.strip()
+    ]
+    if not traits:
+        return "There's no personality recorded for you."
+    if len(traits) == 1:
+        return f"Your personality is {traits[0]}."
+    return f"Your personality is {_and_join(traits)}."
+
+
 def _evidence_about_people(blocks: list[str], people: list[Entity]) -> list[str]:
     """Drop graph lines about anyone the question did not name."""
     names = [person.canonical_name.strip().lower() for person in people if person.canonical_name.strip()]
@@ -1289,13 +1333,27 @@ def _evidence_about_people(blocks: list[str], people: list[Entity]) -> list[str]
     return kept
 
 
+def _ground_user_answer(answer: str, blocks: list[str]) -> str:
+    """Drop a sentence about you that uses words the record does not contain."""
+    evidence = " ".join(blocks).lower()
+    skip = {"based", "records", "record", "there", "about", "which", "would", "could", "their"}
+    kept: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", answer.strip()):
+        words = [word for word in re.findall(r"[a-z]{5,}", sentence.lower()) if word not in skip]
+        if not words or all(word in evidence for word in words):
+            kept.append(sentence)
+    if kept:
+        return " ".join(kept)
+    return _speak_record(blocks)
+
+
 def _repair_mixed_graph_answer(question: str, blocks: list[str], answer: str) -> str | None:
     """If a reply uses someone's fact without their name, put the fact back on them."""
     facts = _graph_facts(blocks)
     if not facts:
         return None
     lowered = answer.lower()
-    about_self = bool(re.search(r"\b(am i|do i|did i|have i|my|i am)\b", question.lower()))
+    about_self = bool(re.search(r"\b(am i|do i|did i|have i)\b", question.lower()))
     sentences: list[str] = []
     for subject, predicate, value in facts:
         if subject.upper() in {"SELF", "USER"}:
@@ -2410,6 +2468,12 @@ def answer_question(
         if narrowed:
             evidence_blocks = narrowed
 
+    if _user_only_question(question, matched_entities) and evidence_blocks:
+        evidence_blocks = _keep_user_blocks(evidence_blocks)
+        personality = _personality_answer(question, evidence_blocks)
+        if personality:
+            return AskResponse(answer=personality, status="answered", citations=[])
+
     if not evidence_blocks:
         if _looks_like_memory_query(question, matched_entities, target_date):
             return AskResponse(
@@ -2448,8 +2512,10 @@ def answer_question(
     repaired = _repair_mixed_graph_answer(question, evidence_blocks, answer_text)
     if repaired:
         answer_text = repaired
+    if _user_only_question(question, matched_entities):
+        answer_text = _ground_user_answer(answer_text, evidence_blocks)
     if answer_text.startswith("Based on your recorded memories") or _is_abstention(answer_text):
-        answer_text = _speak_record(on_topic) if on_topic else "I couldn't find a record of that in your memories."
+        answer_text = _speak_record(evidence_blocks) if evidence_blocks else "I couldn't find a record of that in your memories."
         if _is_abstention(answer_text):
             return AskResponse(
                 answer="I couldn't find a record of that in your memories.",
@@ -2457,7 +2523,7 @@ def answer_question(
                 citations=[],
             )
     elif _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text):
-        answer_text = _speak_record(on_topic or evidence_blocks)
+        answer_text = _speak_record(evidence_blocks)
     answer_text = _polish_answer(answer_text)
 
     used_source_ids = set(re.findall(r"\[([0-9a-fA-F-]{36})\]", evidence_text))
