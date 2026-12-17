@@ -283,6 +283,7 @@ _WORK_TITLE = re.compile(
     re.IGNORECASE,
 )
 _WATCH_PREDICATES = ("watching", "watched", "rewatching", "rewatched")
+_STARRING = re.compile(r"\bstarring\s+(.+?)(?:\.|$)", re.IGNORECASE)
 
 
 def _clean_title(raw: str) -> str:
@@ -360,6 +361,36 @@ def file_works(db: Session, user_id: str, text: str, source_id: str) -> list[Ent
         else:
             linked.object_entity_id = work.id
             linked.object_value = title
+        tail = text[match.end() :]
+        starring = _STARRING.search(tail)
+        if starring:
+            for credit in re.split(r"\s+and\s+|,\s*", starring.group(1)):
+                name = re.sub(r"\s+", " ", credit).strip(" .,-")
+                if len(name) < 2:
+                    continue
+                already = db.scalars(
+                    select(Fact).where(
+                        Fact.user_id == user_id,
+                        Fact.subject_entity_id == work.id,
+                        Fact.predicate == "starring",
+                        Fact.valid_until.is_(None),
+                    )
+                ).all()
+                if any(fact.object_value.strip().lower() == name.lower() for fact in already):
+                    continue
+                db.add(
+                    Fact(
+                        id=str(uuid4()),
+                        user_id=user_id,
+                        subject_entity_id=work.id,
+                        predicate="starring",
+                        object_value=name,
+                        epistemic_status="stated",
+                        confidence=0.9,
+                        valid_from=datetime.now(timezone.utc),
+                        source_id=source_id,
+                    )
+                )
         filed.append(work)
     if filed:
         db.flush()

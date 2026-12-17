@@ -971,7 +971,10 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
         "/api/v1/memories/text",
         json={
             "client_id": "movie-chor",
-            "raw_text": "I am right now watching a two-part film which is called as Chor Nikkal Ke Baga on Netflix.",
+            "raw_text": (
+                "I am right now watching a two-part film which is called as Chor Nikkal Ke Baga "
+                "on Netflix which is starring Vicky Kaushal's brother and Yami Gautram Dal."
+            ),
             "recorded_at": "2026-12-17T08:35:33Z",
         },
     )
@@ -985,6 +988,16 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
     answer = asked.json()["answer"]
     assert answer == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
     assert len(asked.json()["citations"]) == 2
+
+    cast = client.post(
+        "/api/v1/ask",
+        json={"question": "have i watched movie starring yami gowtham if yes, which time did i watch it?"},
+    ).json()
+    assert "2 movies" not in cast["answer"]
+    assert "Jack Reacher" not in cast["answer"]
+    assert "Chor Nikkal Ke Baga" in cast["answer"]
+    assert "Yami Gautram Dal" in cast["answer"]
+    assert "at " in cast["answer"]
 
 
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):

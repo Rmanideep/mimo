@@ -2312,6 +2312,71 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
     return None
 
 
+def _cast_word_fits(asked: str, cast_word: str) -> bool:
+    """A cast credit matches the name the user said, including a short spelling slip."""
+    if _words_align(asked, cast_word):
+        return True
+    if not asked or not cast_word or asked[0] != cast_word[0]:
+        return False
+    if abs(len(asked) - len(cast_word)) > 2 or min(len(asked), len(cast_word)) < 5:
+        return False
+    return SequenceMatcher(None, asked, cast_word).ratio() >= 0.55
+
+
+def _movie_about_reply(db: Session, user_id: str, question: str) -> AskResponse | None:
+    """A question about who is in a movie, read from the cast filed on that movie."""
+    q = question.lower()
+    if not re.search(r"\b(?:starring|starred|cast|actor|actress)\b", q):
+        return None
+    skip = _STOPWORDS | {
+        "movie", "movies", "film", "films", "watch", "watched", "watching",
+        "starring", "starred", "star", "cast", "actor", "actress", "yes", "if",
+    }
+    asked = [word for word in re.findall(r"[a-z']+", q) if len(word) >= 3 and word not in skip]
+    if not asked:
+        return None
+    credits = db.scalars(
+        select(Fact).where(
+            Fact.user_id == user_id,
+            Fact.predicate == "starring",
+            Fact.valid_until.is_(None),
+            Fact.epistemic_status.in_(("stated", "extracted")),
+        )
+    ).all()
+    best: tuple[int, Fact, Entity, Source] | None = None
+    for credit in credits:
+        work = db.get(Entity, credit.subject_entity_id)
+        source = db.get(Source, credit.source_id)
+        if work is None or work.entity_type != "movie" or work.merged_into_id is not None:
+            continue
+        if source is None or source.deleted_at is not None:
+            continue
+        cast_words = re.findall(r"[a-z']+", credit.object_value.lower())
+        hits = sum(1 for word in asked if any(_cast_word_fits(word, cast) for cast in cast_words))
+        if hits == 0:
+            continue
+        if best is None or hits > best[0]:
+            best = (hits, credit, work, source)
+    if best is None:
+        return AskResponse(
+            answer="There's no movie recorded with that cast.",
+            status="not_found",
+            citations=[],
+        )
+    _hits, credit, work, source = best
+    answer = f"Yes. You were watching {work.canonical_name}, starring {credit.object_value}"
+    if re.search(r"\b(?:when|time)\b", q) and source.recorded_at is not None:
+        local = _ensure_utc(source.recorded_at).astimezone()
+        day = f"{local.strftime('%B')} {local.day}, {local.year}"
+        clock = local.strftime("%I:%M %p").lstrip("0")
+        answer += f", on {day} at {clock}"
+    return AskResponse(
+        answer=answer + ".",
+        status="answered",
+        citations=[_citation_for(source)],
+    )
+
+
 def _movies_reply(db: Session, user_id: str, question: str) -> AskResponse | None:
     """Count movie nodes. A film was stored as a movie when the note was filed."""
     q = question.lower()
@@ -2319,7 +2384,9 @@ def _movies_reply(db: Session, user_id: str, question: str) -> AskResponse | Non
         return None
     if not re.search(r"\b(?:movies?|films?)\b", q):
         return None
-    if not re.search(r"\b(?:how|what|which|list|name|watch(?:ed|ing)?)\b", q):
+    if not re.search(r"\bhow many\b|\b(?:what|which)\s+(?:movies?|films?)\b|\b(?:list|name)\s+(?:the\s+)?(?:movies?|films?)\b", q):
+        return None
+    if re.search(r"\b(?:starring|starred|cast|actor|actress)\b", q):
         return None
     works = db.scalars(
         select(Entity).where(
@@ -2385,6 +2452,10 @@ def answer_question(
             clarify_entity_id=clarify_entity_id,
             history=history,
         )
+
+    about_a_movie = _movie_about_reply(db, user_id, question)
+    if about_a_movie is not None:
+        return about_a_movie
 
     movies = _movies_reply(db, user_id, question)
     if movies is not None:
