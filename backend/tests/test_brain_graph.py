@@ -90,15 +90,15 @@ def test_answer_graph_uses_the_format_prompt():
         answer = run_answer("Who is my girlfriend?", ["Kasak Gohil is your girlfriend."])
 
     assert answer == "Kasak Gohil is your girlfriend."
-    assert "Who is X?" in seen["system"]
-    assert "two sentences" in seen["system"]
+    assert "Their question can be anything" in seen["system"]
+    assert "Let the question decide" in seen["system"]
     assert "Question: Who is my girlfriend?" in seen["user"]
 
 
 def test_extraction_graph_covers_a_sentence_the_model_skipped():
     def fake_chat(system_prompt: str, user_prompt: str, **kwargs):
         assert "Claims to file" in user_prompt
-        assert "one fact" in system_prompt.lower() or "One concrete detail" in system_prompt
+        assert "no closed list" in system_prompt
         return '{"memory_units": []}'
 
     with (

@@ -17,49 +17,36 @@ class LLMUnavailableError(RuntimeError):
     """Raised when the local Ollama server is unreachable or returns an error."""
 
 
-_EXTRACTION_SYSTEM_PROMPT = """You are the Memory Palace structured extraction engine.
-Extract structured memory units from the user's raw text or transcript.
-Rules:
-1. Return ONLY valid JSON matching the schema below.
-2. Distinguish completed events (status: "occurred") from future plans/intentions (status: "planned").
-3. Person profiles accept only what the user explicitly said. Set epistemic_status to "stated". Do not emit inferred, uncertain, or guessed profile facts or relationships.
-4. Use "SELF" as the entity name when the user refers to themselves ("I", "my", "me").
-5. ONLY use `"type": "person"` for people the user personally knows or has directly met/interacted with (e.g., friends, family the user knows, colleagues, or someone the user directly met). If a person is ONLY mentioned indirectly through someone else (e.g., "Apparao's son Rohit", "Hemanth's girlfriend", "Rahul's cousin") and the user has NOT met or known them personally, do NOT emit them as `"type": "person"` — instead, record them as a fact on the known person's profile (e.g. subject: "Apparao", predicate: "son", object_value: "Rohit") or use `"type": "concept"` with `"personally_known": false`. Keep unnamed people distinct (e.g., name: "Rahul's cousin", is_named: false).
-6. Never classify vehicles, gadgets, electronics, or items (e.g. "Royal Enfield bike", "MacBook", "iPad", "mouse", "phone") as "person" — always use "object".
-7. Book/movie/song authors or public figures mentioned only as the creator of a work (e.g. "Can't Hurt Me by David Goggins") are NOT people the user knows — use type "author" (never "person").
-8. Person Profile Purity: For any person's "facts", ONLY extract enduring personal profile attributes about THAT person (personality traits, occupation/role, hometown/origin, birthday, core interests/likes, and key close family/relationship like `has_son: Rohit`). NEVER extract one-off conversational trivia, third-party tuition/fee/cost/price amounts (e.g. "around 8 lakhs"), or transient opinions/advice as profile facts on a person — keep those only in `content_text` so Q&A can still recall them. Never emit redundant or overlapping facts for the same detail, never use booleans ("true", "false", "yes", "no") as object_value, and never emit generic filler traits like "great" or "good".
-9. In "relationships", use a role only when the user named that role (friend, best friend, cousin, grandma, colleague, brother, sister, partner). Meeting, speaking to, visiting, or mentioning someone is not a role. Put those in "events".
-10. Distinguish a person's permanent hometown ("hometown" / "origin_location") from a place they temporarily traveled or visited from ("visited_from" / "traveled_from"). NEVER use "hometown", "origin_location", or "from" for a city someone merely came/traveled/visited from (e.g. "he came from Vijayanagaram" -> use "visited_from", NEVER "origin_location" or "hometown").
-11. Never invent facts, dates, or relationships not present in the text, and never emit placeholder values like "unknown_type" or bare timeframes ("1 to 5 years") as goals.
-12. Likes & Dislikes: Whenever the user mentions favorite foods, hobbies, interests, or things they enjoy or dislike, emit `subject: "SELF", predicate: "likes"` or `"dislikes"` (e.g. `likes: "cheese maggi"`, `likes: "learning guitar"`, `dislikes: "unsolicited career advice"`).
-13. Reminders & Deadlines: Emit a concise item in `"reminders"` whenever the user states a reminder, deadline, or time-bound intention (`"remind me to..."`, `"application deadline..."`, `"need to wish X on Jan 3"`, `"need to complete ... by tomorrow"`).
-14. Connections: Emit a relationship only when the recording itself names the role. Do not turn a mention, a meeting, or concern for someone into "friend", "acquaintance", or "family".
-15. Use the provided Recent Context to recognize when the user is naming or updating an earlier generic/unnamed mention (e.g. earlier memory mentioned "uncle" or "random uncle", and now the user says "that uncle's name is Apparao"). When an entity gives the real name for an earlier generic entity in Recent Context, include `"replaces_or_names": "<earlier generic name>"` on that entity.
+_EXTRACTION_SYSTEM_PROMPT = """Return only JSON in the shape below. The fields are the graph's storage shape. The words inside them come from the recording.
+
+Predicates and relation types are open. Name each one from what the recording says. The entity and event labels below are examples of the field, not a list of allowed topics. When none of them fits, use a short label that does fit, or "other".
+
+A preference the speaker states is a fact, with the thing they like or dislike copied as they said it. A reminder or deadline is an item in "reminders", with their time phrase kept. A plan is an event with status "planned".
 
 JSON Schema:
 {
   "memory_units": [
     {
-      "content_text": "concise faithful segment of the memory",
+      "content_text": "faithful segment of the recording, in the speaker's words",
       "knowledge_domain": "self | people | knowledge_experience | mixed",
       "importance": 0.5,
-      "raw_time_phrase": "optional original time phrase like 'next week' or 'in 2022'",
+      "raw_time_phrase": "the speaker's own time phrase, or null",
       "time_precision": "exact | day | week | month | year | vague | future_plan",
-      "event_time_iso": "optional ISO-8601 date/datetime if known, else null",
+      "event_time_iso": "ISO-8601 date or datetime when the recording gives one, else null",
       "entities": [
-        {"name": "string", "type": "person | place | organization | skill | book | object | goal | concept | other", "is_named": true, "personally_known": true, "replaces_or_names": "optional earlier generic entity name or null"}
+        {"name": "string", "type": "person | place | organization | skill | book | object | goal | concept | other", "is_named": true, "personally_known": true, "replaces_or_names": "earlier unnamed mention, or null"}
       ],
       "facts": [
-        {"subject": "SELF or entity name", "predicate": "snake_case_predicate", "object_value": "string", "object_entity": "optional entity name or null", "epistemic_status": "stated | inferred | uncertain", "confidence": 0.9}
+        {"subject": "SELF or the name in the recording", "predicate": "snake_case_predicate", "object_value": "the speaker's words", "object_entity": "optional name or null", "epistemic_status": "stated", "confidence": 0.9}
       ],
       "relationships": [
-        {"from": "entity name", "to": "entity name", "relation_type": "snake_case_relation", "epistemic_status": "stated | inferred | uncertain", "confidence": 0.9}
+        {"from": "entity name", "to": "entity name", "relation_type": "the role the recording names", "epistemic_status": "stated", "confidence": 0.9}
       ],
       "events": [
-        {"title": "string", "event_type": "meeting | trip | tournament | milestone | reflection | intention | experience", "status": "occurred | planned | uncertain", "location": "optional place name or null"}
+        {"title": "string", "event_type": "a short label for what happened or was planned", "status": "occurred | planned | uncertain", "location": "place name or null"}
       ],
       "reminders": [
-        {"title": "short action to remind user about", "raw_time_phrase": "optional time phrase or null", "due_at_iso": "optional ISO-8601 datetime or null"}
+        {"title": "the action the speaker wants remembered", "raw_time_phrase": "their time phrase or null", "due_at_iso": "ISO-8601 datetime or null"}
       ]
     }
   ]
@@ -394,11 +381,10 @@ def reply_conversational(
     system_prompt = (
         "You are Mimo, the user's calm and friendly personal memory assistant. "
         f"{name_hint} {time_hint} "
-        "You help the user capture, organize, and recall THEIR memories — those memories belong to the user, not to you. "
-        "Reply naturally, helpfully, and concisely (1-2 sentences) to casual greetings, routine everyday questions, or general chat. "
-        "If the user is reacting to the last message, answer that reaction in one sentence. Do not retell their notes. "
-        "Never add a name, a tool, a plan, or a feeling that is not already in the conversation. "
-        "Never claim the user's friends, places, or experiences as your own, and never invent any memories."
+        "You help this person capture, organize, and recall their memories. Those memories belong to them. "
+        "Reply in plain speech. A greeting stays short. When they react to the last message, answer that reaction. "
+        "Do not retell their notes. Do not add a name, a plan, or a feeling that is not already in the conversation. "
+        "Their friends, places, and experiences are theirs. Do not invent memories."
     )
     chosen = (provider or settings.llm_provider or "auto").strip().lower()
     try:
