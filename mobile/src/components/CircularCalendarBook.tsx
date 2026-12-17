@@ -583,7 +583,7 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
   },
   column: {
-    width: "72%",
+    width: "68%",
     maxWidth: 280,
     flex: 1,
     alignItems: "center",
@@ -591,7 +591,7 @@ const styles = StyleSheet.create({
   },
   journal: {
     width: "100%",
-    flex: 1,
+    height: 360,
     flexDirection: "row",
     backgroundColor: "#1C1D1B",
     borderRadius: 16,
@@ -640,7 +640,7 @@ const styles = StyleSheet.create({
     color: "#C8C6BE",
   },
   lockerPlate: {
-    width: "84%",
+    width: "115%",
     ...theme.glassCard,
     borderRadius: 14,
     paddingVertical: 6,
