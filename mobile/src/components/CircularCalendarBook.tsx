@@ -578,17 +578,20 @@ const styles = StyleSheet.create({
   stage: {
     flex: 1,
     alignItems: "center",
-    paddingTop: 18,
+    width: "100%",
+    paddingTop: 8,
+    paddingBottom: 8,
   },
   column: {
     width: "72%",
     maxWidth: 280,
+    flex: 1,
     alignItems: "center",
     gap: 16,
   },
   journal: {
     width: "100%",
-    height: 168,
+    flex: 1,
     flexDirection: "row",
     backgroundColor: "#1C1D1B",
     borderRadius: 16,
