@@ -429,11 +429,11 @@ const styles = StyleSheet.create({
   headlineBold: { fontWeight: "700", color: theme.colors.textPrimary },
   globeStage: { flex: 1, justifyContent: "center" },
   sheetOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     justifyContent: "flex-end",
   },
   backdrop: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: "rgba(18, 17, 14, 0.28)",
   },
   sheet: {

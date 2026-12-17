@@ -41,7 +41,7 @@ export async function loadSoundsPreference(): Promise<boolean> {
     return soundsOn;
   }
   try {
-    const FileSystem = require("expo-file-system") as typeof import("expo-file-system");
+    const FileSystem = require("expo-file-system/legacy") as typeof import("expo-file-system/legacy");
     const path = `${FileSystem.documentDirectory}mimo-sounds.txt`;
     const info = await FileSystem.getInfoAsync(path);
     if (info.exists) {
@@ -63,7 +63,7 @@ export async function setSoundsEnabled(next: boolean): Promise<void> {
   }
   if (Platform.OS === "web") return;
   try {
-    const FileSystem = require("expo-file-system") as typeof import("expo-file-system");
+    const FileSystem = require("expo-file-system/legacy") as typeof import("expo-file-system/legacy");
     await FileSystem.writeAsStringAsync(`${FileSystem.documentDirectory}mimo-sounds.txt`, next ? "1" : "0");
   } catch {
     // Keep the in-memory choice even if the file cannot be written.
@@ -204,26 +204,28 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 const nativeUris: Partial<Record<FeelKind, string>> = {};
-const nativePlayers: Partial<Record<FeelKind, { replayAsync: () => Promise<unknown> }>> = {};
+const nativePlayers: Partial<Record<FeelKind, { seekTo: (seconds: number) => Promise<void>; play: () => void }>> = {};
 
 async function playNative(kind: FeelKind): Promise<void> {
   try {
-    const { Audio } = require("expo-av") as typeof import("expo-av");
+    const { createAudioPlayer } = require("expo-audio") as typeof import("expo-audio");
     let player = nativePlayers[kind];
     if (!player) {
       if (!nativeUris[kind]) {
-        const FileSystem = require("expo-file-system") as typeof import("expo-file-system");
+        const FileSystem = require("expo-file-system/legacy") as typeof import("expo-file-system/legacy");
         const path = `${FileSystem.cacheDirectory}mimo-${kind}.wav`;
         await FileSystem.writeAsStringAsync(path, synthWav(kind), {
           encoding: FileSystem.EncodingType.Base64,
         });
         nativeUris[kind] = path;
       }
-      const created = await Audio.Sound.createAsync({ uri: nativeUris[kind]! }, { volume: 0.45 });
-      player = created.sound;
+      const created = createAudioPlayer(nativeUris[kind]!);
+      created.volume = 0.45;
+      player = created;
       nativePlayers[kind] = player;
     }
-    await player.replayAsync();
+    await player.seekTo(0);
+    player.play();
   } catch {
     // A missing speaker should never block the gesture.
   }

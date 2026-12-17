@@ -9,8 +9,15 @@ import {
   Text,
   TextInput,
   View,
+  type ScrollViewInstance,
+  type TextInputInstance,
 } from "react-native";
-import { Audio } from "expo-av";
+import {
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from "expo-audio";
 
 import { getServerUrl } from "../db/localQueue";
 import { askMimoText, askMimoVoice } from "../services/api";
@@ -98,10 +105,11 @@ function Thinking() {
 export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
-  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [isRecording, setIsRecording] = useState(false);
   const [wakeActive, setWakeActive] = useState(false);
-  const scrollRef = useRef<ScrollView | null>(null);
-  const inputRef = useRef<TextInput | null>(null);
+  const scrollRef = useRef<ScrollViewInstance | null>(null);
+  const inputRef = useRef<TextInputInstance | null>(null);
   const wakeRecRef = useRef<SpeechRecLike | null>(null);
   const wakeActiveRef = useRef(false);
   wakeActiveRef.current = wakeActive;
@@ -238,12 +246,12 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
   };
 
   const toggleVoiceQuestion = async () => {
-    if (recording) {
+    if (isRecording) {
       setLoading(true);
       try {
-        await recording.stopAndUnloadAsync();
-        const uri = recording.getURI();
-        setRecording(null);
+        await recorder.stop();
+        const uri = recorder.uri;
+        setIsRecording(false);
         if (!uri) return;
         const serverUrl = await getServerUrl();
         const recentHistory = messages
@@ -272,18 +280,17 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
     }
 
     try {
-      const perm = await Audio.requestPermissionsAsync();
+      const perm = await requestRecordingPermissionsAsync();
       if (!perm.granted) {
         if (Platform.OS !== "web") {
           Alert.alert("Microphone Permission", "Enable microphone access to ask Mimo by voice.");
         }
         return;
       }
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
-      const { recording: rec } = await Audio.Recording.createAsync(
-        Audio.RecordingOptionsPresets.HIGH_QUALITY
-      );
-      setRecording(rec);
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      setIsRecording(true);
       feel("open");
     } catch (err) {
       appendError(err);
@@ -393,18 +400,18 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
       {/* Bottom Chat Composer: Hey Mimo Voice + Keyboard Input */}
       <View style={styles.composer}>
         <Pressable
-          style={[styles.micBtn, recording && styles.micBtnActive]}
+          style={[styles.micBtn, isRecording && styles.micBtnActive]}
           onPress={toggleVoiceQuestion}
         >
-          <Text style={[styles.micGlyph, recording && { color: "#FFFFFF" }]}>
-            {recording ? "■" : "🎙"}
+          <Text style={[styles.micGlyph, isRecording && { color: "#FFFFFF" }]}>
+            {isRecording ? "■" : "🎙"}
           </Text>
         </Pressable>
 
         <TextInput
           ref={inputRef}
           style={styles.input}
-          placeholder={recording ? "Listening... tap ■ to ask" : "Ask Mimo anything..."}
+          placeholder={isRecording ? "Listening... tap ■ to ask" : "Ask Mimo anything..."}
           placeholderTextColor={theme.colors.textMuted}
           value={question}
           onChangeText={setQuestion}

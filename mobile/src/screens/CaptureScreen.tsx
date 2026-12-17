@@ -12,9 +12,14 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { Audio } from "expo-av";
+import {
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from "expo-audio";
 import * as Crypto from "expo-crypto";
-import * as FileSystem from "expo-file-system";
+import * as FileSystem from "expo-file-system/legacy";
 import * as ImagePicker from "expo-image-picker";
 import Svg, {
   Circle,
@@ -81,7 +86,8 @@ export function CaptureScreen({ onSaved }: Props) {
   const [isSavingText, setIsSavingText] = useState(false);
   const [attachedPhotoUri, setAttachedPhotoUri] = useState<string | null>(null);
 
-  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -95,7 +101,7 @@ export function CaptureScreen({ onSaved }: Props) {
   const orbBreath = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    const fast = Boolean(recording && !isPaused);
+    const fast = isRecording && !isPaused;
     const l1 = Animated.loop(
       Animated.timing(cyanOrbit, {
         toValue: 1,
@@ -163,7 +169,7 @@ export function CaptureScreen({ onSaved }: Props) {
       l3.stop();
       l4.stop();
     };
-  }, [recording, isPaused, cyanOrbit, pinkDrift, violetDrift, orbBreath]);
+  }, [isRecording, isPaused, cyanOrbit, pinkDrift, violetDrift, orbBreath]);
 
   useEffect(() => {
     return () => {
@@ -185,16 +191,15 @@ export function CaptureScreen({ onSaved }: Props) {
 
   const startRecording = async () => {
     try {
-      const permission = await Audio.requestPermissionsAsync();
+      const permission = await requestRecordingPermissionsAsync();
       if (!permission.granted) {
         Alert.alert("Microphone Permission", "Please enable microphone access to record.");
         return;
       }
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
-      const { recording: newRecording } = await Audio.Recording.createAsync(
-        Audio.RecordingOptionsPresets.HIGH_QUALITY
-      );
-      setRecording(newRecording);
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      setIsRecording(true);
       setIsPaused(false);
       setElapsedSeconds(0);
       setStatusMessage(null);
@@ -206,39 +211,39 @@ export function CaptureScreen({ onSaved }: Props) {
   };
 
   const togglePauseRecording = async () => {
-    if (!recording) return;
+    if (!isRecording) return;
     if (isPaused) {
-      await recording.startAsync();
+      recorder.record();
       setIsPaused(false);
       startTimer();
     } else {
-      await recording.pauseAsync();
+      recorder.pause();
       setIsPaused(true);
       stopTimer();
     }
   };
 
   const discardRecording = async () => {
-    if (!recording) return;
+    if (!isRecording) return;
     stopTimer();
-    await recording.stopAndUnloadAsync();
-    const uri = recording.getURI();
+    await recorder.stop();
+    const uri = recorder.uri;
     if (uri && Platform.OS !== "web") {
       await FileSystem.deleteAsync(uri, { idempotent: true });
     }
-    setRecording(null);
+    setIsRecording(false);
     setIsPaused(false);
     setElapsedSeconds(0);
   };
 
   const saveRecording = async () => {
-    if (!recording) return;
+    if (!isRecording) return;
     try {
       stopTimer();
-      await recording.stopAndUnloadAsync();
-      const tempUri = recording.getURI();
+      await recorder.stop();
+      const tempUri = recorder.uri;
       const duration = elapsedSeconds;
-      setRecording(null);
+      setIsRecording(false);
       setIsPaused(false);
       setElapsedSeconds(0);
       if (!tempUri) return;
@@ -408,7 +413,7 @@ export function CaptureScreen({ onSaved }: Props) {
 
   const orbScale = orbBreath.interpolate({
     inputRange: [0, 1],
-    outputRange: recording && !isPaused ? [0.97, 1.06] : [0.985, 1.025],
+    outputRange: isRecording && !isPaused ? [0.97, 1.06] : [0.985, 1.025],
   });
   const cyanRotate = cyanOrbit.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
   const cyanShiftX = pinkDrift.interpolate({ inputRange: [0, 1], outputRange: [-18, 22] });
@@ -445,13 +450,13 @@ export function CaptureScreen({ onSaved }: Props) {
       </View>
 
       <Text style={styles.listeningLabel}>
-        {recording ? (isPaused ? "Paused" : "Listening...") : statusMessage ?? " "}
+        {isRecording ? (isPaused ? "Paused" : "Listening...") : statusMessage ?? " "}
       </Text>
 
       {/* True 3D Glass Sphere with Independently Drifting Internal Aurora Colors */}
       <Pressable
         style={styles.orbTouch}
-        onPress={recording ? saveRecording : startRecording}
+        onPress={isRecording ? saveRecording : startRecording}
       >
         <Animated.View style={[styles.orbSphere, { transform: [{ scale: orbScale }] }]}>
           {/* Moving Cyan Core */}
@@ -553,7 +558,7 @@ export function CaptureScreen({ onSaved }: Props) {
           </View>
         ) : null}
         <Text style={styles.transcriptPlaceholder}>
-          {recording ? (isPaused ? "Paused" : "Speak naturally...") : " "}
+          {isRecording ? (isPaused ? "Paused" : "Speak naturally...") : " "}
         </Text>
       </View>
 
@@ -562,10 +567,10 @@ export function CaptureScreen({ onSaved }: Props) {
         <View style={styles.leftSpacer} />
 
         <Pressable
-          style={[styles.micBtn, recording && styles.micBtnRecording]}
-          onPress={recording ? saveRecording : startRecording}
+          style={[styles.micBtn, isRecording && styles.micBtnRecording]}
+          onPress={isRecording ? saveRecording : startRecording}
         >
-          {recording ? (
+          {isRecording ? (
             <View style={styles.stopSquare} />
           ) : (
             <Svg width={24} height={24} viewBox="0 0 24 24">
@@ -578,7 +583,7 @@ export function CaptureScreen({ onSaved }: Props) {
         </Pressable>
 
         <View style={styles.rightSlot}>
-          {recording ? (
+          {isRecording ? (
             <>
               <Pressable onPress={togglePauseRecording}>
                 <Text style={styles.actionLink}>{isPaused ? "Resume" : "Pause"}</Text>
