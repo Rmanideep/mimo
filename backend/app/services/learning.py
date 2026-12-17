@@ -457,6 +457,33 @@ def file_named_roles(db: Session, user_id: str, text: str, source_id: str) -> li
     return filed
 
 
+def file_person_qualities(db: Session, user_id: str, text: str, source_id: str) -> None:
+    """'She's beautiful. She's five feet six inches.' belongs to the person just named."""
+    if not text:
+        return
+    current: Entity | None = None
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        named = re.search(
+            r"\bmy (?:girlfriend|boyfriend|wife|husband),?\s+((?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*))",
+            sentence,
+        )
+        if named:
+            current = find_person(db, user_id, named.group(1)) or _ensure_person(db, user_id, named.group(1))
+        described = re.search(r"\b(?:she|he)(?:'s| is)\s+(.+)", sentence, flags=re.IGNORECASE)
+        if described is None or current is None:
+            smell = re.search(r"\bhow (?:she|he) used to smell\b", sentence, flags=re.IGNORECASE)
+            if smell and current is not None:
+                _add_fact(db, user_id, current, "description", "how she used to smell", source_id)
+            continue
+        value = re.sub(r"^(?:but\s+)", "", described.group(1).strip(" ."), flags=re.IGNORECASE).strip()
+        if len(value) < 2:
+            continue
+        if re.search(r"\b(?:feet|foot|inches|inch|cm|tall)\b", value, flags=re.IGNORECASE):
+            _add_fact(db, user_id, current, "height", value, source_id)
+        else:
+            _add_fact(db, user_id, current, "description", value, source_id)
+
+
 def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[dict]:
     """Write the plain facts in a note onto the graph: people, and works they watched."""
     statements = parse_statements(text)
@@ -468,6 +495,7 @@ def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[
             _add_fact(db, user_id, person, item["predicate"], item["value"], source_id)
     file_works(db, user_id, text, source_id)
     file_named_roles(db, user_id, text, source_id)
+    file_person_qualities(db, user_id, text, source_id)
     from app.services.graph_index import refresh_graph_links
 
     refresh_graph_links(db, user_id)

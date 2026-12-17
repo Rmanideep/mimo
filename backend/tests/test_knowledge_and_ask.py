@@ -1062,7 +1062,11 @@ def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
         "/api/v1/memories/text",
         json={
             "client_id": "kasak-note",
-            "raw_text": "I miss my girlfriend, Kasak Gohil. She's beautiful.",
+            "raw_text": (
+                "I miss college. I miss fourth year. I miss my girlfriend, Kasak Gohil. "
+                "She's beautiful. She's five feet six inches. She's picky. She's talkative. "
+                "But she's always happy and disciplined. I like how she used to smell. I love her. I miss her."
+            ),
         },
     )
     who = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
@@ -1074,6 +1078,23 @@ def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
     assert "Kasak Gohil" in confirm["answer"]
     assert "girlfriend" in confirm["answer"].lower()
     assert confirm["answer"].lower().startswith("yes")
+
+    slipped = client.post("/api/v1/ask", json={"question": "who is m ygirlfriend?"}).json()
+    assert slipped["answer"] == "Kasak Gohil is your girlfriend."
+    assert "Hemanth" not in slipped["answer"]
+    assert "Delhi" not in slipped["answer"]
+
+    history = [
+        {"role": "user", "text": "who is my girlfriend?"},
+        {"role": "mimo", "text": "Kasak Gohil is your girlfriend."},
+    ]
+    like = client.post("/api/v1/ask", json={"question": "how is she like ?", "history": history}).json()
+    about = client.post("/api/v1/ask", json={"question": "tell me about her?", "history": history}).json()
+    for reply in (like, about):
+        assert "beautiful" in reply["answer"]
+        assert "picky" in reply["answer"]
+        assert "five feet six inches" in reply["answer"]
+        assert "I miss college" not in reply["answer"]
 
 
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):

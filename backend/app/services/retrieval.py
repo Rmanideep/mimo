@@ -1928,6 +1928,8 @@ def _plain_chat(question: str) -> str:
     q = re.sub(r"\bment\b", "meant", q)
     q = re.sub(r"\brecored\b", "recorded", q)
     q = re.sub(r"\bu\b", "you", q)
+    q = re.sub(r"\bm\s+y\s*(girlfriend|boyfriend)\b", r"my \1", q)
+    q = re.sub(r"\bmy(girlfriend|boyfriend)\b", r"my \1", q)
     q = re.sub(r"[^a-z0-9\s]", " ", q)
     return re.sub(r"\s+", " ", q).strip()
 
@@ -2172,6 +2174,27 @@ def _source_for_focus(db: Session, user_id: str, words: list[str]) -> Source | N
     return best
 
 
+def _asks_what_they_are_like(question: str) -> bool:
+    q = _plain_chat(question)
+    return bool(
+        re.search(
+            r"\b(?:how is (?:she|he)(?: like)?|what(?:s| is) (?:she|he) like|tell me about (?:her|him)|about (?:her|him))\b",
+            q,
+        )
+    )
+
+
+def _person_lines(body: str) -> str:
+    """Sentences about the person, not the scene around them."""
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", body.strip()) if part.strip()]
+    kept = [
+        sentence
+        for sentence in sentences
+        if re.search(r"\b(?:she|he|she's|he's|her|him)\b", sentence, flags=re.IGNORECASE)
+    ]
+    return " ".join(kept[:8])
+
+
 def _sentences_about(body: str, words: list[str]) -> str:
     sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", body.strip()) if part.strip()]
     if words:
@@ -2185,6 +2208,42 @@ def _sentences_about(body: str, words: list[str]) -> str:
     if text and text[-1] not in ".!?":
         text += "."
     return text
+
+
+def _describe_person_reply(
+    db: Session, user_id: str, question: str, history: list[ChatTurn] | None
+) -> AskResponse | None:
+    """'How is she?' stays on the person just named and uses the lines about her."""
+    if not _asks_what_they_are_like(question) or not history:
+        return None
+    previous = next((turn.text for turn in reversed(history) if turn.role in {"mimo", "assistant"}), "")
+    people = db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.entity_type == "person",
+            Entity.is_self.is_(False),
+            Entity.merged_into_id.is_(None),
+        )
+    ).all()
+    named = [
+        person
+        for person in people
+        if len(person.canonical_name) >= 3 and person.canonical_name.lower() in previous.lower()
+    ]
+    if not named:
+        return None
+    person = max(named, key=lambda item: len(item.canonical_name))
+    sources = db.scalars(
+        select(Source).where(Source.user_id == user_id, Source.deleted_at.is_(None))
+    ).all()
+    for source in sources:
+        body = (source.raw_text or source.transcript_text or "").strip()
+        if person.canonical_name.lower() not in body.lower():
+            continue
+        lines = _person_lines(body)
+        if lines:
+            return AskResponse(answer=lines, status="answered", citations=[_citation_for(source)])
+    return None
 
 
 def _focus_reply(
@@ -2206,6 +2265,10 @@ def _focus_reply(
             status="answered",
             citations=citation,
         )
+    if _asks_what_they_are_like(question):
+        portrait = _person_lines(body)
+        if portrait:
+            return AskResponse(answer=portrait, status="answered", citations=citation)
     if _asks_for_a_name(question):
         recorded = _recorded_name(body)
         if recorded:
@@ -2660,6 +2723,17 @@ def answer_question(
     history: list[ChatTurn] | None = None,
 ) -> AskResponse:
     """Execute research-backed hybrid retrieval and return a strictly grounded, cited answer."""
+    repaired = re.sub(r"\bm\s+y\s*(girlfriend|boyfriend)\b", r"my \1", question, flags=re.IGNORECASE)
+    repaired = re.sub(r"\bmy(girlfriend|boyfriend)\b", r"my \1", repaired, flags=re.IGNORECASE)
+    if repaired != question:
+        return answer_question(
+            db=db,
+            user_id=user_id,
+            question=repaired,
+            clarify_entity_id=clarify_entity_id,
+            history=history,
+        )
+
     resolved = _resolve_question(question, history)
     if resolved is None:
         return AskResponse(answer=_CLARIFY, status="not_found", citations=[])
@@ -2675,6 +2749,10 @@ def answer_question(
     linked = _answer_from_keyword_links(db, user_id, question, history)
     if linked is not None:
         return linked
+
+    described = _describe_person_reply(db, user_id, question, history)
+    if described is not None:
+        return described
 
     focused = _focus_reply(db, user_id, question, history)
     if focused is not None:
