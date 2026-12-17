@@ -1040,15 +1040,35 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
             and re.search(r"\b(not|hasn't|hasnt|haven't|havent|didn't|didnt|never)\b", low)
         ):
             by_person: dict[str, list[Fact]] = {}
+            named_people: set[str] = set()
             for fact in facts:
                 person = by_id.get(fact.subject_entity_id)
                 if person is None or person.is_self:
                     continue
-                if not _touches(who_words, f"{fact.predicate} {fact.object_value}"):
+                named_here = person.canonical_name.lower() in who_words
+                if named_here:
+                    named_people.add(person.canonical_name)
+                if not named_here and not _touches(who_words, f"{fact.predicate} {fact.object_value}"):
                     continue
                 by_person.setdefault(person.canonical_name, []).append(fact)
             spoken: list[str] = []
+            who_order = (
+                "occupation", "works_as", "profession", "rank", "role",
+                "flies", "aircraft", "flies_aircraft",
+                "current_location", "location",
+            )
             for person_name, person_facts in by_person.items():
+                if person_name in named_people:
+                    for predicate in who_order:
+                        fact = next((item for item in person_facts if item.predicate.lower() == predicate), None)
+                        if fact is None:
+                            continue
+                        sentence = _fact_sentence(person_name, fact.predicate, fact.object_value or "")
+                        if sentence and sentence not in spoken:
+                            spoken.append(sentence)
+                        if len(spoken) == 3:
+                            break
+                    continue
                 flight_facts = [
                     fact
                     for fact in person_facts
@@ -1060,7 +1080,7 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                     continue
                 predicate = fact.predicate.lower()
                 if predicate in {"flies", "aircraft", "flies_aircraft"}:
-                    spoken.append(f"{person_name} flies a {value}")
+                    spoken.append(f"{person_name} flies {value}")
                 elif predicate == "owns":
                     spoken.append(f"{person_name} has {value}")
                 elif predicate in {"occupation", "organization"}:
@@ -1068,7 +1088,7 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                 else:
                     spoken.append(f"{person_name}'s {predicate.replace('_', ' ')} is {value}")
             if spoken:
-                return _and_join(spoken) + "."
+                return " ".join(spoken) if any(line.endswith(".") for line in spoken) else _and_join(spoken) + "."
 
     if re.search(r"\bwho\b", low) and re.search(r"\b(called|calling|call)\b", low) and re.search(
         r"\b(not|hasn't|hasnt|haven't|havent|didn't|didnt|never)\b", low
@@ -1252,6 +1272,10 @@ def _fact_sentence(subject: str, predicate: str, value: str) -> str:
     if pred == "owns":
         verb = "have" if who == "You" else "has"
         return f"{who} {verb} {text}."
+    if pred in {"flies", "flies_aircraft", "aircraft"}:
+        return f"{who} flies {text}."
+    if pred == "birthday":
+        return f"{who}'s birthday is {text}."
     if pred in {"likes", "like"}:
         verb = "like" if who == "You" else "likes"
         return f"{who} {verb} {text}."
@@ -1280,6 +1304,107 @@ def _graph_facts(blocks: list[str]) -> list[tuple[str, str, str]]:
         if match:
             found.append((match.group(1), match.group(2), match.group(3).strip()))
     return found
+
+
+def _people_in_sentence(sentence: str) -> list[str]:
+    """Proper names in one sentence, skipping months and a shop's label."""
+    found: list[str] = []
+    for name in re.findall(r"\b[A-Z][a-z]{2,}\b", sentence):
+        if name.lower() in _MONTHS:
+            continue
+        if re.search(rf"\b{re.escape(name)}\s+shop\b", sentence):
+            continue
+        if name.lower() not in {item.lower() for item in found}:
+            found.append(name)
+    return found
+
+
+def _name_the_record_uses(graph_name: str, record: str, value: str) -> str | None:
+    """The name to speak for a fact.
+
+    A graph subject the recording never says is dropped. The name in the
+    sentence that states the fact is used instead.
+    """
+    if graph_name.upper() in {"SELF", "USER", "ENTITY"}:
+        return graph_name
+    if graph_name and re.search(rf"\b{re.escape(graph_name)}\b", record, flags=re.IGNORECASE):
+        return graph_name
+    tokens = [token.lower() for token in re.findall(r"[A-Za-z0-9]+", value) if len(token) >= 3]
+    sentences = re.split(r"(?<=[.!?])\s+", record.strip()) or [record]
+    for sentence in sentences:
+        lowered = sentence.lower()
+        if tokens and not any(token in lowered for token in tokens):
+            continue
+        names = _people_in_sentence(sentence)
+        if names:
+            return names[0]
+    return None
+
+
+_BIRTHDAY_DATE = (
+    r"\b(?:January|February|March|April|May|June|July|August|September|"
+    r"October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?"
+)
+
+
+def _asked_person_birthday(question: str) -> str | None:
+    match = re.search(r"\b([A-Za-z]{3,})'s\s+birthday\b", question, flags=re.IGNORECASE)
+    if not match:
+        match = re.search(r"\bbirthday\s+of\s+([A-Za-z]{3,})\b", question, flags=re.IGNORECASE)
+    if not match:
+        return None
+    name = match.group(1)
+    if name.lower() in {"his", "her", "their", "your", "the"}:
+        return None
+    return name
+
+
+def _birthday_reply(question: str, blocks: list[str]) -> str | None:
+    """Answer a named birthday from the person the recording names."""
+    asked = _asked_person_birthday(question)
+    if asked is None:
+        return None
+    for subject, predicate, value in _graph_facts(blocks):
+        if predicate.lower() != "birthday":
+            continue
+        if re.search(rf"\b{re.escape(asked)}\b", subject, flags=re.IGNORECASE):
+            when = value.strip().rstrip(".")
+            return f"{subject}'s birthday is {when}."
+    for sentence in re.split(r"(?<=[.!?])\s+", "\n".join(blocks)):
+        if not re.search(rf"\b{re.escape(asked)}\b", sentence, flags=re.IGNORECASE):
+            continue
+        if not re.search(r"\bbirthday\b", sentence, flags=re.IGNORECASE):
+            continue
+        found = re.search(_BIRTHDAY_DATE, sentence, flags=re.IGNORECASE)
+        if found:
+            return f"{asked}'s birthday is {found.group(0)}."
+    return f"There's no birthday recorded for {asked}."
+
+
+def _flight_reply(question: str, blocks: list[str], focus: list[str]) -> str | None:
+    """Say who flies what, using the person the conversation is already on."""
+    if not re.search(r"\b(fly|flies|flying|aircraft|plane|jet)\b", question, flags=re.IGNORECASE):
+        return None
+    flights: list[tuple[str, str]] = []
+    for subject, predicate, value in _graph_facts(blocks):
+        if predicate.lower() not in {"flies", "aircraft", "flies_aircraft"}:
+            continue
+        text = value.strip().rstrip(".")
+        if text:
+            flights.append((subject, text))
+    if focus:
+        named = [
+            item
+            for item in flights
+            if any(word.lower() in item[0].lower().split() for word in focus)
+        ]
+        if named:
+            flights = named
+    unique = {(name.lower(), craft.lower()) for name, craft in flights}
+    if len(unique) != 1:
+        return None
+    name, craft = flights[0]
+    return f"{name} flies {craft}."
 
 
 def _user_only_question(question: str, matched: list[Entity]) -> bool:
@@ -1370,7 +1495,7 @@ def _repair_mixed_graph_answer(question: str, blocks: list[str], answer: str) ->
         word = max(words, key=len)
         if not re.search(rf"\b{re.escape(word)}\b", lowered):
             continue
-        if subject.lower() in lowered:
+        if re.search(rf"\b{re.escape(subject.lower())}\b", lowered):
             continue
         sentence = _fact_sentence(subject, predicate, value)
         if not sentence:
@@ -1507,23 +1632,44 @@ def _fact_matches_temporal_intent(fact: Fact, intent: TemporalIntent) -> bool:
 
 def _extract_query_terms(question: str) -> list[str]:
     tokens = re.findall(r"[A-Za-z0-9']+", question.lower().replace("_", " "))
-    return [t for t in tokens if len(t) >= 2 and t not in _STOPWORDS]
+    terms: list[str] = []
+    for token in tokens:
+        # "Mani's" is the person Mani. The apostrophe must not hide the name.
+        word = re.sub(r"'s$", "", token)
+        if len(word) >= 2 and word not in _STOPWORDS and word not in terms:
+            terms.append(word)
+    return terms
+
+
+# A leftover this short is a spelling slip ("maggi" / "maggie") or an ending
+# ("fly" / "flying"). It is not a different person ("mani" / "manendra").
+_WORD_ENDINGS = frozenset({
+    "s", "es", "ed", "ing", "er", "ers", "ly", "d",
+    "ion", "tion", "ation", "ination", "inations", "ment", "ments",
+})
+
+
+def _words_align(term: str, word: str) -> bool:
+    """True when two words are the same word, a one-letter slip, or a close long name."""
+    if word == term:
+        return True
+    if len(term) >= 6 and len(word) >= 6 and SequenceMatcher(None, term, word).ratio() >= 0.84:
+        return True
+    if len(term) >= 3 and word.startswith(term):
+        extra = word[len(term):]
+        return extra in _WORD_ENDINGS or len(extra) == 1
+    if len(word) >= 4 and term.startswith(word):
+        extra = term[len(word):]
+        return extra in _WORD_ENDINGS or len(extra) == 1
+    return False
 
 
 def _text_term_hits(text: str, terms: list[str]) -> int:
     normalized = text.lower().replace("_", " ")
     words = re.findall(r"[a-z0-9']+", normalized)
     hits = 0
-    for t in terms:
-        if re.search(rf"\b{re.escape(t)}\b", normalized):
-            hits += 1
-        elif len(t) >= 3 and any(w.startswith(t) and len(w) > len(t) for w in words):
-            hits += 1
-        elif len(t) >= 4 and any(
-            w.startswith(t) or t.startswith(w) or SequenceMatcher(None, t, w).ratio() >= 0.84
-            for w in words
-            if len(w) >= 4
-        ):
+    for term in terms:
+        if any(_words_align(term, word) for word in words):
             hits += 1
     return hits
 
@@ -2447,6 +2593,9 @@ def answer_question(
                 if _text_term_hits(fact_blob, non_year_terms or terms) == 0:
                     continue
             subj_name = entities_by_id[f.subject_entity_id].canonical_name if f.subject_entity_id in entities_by_id else "Entity"
+            subj_name = _name_the_record_uses(subj_name, record, f.object_value or "")
+            if subj_name is None:
+                continue
             validity = f"from {f.valid_from.date()}" + (f" until {f.valid_until.date()}" if f.valid_until else " (current)")
             evidence_blocks.append(
                 f"[{src.id}] ({f.epistemic_status}, {validity}) Fact: {subj_name} {f.predicate} = {f.object_value}"
@@ -2676,11 +2825,11 @@ def answer_question(
         unit.last_accessed_at = now_utc
         source_body = (src.raw_text or src.transcript_text or "").strip()
         memory_text = (unit.content_text or "").strip()
-        if terms and source_body and _text_term_hits(source_body, terms) > _text_term_hits(memory_text, terms):
+        # The recording is the memory. A rewritten summary must not replace its words.
+        if source_body:
             sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", source_body) if part.strip()]
-            matched = [sentence for sentence in sentences if _text_term_hits(sentence, terms) > 0]
-            if matched:
-                memory_text = " ".join(matched[:3])
+            matched = [sentence for sentence in sentences if terms and _text_term_hits(sentence, terms) > 0]
+            memory_text = " ".join(matched[:3]) if matched else source_body
         evidence_blocks.append(
             f"[{src.id}] (recorded {src.recorded_at.date()}, importance {unit.importance_score:.2f}, {unit.time_precision}) Memory: {memory_text}"
         )
@@ -2862,6 +3011,39 @@ def answer_question(
             )
             return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=kept_citations)
         return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=kept_citations)
+
+    flight_line = _flight_reply(question, evidence_blocks, subject_words)
+    if flight_line is not None:
+        kept_ids = [
+            source_id
+            for block in evidence_blocks
+            if "flies" in block.lower() or "aircraft" in block.lower() or "flying" in block.lower()
+            for source_id in re.findall(r"\[([0-9a-fA-F-]{36})\]", block)
+        ]
+        kept = _owned_sources(db, user_id, kept_ids[:1])
+        return AskResponse(
+            answer=flight_line,
+            status="answered",
+            citations=[_citation_for(source) for source in kept],
+        )
+
+    birthday_line = _birthday_reply(question, evidence_blocks)
+    if birthday_line is not None:
+        asked = _asked_person_birthday(question) or ""
+        kept_ids = [
+            source_id
+            for block in evidence_blocks
+            if re.search(rf"\b{re.escape(asked)}\b", block, flags=re.IGNORECASE)
+            and "birthday" in block.lower()
+            for source_id in re.findall(r"\[([0-9a-fA-F-]{36})\]", block)
+        ]
+        kept = _owned_sources(db, user_id, kept_ids[:1])
+        found = not birthday_line.startswith("There's no birthday")
+        return AskResponse(
+            answer=birthday_line,
+            status="answered" if found else "not_found",
+            citations=[_citation_for(source) for source in kept],
+        )
 
     if not evidence_blocks:
         if memory_query or follow_on:

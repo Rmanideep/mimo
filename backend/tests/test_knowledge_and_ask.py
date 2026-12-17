@@ -1984,3 +1984,85 @@ def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
     assert "recorded on" in switched["answer"].lower()
     assert "golden" not in switched["answer"].lower()
     assert "Wipro" not in switched["answer"]
+
+
+def test_a_shorter_name_does_not_take_someone_elses_birthday(client: TestClient):
+    """Mani and Manendra both have a tiffin shop. Mani's birthday stays Mani's."""
+    from app.services.retrieval import _fact_sentence, _name_the_record_uses, _text_term_hits
+
+    assert _text_term_hits("Manendra birthday is January 3rd", ["mani"]) == 0
+    assert _text_term_hits("cheese maggie", ["maggi"]) == 1
+    assert _text_term_hits("Manendra", ["manindra"]) == 1
+    assert _fact_sentence("Jathin", "flies", "Tejas") == "Jathin flies Tejas."
+    mani_note = "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+    assert _name_the_record_uses("Manendra", mani_note, "January 3rd") == "Mani"
+    assert (
+        _name_the_record_uses("Manendra", "His name is Manendra. He has a tiffin shop too.", "tiffin shop")
+        == "Manendra"
+    )
+
+    manendra_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "manendra-note",
+            "raw_text": "His name is Manendra. He is from Yelamanchili. He has a tiffin shop too.",
+            "recorded_at": "2026-12-15T11:00:00Z",
+        },
+    ).json()["id"]
+    mani_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "mani-birthday",
+            "raw_text": mani_note,
+            "recorded_at": "2026-12-15T16:00:00Z",
+        },
+    ).json()["id"]
+    manendra_extract = {
+        "memory_units": [{
+            "content_text": "His name is Manendra. He is from Yelamanchili. He has a tiffin shop too.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Manendra", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Manendra", "predicate": "origin_location", "object_value": "Yelamanchili", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    # The model guessed Manendra because of the shared shop. The recording says Mani.
+    mani_extract = {
+        "memory_units": [{
+            "content_text": mani_note,
+            "knowledge_domain": "people",
+            "entities": [{"name": "Manendra", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Manendra", "predicate": "birthday", "object_value": "January 3rd", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "Manendra", "predicate": "owns", "object_value": "tiffin shop", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=[manendra_extract, mani_extract]),
+    ):
+        assert client.post(f"/api/v1/memories/{manendra_id}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{mani_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    manendra = next(person for person in people if person["canonical_name"] == "Manendra")
+    detail = client.get(f"/api/v1/entities/{manendra['id']}").json()
+    assert all(fact["predicate"] != "birthday" for fact in detail["facts"])
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        mani_birthday = client.post("/api/v1/ask", json={"question": "when is Mani's birthday"}).json()
+        manendra_birthday = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
+
+    assert mani_birthday["answer"] == "Mani's birthday is January 3rd."
+    assert "Manendra" not in mani_birthday["answer"]
+    assert mani_birthday["citations"][0]["source_id"] == mani_id
+    assert "January" not in manendra_birthday["answer"]
+    assert "Manendra" in manendra_birthday["answer"]

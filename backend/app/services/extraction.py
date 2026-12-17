@@ -936,6 +936,12 @@ def extract_source_knowledge(
                 rel_prefix = poss_match.group(2).strip().lower().replace(" ", "_")
                 if not predicate.lower().startswith(rel_prefix):
                     predicate = f"{rel_prefix}_{predicate}"
+            # A fact stays on a person only when this recording says their name.
+            # "Mani" is not stored on Manendra because both own a tiffin shop.
+            if subj_name.upper() not in {"SELF", "USER", "ME", "I", "MYSELF"} and not re.search(
+                rf"\b{re.escape(subj_name)}\b", record_text or "", flags=re.IGNORECASE
+            ):
+                continue
             subj_ent = get_or_resolve(subj_name, "other", role="subject")
             obj_ent_name = _clean_str(fact_data.get("object_entity"))
             obj_ent = get_or_resolve(obj_ent_name, role="object") if obj_ent_name else None
