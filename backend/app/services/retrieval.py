@@ -1056,6 +1056,7 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                 "occupation", "works_as", "profession", "rank", "role",
                 "flies", "aircraft", "flies_aircraft",
                 "current_location", "location",
+                "background", "description",
             )
             for person_name, person_facts in by_person.items():
                 if person_name in named_people:
@@ -1066,7 +1067,7 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                         sentence = _fact_sentence(person_name, fact.predicate, fact.object_value or "")
                         if sentence and sentence not in spoken:
                             spoken.append(sentence)
-                        if len(spoken) == 3:
+                        if len(spoken) == 4:
                             break
                     continue
                 flight_facts = [
@@ -1283,7 +1284,9 @@ def _fact_sentence(subject: str, predicate: str, value: str) -> str:
         if who == "You":
             return f"You're in {text}."
         return f"{who} is in {text}."
-    if pred in {"relationship_note", "recent_note", "background"}:
+    if pred in {"background", "description"}:
+        return f"{who}: {text}."
+    if pred in {"relationship_note", "recent_note"}:
         bit = text[0].lower() + text[1:] if text[0].isupper() else text
         if who == "You":
             return bit[0].upper() + bit[1:] + "."
@@ -2617,8 +2620,10 @@ def answer_question(
             if not src or src.deleted_at is not None:
                 continue
             record = src.raw_text or src.transcript_text or ""
-            if f.predicate.lower() in {"like", "likes", "dislike", "dislikes"} or f.predicate.lower().startswith(
-                ("likes_", "dislikes_")
+            user_edit = (f.confidence or 0) >= 1.0
+            if not user_edit and (
+                f.predicate.lower() in {"like", "likes", "dislike", "dislikes"}
+                or f.predicate.lower().startswith(("likes_", "dislikes_"))
             ):
                 if not fully_supported(f.object_value, record):
                     continue
@@ -2636,7 +2641,10 @@ def answer_question(
             subject_ent = entities_by_id.get(f.subject_entity_id)
             subj_name = subject_ent.canonical_name if subject_ent is not None else "Entity"
             also_known = list(subject_ent.aliases or []) if subject_ent is not None else []
-            subj_name = _name_the_record_uses(subj_name, record, f.object_value or "", also_known)
+            if (f.confidence or 0) >= 1.0:
+                pass
+            else:
+                subj_name = _name_the_record_uses(subj_name, record, f.object_value or "", also_known)
             if subj_name is None:
                 continue
             validity = f"from {f.valid_from.date()}" + (f" until {f.valid_until.date()}" if f.valid_until else " (current)")

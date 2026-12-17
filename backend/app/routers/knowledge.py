@@ -26,7 +26,7 @@ from app.models import (
     Reminder,
     Source,
 )
-from app.services.learning import find_person, fold_aliases, fold_person_into
+from app.services.learning import find_person, fold_aliases, fold_person_into, note_user_edit
 from app.services.profile_canon import family_lines, fully_supported, self_portrait_lines
 from app.schemas import (
     DisambiguationRead,
@@ -121,6 +121,24 @@ def update_entity(
         fold_aliases(db, user_id, entity)
     if payload.description is not None:
         entity.description = payload.description
+        text = payload.description.strip()
+        current = db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.subject_entity_id == entity.id,
+                Fact.predicate == "background",
+                Fact.valid_until.is_(None),
+            )
+        ).all()
+        if text:
+            note_user_edit(db, user_id, entity, "background", text, fact=current[0] if current else None)
+            for extra in current[1:]:
+                extra.epistemic_status = "retracted"
+                extra.valid_until = datetime.now(timezone.utc)
+        else:
+            for fact in current:
+                fact.epistemic_status = "retracted"
+                fact.valid_until = datetime.now(timezone.utc)
     if payload.avatar_url is not None:
         entity.avatar_url = payload.avatar_url
     if payload.latitude is not None:
@@ -183,6 +201,7 @@ def add_entity_fact(
         source_id=manual_source.id,
     )
     db.add(fact)
+    note_user_edit(db, user_id, entity, pred, val, fact=fact)
     db.commit()
     db.refresh(fact)
     return FactRead.model_validate(fact)
@@ -447,6 +466,10 @@ def correct_fact(
         fact.valid_from = payload.valid_from
     if payload.valid_until is not None:
         fact.valid_until = payload.valid_until
+
+    person = db.get(Entity, fact.subject_entity_id)
+    if person is not None and fact.object_value.strip():
+        note_user_edit(db, user_id, person, fact.predicate, fact.object_value, fact=fact)
 
     new_val = {
         "predicate": fact.predicate,

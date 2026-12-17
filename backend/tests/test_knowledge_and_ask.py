@@ -2172,3 +2172,59 @@ def test_editing_a_profile_nickname_joins_the_other_person(client: TestClient):
     with patch("app.services.retrieval.embed_text", return_value=None):
         asked = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
     assert asked["answer"] == "Manendra's birthday is January 3rd."
+
+
+def test_a_small_edit_replaces_what_ask_says(client: TestClient):
+    """A correction, a profile line, or your own birthday wins over the old note."""
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-edit",
+            "raw_text": "Jathin is a flying officer.",
+            "recorded_at": "2026-12-15T12:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Jathin is a flying officer.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Jathin", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Jathin", "predicate": "occupation", "object_value": "flying officer", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    jathin = next(person for person in people if person["canonical_name"] == "Jathin")
+    detail = client.get(f"/api/v1/entities/{jathin['id']}").json()
+    occupation = next(fact for fact in detail["facts"] if fact["predicate"] == "occupation")
+    corrected = client.patch(
+        f"/api/v1/facts/{occupation['id']}",
+        json={"object_value": "harbour pilot"},
+    )
+    assert corrected.status_code == 200
+    described = client.patch(
+        f"/api/v1/entities/{jathin['id']}",
+        json={"description": "keeps a blue notebook"},
+    )
+    assert described.status_code == 200
+    mine = client.patch("/api/v1/auth/me", json={"display_name": "Manideep", "date_of_birth": "1998-04-02"})
+    assert mine.status_code == 200
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        who = client.post("/api/v1/ask", json={"question": "who is Jathin"}).json()
+        birthday = client.post("/api/v1/ask", json={"question": "what's my birthday"}).json()
+
+    assert "harbour pilot" in who["answer"].lower()
+    assert "flying officer" not in who["answer"].lower()
+    assert "blue notebook" in who["answer"].lower()
+    assert "1998-04-02" in birthday["answer"]

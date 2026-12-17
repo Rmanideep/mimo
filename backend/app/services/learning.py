@@ -12,7 +12,7 @@ from uuid import uuid4
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Entity, Event, Fact, MemoryUnitEntity, Relationship
+from app.models import Entity, Event, Fact, MemoryUnitEntity, Relationship, Source
 
 _MONTH_DATE = (
     r"(?:january|february|march|april|may|june|july|august|september|"
@@ -293,6 +293,126 @@ def statement_reply(statements: list[dict]) -> str:
     if not parts:
         return ""
     return "Got it. " + ". ".join(parts) + "."
+
+
+def ensure_manual_source(db: Session, user_id: str) -> Source:
+    """One note that holds edits made on a profile, not the original recording."""
+    found = db.scalar(
+        select(Source).where(Source.user_id == user_id, Source.client_id == "manual-profile-edits")
+    )
+    if found is not None:
+        return found
+    found = Source(
+        id=str(uuid4()),
+        user_id=user_id,
+        client_id="manual-profile-edits",
+        source_type="text",
+        title="Profile edits",
+        raw_text="Profile edits",
+        content_hash="manual-profile-edits",
+        processing_status="extracted",
+    )
+    db.add(found)
+    db.flush()
+    return found
+
+
+def note_user_edit(
+    db: Session,
+    user_id: str,
+    person: Entity,
+    predicate: str,
+    value: str,
+    fact: Fact | None = None,
+) -> Fact:
+    """A profile or fact edit becomes the fact Ask uses, ahead of the old note."""
+    source = ensure_manual_source(db, user_id)
+    label = predicate.replace("_", " ")
+    who = "You" if person.is_self or person.canonical_name.upper() == "SELF" else person.canonical_name
+    line = f"{who}'s {label} is {value.strip()}."
+    body = source.raw_text or ""
+    if line not in body:
+        source.raw_text = (body.rstrip() + "\n" + line).strip()
+    if fact is None:
+        fact = Fact(
+            id=str(uuid4()),
+            user_id=user_id,
+            subject_entity_id=person.id,
+            predicate=predicate,
+            object_value=value.strip(),
+            epistemic_status="stated",
+            confidence=1.0,
+            valid_from=datetime.now(timezone.utc),
+            source_id=source.id,
+        )
+        db.add(fact)
+    fact.predicate = predicate
+    fact.object_value = value.strip()
+    fact.epistemic_status = "stated"
+    fact.confidence = 1.0
+    fact.valid_until = None
+    fact.source_id = source.id
+    if predicate in {"nickname", "alias", "aka", "also_known_as"}:
+        other = find_person(db, user_id, value)
+        if other is not None and other.id != person.id and other.canonical_name.lower() == value.strip().lower():
+            fold_person_into(db, user_id, other, person)
+        _add_alias(person, value.strip())
+    db.flush()
+    return fact
+
+
+def retract_fact(fact: Fact) -> None:
+    fact.epistemic_status = "retracted"
+    if fact.valid_until is None:
+        fact.valid_until = datetime.now(timezone.utc)
+
+
+def ensure_self_person(db: Session, user_id: str) -> Entity:
+    found = db.scalar(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.is_self.is_(True),
+            Entity.merged_into_id.is_(None),
+        )
+    )
+    if found is not None:
+        return found
+    found = Entity(
+        id=str(uuid4()),
+        user_id=user_id,
+        entity_type="person",
+        canonical_name="SELF",
+        aliases=["I", "me", "my"],
+        is_named=True,
+        is_self=True,
+    )
+    db.add(found)
+    db.flush()
+    return found
+
+
+def sync_self_profile(db: Session, user_id: str, display_name: str | None, gender: str | None, date_of_birth: str | None) -> None:
+    """Name, gender, and birthday saved on your profile become your facts."""
+    person = ensure_self_person(db, user_id)
+    fields = {"name": display_name, "gender": gender, "birthday": date_of_birth}
+    for predicate, raw in fields.items():
+        current = db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.subject_entity_id == person.id,
+                Fact.predicate == predicate,
+                Fact.valid_until.is_(None),
+            )
+        ).all()
+        value = (raw or "").strip()
+        if not value:
+            for fact in current:
+                retract_fact(fact)
+            continue
+        kept = current[0] if current else None
+        for extra in current[1:]:
+            retract_fact(extra)
+        note_user_edit(db, user_id, person, predicate, value, fact=kept)
 
 
 def fold_aliases(db: Session, user_id: str, person: Entity) -> None:
