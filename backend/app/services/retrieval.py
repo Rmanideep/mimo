@@ -1692,7 +1692,8 @@ def _subject_words(text: str) -> list[str]:
     """Distinctive words from the last reply, so 'his' stays on that subject."""
     skip = _STOPWORDS | {
         "yes", "born", "recorded", "record", "recording", "memory", "memories",
-        "happen", "happened", "happening", "check", "meant", "exact", "being",
+        "happen", "happened", "happening", "check", "meant", "exact", "being", "find",
+        "couldnt", "couldn't",
         "time", "date", "clock", "last", "year", "every", "just", "okay",
         "january", "february", "march", "april", "may", "june", "july",
         "august", "september", "october", "november", "december",
@@ -1861,8 +1862,16 @@ def _lock_to_cited(question: str, sources: list[Source]) -> bool:
     words = _topic_words(question)
     if not words:
         return True
+    # "Where does he live?" stays on this note even when the place was never written down.
+    # "The GATE exam" names a different note, so the lock opens.
+    attributes = {"live", "lives", "living", "place", "birthday", "age", "job", "height", "work", "from"}
     blob = " ".join((source.raw_text or source.transcript_text or "") for source in sources).lower()
-    return all(re.search(rf"\b{re.escape(word)}\b", blob) for word in words)
+    foreign = [
+        word
+        for word in words
+        if word not in attributes and not re.search(rf"\b{re.escape(word)}\b", blob)
+    ]
+    return not foreign
 
 
 def _history_focus_words(history: list[ChatTurn] | None) -> list[str]:
@@ -1877,18 +1886,39 @@ def _history_focus_words(history: list[ChatTurn] | None) -> list[str]:
     return []
 
 
+def _citation_for(source: Source) -> EvidenceCitation:
+    body = (source.raw_text or source.transcript_text or "").strip()
+    return EvidenceCitation(
+        source_id=source.id,
+        source_type=source.source_type,
+        recorded_at=source.recorded_at,
+        excerpt=body[:280],
+        epistemic_status="stated",
+    )
+
+
 def _source_for_focus(db: Session, user_id: str, words: list[str]) -> Source | None:
+    """Find one note by its distinctive words. The search stays on those words, not the whole archive."""
     if not words:
         return None
-    sources = db.scalars(
-        select(Source).where(Source.user_id == user_id, Source.deleted_at.is_(None))
-    ).all()
+    ranked = sorted(words, key=len, reverse=True)
+    filters = [
+        Source.user_id == user_id,
+        Source.deleted_at.is_(None),
+        *[Source.raw_text.ilike(f"%{word}%") for word in ranked[:4]],
+    ]
+    candidates = list(db.scalars(select(Source).where(*filters).limit(20)).all())
+    if not candidates and len(ranked) > 1:
+        filters = [
+            Source.user_id == user_id,
+            Source.deleted_at.is_(None),
+            Source.raw_text.ilike(f"%{ranked[0]}%"),
+        ]
+        candidates = list(db.scalars(select(Source).where(*filters).limit(20)).all())
     best: Source | None = None
     best_hits = 0
-    for source in sources:
+    for source in candidates:
         body = (source.raw_text or source.transcript_text or "").strip()
-        if not body:
-            continue
         hits = _text_term_hits(body, words)
         if hits > best_hits:
             best = source
@@ -1896,6 +1926,55 @@ def _source_for_focus(db: Session, user_id: str, words: list[str]) -> Source | N
     if best is None or best_hits < 1:
         return None
     return best
+
+
+def _sentences_about(body: str, words: list[str]) -> str:
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", body.strip()) if part.strip()]
+    if words:
+        matched = [sentence for sentence in sentences if _text_term_hits(sentence, words) > 0]
+        if not matched:
+            return ""
+        sentences = matched
+    text = " ".join(sentences[:2])
+    if len(text) > 400:
+        text = text[:400].rsplit(" ", 1)[0]
+    if text and text[-1] not in ".!?":
+        text += "."
+    return text
+
+
+def _focus_reply(
+    db: Session, user_id: str, question: str, history: list[ChatTurn] | None
+) -> AskResponse | None:
+    """Answer a follow-up from the note already cited. Do not open another note."""
+    cited = _owned_sources(db, user_id, _cited_source_ids(history))
+    if not _lock_to_cited(question, cited):
+        return None
+    source = cited[0]
+    citation = [_citation_for(source)]
+    body = (source.raw_text or source.transcript_text or "").strip()
+    if _asks_when_recorded(question) and source.recorded_at is not None:
+        local = _ensure_utc(source.recorded_at).astimezone()
+        day = f"{local.strftime('%B')} {local.day}, {local.year}"
+        clock = local.strftime("%I:%M %p").lstrip("0")
+        return AskResponse(
+            answer=f"That memory was recorded on {day} at {clock}.",
+            status="answered",
+            citations=citation,
+        )
+    if _asks_for_a_name(question):
+        recorded = _recorded_name(body)
+        if recorded:
+            q_low = question.lower()
+            whose = "Her" if re.search(r"\b(she|her|hers)\b", q_low) else (
+                "Their" if re.search(r"\b(they|them|their)\b", q_low) else "His"
+            )
+            return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=citation)
+        return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=citation)
+    spoken = _sentences_about(body, _topic_words(question))
+    if not spoken:
+        return AskResponse(answer="That isn't in this note.", status="not_found", citations=citation)
+    return AskResponse(answer=spoken, status="answered", citations=citation)
 
 
 def _when_recorded_answer(
@@ -1923,19 +2002,10 @@ def _when_recorded_answer(
     local = _ensure_utc(source.recorded_at).astimezone()
     day = f"{local.strftime('%B')} {local.day}, {local.year}"
     clock = local.strftime("%I:%M %p").lstrip("0")
-    body = (source.raw_text or source.transcript_text or "").strip()
     return AskResponse(
         answer=f"That memory was recorded on {day} at {clock}.",
         status="answered",
-        citations=[
-            EvidenceCitation(
-                source_id=source.id,
-                source_type=source.source_type,
-                recorded_at=source.recorded_at,
-                excerpt=body[:280],
-                epistemic_status="stated",
-            )
-        ],
+        citations=[_citation_for(source)],
     )
 
 
@@ -2057,6 +2127,10 @@ def answer_question(
             clarify_entity_id=clarify_entity_id,
             history=history,
         )
+
+    focused = _focus_reply(db, user_id, question, history)
+    if focused is not None:
+        return focused
 
     recorded = _when_recorded_answer(db, user_id, question, history)
     if recorded is not None:
@@ -2778,13 +2852,16 @@ def answer_question(
 
     if asks_name and (has_pronoun or subject_words):
         recorded = _recorded_name("\n".join(evidence_blocks))
+        kept_ids = re.findall(r"\[([0-9a-fA-F-]{36})\]", "\n".join(evidence_blocks))
+        kept = _owned_sources(db, user_id, kept_ids[:1])
+        kept_citations = [_citation_for(source) for source in kept]
         if recorded:
             q_low = question.lower()
             whose = "Her" if re.search(r"\b(she|her|hers)\b", q_low) else (
                 "Their" if re.search(r"\b(they|them|their)\b", q_low) else "His"
             )
-            return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=[])
-        return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=[])
+            return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=kept_citations)
+        return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=kept_citations)
 
     if not evidence_blocks:
         if memory_query or follow_on:

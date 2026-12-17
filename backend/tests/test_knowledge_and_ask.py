@@ -1958,3 +1958,29 @@ def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
     assert by_id["citations"][0]["source_id"] == dog["id"]
     assert "GATE" not in by_id["answer"]
     assert "7 in the morning" not in by_id["answer"]
+
+    held = [
+        {"role": "user", "text": "what happened to my dog"},
+        {"role": "mimo", "text": "Your golden retriever dog was bitten.", "source_ids": [dog["id"]]},
+    ]
+    named = client.post("/api/v1/ask", json={"question": "whats his name", "history": held}).json()
+    assert "no name recorded" in named["answer"].lower()
+    assert named["citations"][0]["source_id"] == dog["id"]
+    assert "Jathin" not in named["answer"]
+    assert "GATE" not in named["answer"]
+    assert "Wipro" not in named["answer"]
+
+    missing = client.post("/api/v1/ask", json={"question": "where does he live", "history": held}).json()
+    assert missing["answer"] == "That isn't in this note."
+    assert missing["citations"][0]["source_id"] == dog["id"]
+    assert "GATE" not in missing["answer"]
+    assert "Wipro" not in missing["answer"]
+
+    switched = client.post(
+        "/api/v1/ask",
+        json={"question": "the gate exam memory is recorded when?", "history": held},
+    ).json()
+    assert switched["citations"][0]["source_id"] != dog["id"]
+    assert "recorded on" in switched["answer"].lower()
+    assert "golden" not in switched["answer"].lower()
+    assert "Wipro" not in switched["answer"]
