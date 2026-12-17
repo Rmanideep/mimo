@@ -990,12 +990,18 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
         seen.append(evidence_blocks)
         if "starring" in question.lower():
             text = "\n".join(evidence_blocks)
-            assert "Yami Gautram Dal" in text
-            assert "Jack Reacher" not in text
+            memory = text.split("Question:", 1)[-1]
+            assert "Yami Gautram Dal" in memory
+            assert "Jack Reacher" not in memory
+            assert "recorded" in memory
+            assert "no photo" in memory
+            assert "Chat:" in text
             return "Yes. Chor Nikkal Ke Baga stars Yami Gautram Dal, recorded with that note."
         text = "\n".join(evidence_blocks)
         assert "Jack Reacher" in text
         assert "Chor Nikkal Ke Baga" in text
+        assert "recorded" in text
+        assert "no photo" in text
         return "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
 
     with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_phrase):
@@ -1006,7 +1012,13 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
 
         cast = client.post(
             "/api/v1/ask",
-            json={"question": "have i watched movie starring yami gowtham if yes, which time did i watch it?"},
+            json={
+                "question": "have i watched movie starring yami gowtham if yes, which time did i watch it?",
+                "history": [
+                    {"role": "user", "text": "How many movies did I watch?"},
+                    {"role": "mimo", "text": "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."},
+                ],
+            },
         ).json()
         assert cast["answer"] == "Yes. Chor Nikkal Ke Baga stars Yami Gautram Dal, recorded with that note."
         assert len(cast["citations"]) == 1
@@ -1017,6 +1029,10 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
     ):
         fallback = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"}).json()
         assert fallback["answer"] == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+
+    who = client.post("/api/v1/ask", json={"question": "who is jack?"}).json()
+    assert who["answer"] == "Jack Reacher is a movie you were watching. There's no person by that name."
+    assert "show" not in who["answer"].lower()
 
 
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):

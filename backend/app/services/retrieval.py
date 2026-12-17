@@ -26,6 +26,7 @@ import re
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import fts_search_unit_ids
 from app.services.profile_canon import fully_supported, self_portrait_lines
 from app.models import (
@@ -1107,6 +1108,37 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                     spoken.append(f"{person_name}'s {predicate.replace('_', ' ')} is {value}")
             if spoken:
                 return " ".join(spoken) if any(line.endswith(".") for line in spoken) else _and_join(spoken) + "."
+            person_named = False
+            for person in people:
+                labels = [person.canonical_name.lower()]
+                labels.extend(alias.lower() for alias in (person.aliases or []) if alias)
+                if any(
+                    word == label or word in label.split()
+                    for word in who_words
+                    for label in labels
+                ):
+                    person_named = True
+                    break
+            if not person_named:
+                movies = db.scalars(
+                    select(Entity).where(
+                        Entity.user_id == user_id,
+                        Entity.entity_type == "movie",
+                        Entity.merged_into_id.is_(None),
+                    )
+                ).all()
+                matched_titles: list[str] = []
+                for work in movies:
+                    title_words = re.findall(r"[a-z']+", work.canonical_name.lower())
+                    if any(_words_align(word, title) for word in who_words for title in title_words):
+                        matched_titles.append(work.canonical_name)
+                if len(matched_titles) == 1:
+                    return f"{matched_titles[0]} is a movie you were watching. There's no person by that name."
+                if len(matched_titles) > 1:
+                    return (
+                        f"{_join_names(matched_titles)} are movies you were watching. "
+                        "There's no person by that name."
+                    )
 
     if re.search(r"\bwho\b", low) and re.search(r"\b(called|calling|call)\b", low) and re.search(
         r"\b(not|hasn't|hasnt|haven't|havent|didn't|didnt|never)\b", low
@@ -2346,11 +2378,47 @@ def _join_names(names: list[str]) -> str:
     return ", ".join(names[:-1]) + f", and {names[-1]}"
 
 
-def _phrase_from_links(question: str, pack: list[str], required: list[str]) -> str:
+def _memory_meta(source: Source) -> str:
+    """Date, clock, place, and whether a photo is attached to this memory."""
+    parts: list[str] = []
+    if source.recorded_at is not None:
+        parts.append(f"recorded {_recorded_clock(source)}")
+    if source.captured_place_name:
+        parts.append(f"place {source.captured_place_name.strip()}")
+    photo = settings.vault_dir / "photos" / f"{source.id}.jpg"
+    parts.append("photo attached" if photo.exists() else "no photo")
+    return ", ".join(parts)
+
+
+def _compressed_chat(history: list[ChatTurn] | None) -> list[dict[str, str]]:
+    """A short form of the recent chat, enough to resolve 'it' and 'that'."""
+    if not history:
+        return []
+    turns: list[dict[str, str]] = []
+    for turn in history[-4:]:
+        text = " ".join((turn.text or "").split())
+        if len(text) > 160:
+            text = text[:157].rstrip() + "..."
+        if text:
+            turns.append({"role": turn.role, "text": text})
+    return turns
+
+
+def _phrase_from_links(
+    question: str,
+    pack: list[str],
+    required: list[str],
+    history: list[ChatTurn] | None = None,
+) -> str:
     """Use the model's sentence when it stays inside the linked notes."""
     phrased = ""
     try:
-        phrased = call_accepting(synthesize_grounded_answer, question, pack) or ""
+        phrased = call_accepting(
+            synthesize_grounded_answer,
+            question,
+            pack,
+            history=_compressed_chat(history),
+        ) or ""
     except Exception:
         phrased = ""
     lowered = phrased.lower()
@@ -2364,7 +2432,12 @@ def _phrase_from_links(question: str, pack: list[str], required: list[str]) -> s
     return ""
 
 
-def _answer_from_keyword_links(db: Session, user_id: str, question: str) -> AskResponse | None:
+def _answer_from_keyword_links(
+    db: Session,
+    user_id: str,
+    question: str,
+    history: list[ChatTurn] | None = None,
+) -> AskResponse | None:
     """Follow keyword links to the memories they name, then phrase that bundle."""
     q = question.lower()
     about_cast = bool(re.search(r"\b(?:starring|starred|cast|actor|actress)\b", q))
@@ -2441,11 +2514,18 @@ def _answer_from_keyword_links(db: Session, user_id: str, question: str) -> AskR
         listed = _join_names(names)
         word = "movie" if len(names) == 1 else "movies"
         fallback = f"You watched {len(names)} {word}: {listed}."
-        pack = [f"Watched {word}: {listed}."] + [
-            f"[{source.id}] Recorded {_recorded_clock(source)}. {title}."
+        chat = _compressed_chat(history)
+        chat_line = ""
+        if chat:
+            chat_line = "Chat: " + " | ".join(
+                f"{'User' if turn['role'] == 'user' else 'Mimo'}: {turn['text']}" for turn in chat
+            )
+        pack = [line for line in [chat_line, f"Question: {question}", f"Watched {word}: {listed}."] if line]
+        pack.extend(
+            f"[{source.id}] {title}. {_memory_meta(source)}."
             for _when, title, source in movies
-        ]
-        phrased = _phrase_from_links(question, pack, names)
+        )
+        phrased = _phrase_from_links(question, pack, names, history)
         return AskResponse(answer=phrased or fallback, status="answered", citations=citations)
 
     credits = db.scalars(
@@ -2480,13 +2560,23 @@ def _answer_from_keyword_links(db: Session, user_id: str, question: str) -> AskR
     clock = f", on {_recorded_clock(source)}" if re.search(r"\b(?:when|time)\b", q) and source.recorded_at else ""
     fallback = f"Yes. You were watching {work.canonical_name}, starring {credit.object_value}{clock}."
     body = (source.raw_text or source.transcript_text or "").strip()
+    chat = _compressed_chat(history)
+    chat_line = ""
+    if chat:
+        chat_line = "Chat: " + " | ".join(
+            f"{'User' if turn['role'] == 'user' else 'Mimo'}: {turn['text']}" for turn in chat
+        )
     pack = [
-        f"[{source.id}] {work.canonical_name} starring {credit.object_value}.",
-        f"Recorded {_recorded_clock(source)}." if source.recorded_at else "",
-        body,
+        line
+        for line in [
+            chat_line,
+            f"Question: {question}",
+            f"[{source.id}] {work.canonical_name} starring {credit.object_value}. {_memory_meta(source)}.",
+            body,
+        ]
+        if line
     ]
-    pack = [line for line in pack if line]
-    phrased = _phrase_from_links(question, pack, [work.canonical_name, credit.object_value])
+    phrased = _phrase_from_links(question, pack, [work.canonical_name, credit.object_value], history)
     return AskResponse(
         answer=phrased or fallback,
         status="answered",
@@ -2514,7 +2604,7 @@ def answer_question(
             history=history,
         )
 
-    linked = _answer_from_keyword_links(db, user_id, question)
+    linked = _answer_from_keyword_links(db, user_id, question, history)
     if linked is not None:
         return linked
 
