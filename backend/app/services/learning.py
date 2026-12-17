@@ -397,6 +397,66 @@ def file_works(db: Session, user_id: str, text: str, source_id: str) -> list[Ent
     return filed
 
 
+_NAMED_ROLES = ("girlfriend", "boyfriend", "wife", "husband")
+
+
+def file_named_roles(db: Session, user_id: str, text: str, source_id: str) -> list[Relationship]:
+    """A sentence that names 'my girlfriend, Kasak' is a relationship. A wish with no name is not."""
+    filed: list[Relationship] = []
+    if not text:
+        return filed
+    self_person = None
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        for role in _NAMED_ROLES:
+            found = re.search(
+                rf"\bmy {role},?\s+((?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*))",
+                sentence,
+            )
+            if found is None:
+                found = re.search(
+                    rf"\b((?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*))\s+is\s+my\s+{role}\b",
+                    sentence,
+                )
+            if found is None:
+                continue
+            name = found.group(1).strip()
+            if len(name) < 2 or name.lower() in _NOT_A_PERSON:
+                continue
+            if self_person is None:
+                self_person = ensure_self_person(db, user_id)
+            person = find_person(db, user_id, name) or _ensure_person(db, user_id, name)
+            already = db.scalars(
+                select(Relationship).where(
+                    Relationship.user_id == user_id,
+                    Relationship.valid_until.is_(None),
+                    Relationship.relation_type == role,
+                    or_(
+                        (Relationship.from_entity_id == self_person.id) & (Relationship.to_entity_id == person.id),
+                        (Relationship.from_entity_id == person.id) & (Relationship.to_entity_id == self_person.id),
+                    ),
+                )
+            ).first()
+            if already is not None:
+                filed.append(already)
+                continue
+            link = Relationship(
+                id=str(uuid4()),
+                user_id=user_id,
+                from_entity_id=self_person.id,
+                to_entity_id=person.id,
+                relation_type=role,
+                epistemic_status="stated",
+                confidence=0.9,
+                valid_from=datetime.now(timezone.utc),
+                source_id=source_id,
+            )
+            db.add(link)
+            filed.append(link)
+    if filed:
+        db.flush()
+    return filed
+
+
 def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[dict]:
     """Write the plain facts in a note onto the graph: people, and works they watched."""
     statements = parse_statements(text)
@@ -407,6 +467,7 @@ def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[
             person = find_person(db, user_id, item["person"]) or _ensure_person(db, user_id, item["person"])
             _add_fact(db, user_id, person, item["predicate"], item["value"], source_id)
     file_works(db, user_id, text, source_id)
+    file_named_roles(db, user_id, text, source_id)
     from app.services.graph_index import refresh_graph_links
 
     refresh_graph_links(db, user_id)

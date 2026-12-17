@@ -584,7 +584,7 @@ def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
     """A single sentence for the questions that have one current answer."""
     low = question.lower()
     role_match = re.search(
-        r"\b(?:who is|who'?s)\s+my\s+(grandmother|grandma|grandfather|grandpa|mother|mom|father|dad|brother|sister)\b",
+        r"\b(?:who is|who'?s)\s+my\s+(grandmother|grandma|grandfather|grandpa|mother|mom|father|dad|brother|sister|girlfriend|boyfriend|wife|husband)\b",
         low,
     )
     if role_match:
@@ -593,6 +593,8 @@ def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
             select(Entity).where(Entity.user_id == user_id, Entity.is_self.is_(True), Entity.merged_into_id.is_(None))
         )
         if self_ent is None:
+            if asked in {"girlfriend", "boyfriend", "wife", "husband"}:
+                return f"There's no record of you having a {asked}."
             return None
         rels = db.scalars(
             select(Relationship).where(
@@ -613,6 +615,8 @@ def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
                 asked, asked
             )
             return f"{other.canonical_name} is your {label}."
+        if asked in {"girlfriend", "boyfriend", "wife", "husband"}:
+            return f"There's no record of you having a {asked}."
         return None
     if re.search(r"\b(do i have|have i got|is there)\b", low) and re.search(
         r"\b(girlfriend|boyfriend|wife|husband)\b", low
@@ -825,6 +829,8 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
         return "There's no record of your birthday."
 
     role_ask = re.search(rf"\bis\s+(.+?)\s+(?:my|an|a)\s+({_ASKED_ROLES})\b", low)
+    if role_ask is None:
+        role_ask = re.search(rf"\b(.+?)\s+is\s+my\s+({_ASKED_ROLES})\b", low)
     if role_ask:
         asked = role_ask.group(2)
         person = next(

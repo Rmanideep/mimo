@@ -1047,6 +1047,35 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
     assert "no movie recorded" not in starred["answer"].lower()
 
 
+def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "wish-girlfriend",
+            "raw_text": "Maybe one day I'll sing a song for my girlfriend.",
+        },
+    )
+    missing = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
+    assert missing["answer"] == "There's no record of you having a girlfriend."
+
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "kasak-note",
+            "raw_text": "I miss my girlfriend, Kasak Gohil. She's beautiful.",
+        },
+    )
+    who = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
+    assert who["answer"] == "Kasak Gohil is your girlfriend."
+    confirm = client.post(
+        "/api/v1/ask",
+        json={"question": "but kasak gohil is my girlfriend right?"},
+    ).json()
+    assert "Kasak Gohil" in confirm["answer"]
+    assert "girlfriend" in confirm["answer"].lower()
+    assert confirm["answer"].lower().startswith("yes")
+
+
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):
     m1 = client.post(
         "/api/v1/memories/text",
