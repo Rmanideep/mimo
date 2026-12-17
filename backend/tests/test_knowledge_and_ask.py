@@ -2546,3 +2546,105 @@ def test_question_keywords_open_the_linked_capture(client: TestClient):
     assert "under the blue pot at the gate" in blob
     assert "Capture:" in blob
     assert "The gate key is under the blue pot." in blob
+
+
+def test_people_list_uses_people_on_the_graph(client: TestClient):
+    """A people list is the person nodes. 'name' and 'met' must not open a different note."""
+    with client.session_factory() as db:  # type: ignore[attr-defined]
+        from app.models import Fact, Source
+        from app.services.graph_index import refresh_graph_links
+        from app.services.ingestion import ensure_default_user
+
+        ensure_default_user(db, settings.default_user_id)
+        db.add(Source(
+            id="src-name",
+            user_id=settings.default_user_id,
+            client_id="c-name",
+            source_type="text",
+            raw_text="Hi, this is Manideep.",
+            content_hash="h-name",
+        ))
+        db.add(Source(
+            id="src-uncle",
+            user_id=settings.default_user_id,
+            client_id="c-uncle",
+            source_type="text",
+            raw_text="I just met an uncle, random uncle.",
+            content_hash="h-uncle",
+        ))
+        db.add(Entity(
+            id="ent-self",
+            user_id=settings.default_user_id,
+            entity_type="person",
+            canonical_name="SELF",
+            is_self=True,
+        ))
+        db.add(Entity(
+            id="ent-kasak",
+            user_id=settings.default_user_id,
+            entity_type="person",
+            canonical_name="Kasak Gohil",
+        ))
+        db.add(Entity(
+            id="ent-jathin",
+            user_id=settings.default_user_id,
+            entity_type="person",
+            canonical_name="Jathin",
+        ))
+        db.add(Fact(
+            id="f-name",
+            user_id=settings.default_user_id,
+            subject_entity_id="ent-self",
+            predicate="name",
+            object_value="Manideep",
+            source_id="src-name",
+        ))
+        db.add(Fact(
+            id="f-uncle",
+            user_id=settings.default_user_id,
+            subject_entity_id="ent-self",
+            predicate="met",
+            object_value="an uncle, random uncle",
+            source_id="src-uncle",
+        ))
+        db.commit()
+        refresh_graph_links(db, settings.default_user_id)
+        db.commit()
+
+    packs: list[str] = []
+
+    def phrase_from_records(question: str, evidence: list[str], **kwargs):
+        packs.append("\n".join(evidence))
+        return "Kasak Gohil and Jathin are the people recorded."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_from_records):
+        count = client.post(
+            "/api/v1/ask",
+            json={"question": "how many people have i known till now?"},
+        ).json()
+        follow = client.post(
+            "/api/v1/ask",
+            json={
+                "question": "list of names",
+                "history": [
+                    {"role": "user", "text": "how many people have i known till now?"},
+                    {"role": "mimo", "text": "You know 2 people."},
+                ],
+            },
+        ).json()
+        listed = client.post(
+            "/api/v1/ask",
+            json={"question": "give me the list of names of people i have met"},
+        ).json()
+
+    assert count["status"] == "answered"
+    assert count["answer"] == "Kasak Gohil and Jathin are the people recorded."
+    assert follow["answer"] == count["answer"]
+    assert listed["answer"] == count["answer"]
+    assert len(packs) == 3
+    for pack in packs:
+        assert "Person: Kasak Gohil." in pack
+        assert "Person: Jathin." in pack
+        assert "People recorded: " in pack
+        assert "Manideep" not in pack
+        assert "uncle" not in pack.lower()
