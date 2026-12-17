@@ -53,7 +53,7 @@ export function TimelineScreen({ refreshKey, onSelectMemory }: Props) {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: theme.colors.canvas },
+  container: { flex: 1, backgroundColor: "transparent" },
   header: {
     paddingHorizontal: theme.spacing.lg,
     paddingTop: 8,

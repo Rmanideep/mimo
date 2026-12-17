@@ -685,7 +685,7 @@ def _and_join(parts: list[str]) -> str:
 # Words that mean the same thing across a new note. The groups are meanings, not people's names.
 _WORD_GROUPS = (
     {"phone", "mobile", "nokia"},
-    {"fly", "flies", "flying", "pilot", "plane", "aircraft", "jet"},
+    {"fly", "flies", "flying", "plane", "aircraft", "jet"},
     {"bike", "bicycle", "motorcycle", "enfield"},
     {"laptop", "macbook", "computer"},
     {"call", "called", "calling"},
@@ -962,16 +962,29 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
             stated = any(
                 self_ent is not None
                 and fact.subject_entity_id == self_ent.id
-                and _touches([target], fact.object_value or "")
+                and re.search(rf"\b{re.escape(target)}\b", f"{fact.predicate} {fact.object_value}", flags=re.IGNORECASE)
                 and not any(mark in fact.predicate.lower() for mark in ("want", "goal", "plan", "prepar", "ambition"))
                 for fact in facts
             )
-            if stated:
-                return None
-            if wished:
+            user_said = any(
+                re.search(rf"\b(?:i am|i'm|im)\s+(?:a |an )?{re.escape(target)}\b", note, flags=re.IGNORECASE)
+                for note in notes
+            )
+            if stated or user_said:
+                return f"Yes. You are {phrase}."
+            others = [
+                by_id[fact.subject_entity_id].canonical_name
+                for fact in facts
+                if fact.subject_entity_id in by_id
+                and not by_id[fact.subject_entity_id].is_self
+                and fact.predicate.lower() in {"occupation", "works_as", "profession", "rank", "role"}
+                and re.search(rf"\b{re.escape(target)}\b", fact.object_value or "", flags=re.IGNORECASE)
+            ]
+            if wished and not others:
                 return f"You want to be {phrase}. There's no record that you are."
-            if not any(_touches([target], note) for note in notes):
-                return f"There's no record that you are {phrase}."
+            if others:
+                return f"No. {others[0]} is {phrase}."
+            return f"There's no record that you are {phrase}."
 
     future_year = re.search(r"\b((?:19|20)\d{2})\b", question)
     if future_year and re.search(r"\b(will i|what will i|what will you)\b", low):
@@ -1216,6 +1229,157 @@ def _places_sentence(names: list[str]) -> str:
     return f"You've been to {', '.join(names[:-1])}, and {names[-1]}."
 
 
+def _fact_sentence(subject: str, predicate: str, value: str) -> str:
+    """One sentence that keeps a graph fact on the person it was recorded for."""
+    text = value.strip().rstrip(".")
+    if not text:
+        return ""
+    who = "You" if subject.upper() in {"SELF", "USER"} else subject
+    pred = predicate.lower()
+    if pred in {"occupation", "works_as", "profession", "rank", "role"}:
+        if re.match(r"^(?:a|an)\b", text, flags=re.IGNORECASE):
+            verb = "are" if who == "You" else "is"
+            return f"{who} {verb} {text}."
+        article = "an" if text[0].lower() in "aeiou" else "a"
+        verb = "are" if who == "You" else "is"
+        return f"{who} {verb} {article} {text}."
+    if pred == "owns":
+        verb = "have" if who == "You" else "has"
+        return f"{who} {verb} {text}."
+    if pred in {"likes", "like"}:
+        verb = "like" if who == "You" else "likes"
+        return f"{who} {verb} {text}."
+    if pred in {"location", "current_location", "hometown", "staying_at", "based_in"}:
+        if who == "You":
+            return f"You're in {text}."
+        return f"{who} is in {text}."
+    if pred in {"relationship_note", "recent_note", "background"}:
+        bit = text[0].lower() + text[1:] if text[0].isupper() else text
+        if who == "You":
+            return bit[0].upper() + bit[1:] + "."
+        return f"{who} {bit}."
+    label = pred.replace("_", " ")
+    if who == "You":
+        return f"Your {label} is {text}."
+    return f"{who}'s {label} is {text}."
+
+
+def _graph_facts(blocks: list[str]) -> list[tuple[str, str, str]]:
+    found: list[tuple[str, str, str]] = []
+    for block in blocks:
+        fact_at = block.find("Fact:")
+        if fact_at < 0:
+            continue
+        match = re.match(r"Fact:\s+(\S+)\s+(\S+)\s*=\s*(.+)$", block[fact_at:].strip())
+        if match:
+            found.append((match.group(1), match.group(2), match.group(3).strip()))
+    return found
+
+
+def _user_only_question(question: str, matched: list[Entity]) -> bool:
+    """True when the question is about the user and does not name someone else."""
+    for entity in matched:
+        if entity.entity_type != "person" or entity.is_self:
+            continue
+        if re.search(rf"\b{re.escape(entity.canonical_name)}\b", question, flags=re.IGNORECASE):
+            return False
+    if _is_self_profile_query(question):
+        return True
+    return bool(re.search(r"\b(my|myself)\b", question.lower()))
+
+
+def _keep_user_blocks(blocks: list[str]) -> list[str]:
+    """A question about you only keeps facts recorded on you."""
+    kept: list[str] = []
+    for block in blocks:
+        lowered = block.lower()
+        if "fact:" in lowered:
+            match = re.search(r"fact:\s+(\S+)", lowered)
+            if match and match.group(1) in {"self", "user"}:
+                kept.append(block)
+            continue
+        if lowered.startswith("[profile:"):
+            kept.append(block)
+    return kept
+
+
+def _personality_answer(question: str, blocks: list[str]) -> str | None:
+    if not re.search(r"\bpersonalit", question.lower()):
+        return None
+    traits = [
+        value.strip().rstrip(".")
+        for subject, predicate, value in _graph_facts(blocks)
+        if subject.upper() in {"SELF", "USER"}
+        and ("personal" in predicate.lower() or predicate.lower() in {"trait", "has_trait"})
+        and value.strip()
+    ]
+    if not traits:
+        return "There's no personality recorded for you."
+    if len(traits) == 1:
+        return f"Your personality is {traits[0]}."
+    return f"Your personality is {_and_join(traits)}."
+
+
+def _evidence_about_people(blocks: list[str], people: list[Entity]) -> list[str]:
+    """Drop graph lines about anyone the question did not name."""
+    names = [person.canonical_name.strip().lower() for person in people if person.canonical_name.strip()]
+    if not names:
+        return blocks
+    kept: list[str] = []
+    for block in blocks:
+        lowered = block.lower()
+        if any(name in lowered for name in names):
+            kept.append(block)
+    return kept
+
+
+def _ground_user_answer(answer: str, blocks: list[str]) -> str:
+    """Drop a sentence about you that uses words the record does not contain."""
+    evidence = " ".join(blocks).lower()
+    skip = {"based", "records", "record", "there", "about", "which", "would", "could", "their"}
+    kept: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", answer.strip()):
+        words = [word for word in re.findall(r"[a-z]{5,}", sentence.lower()) if word not in skip]
+        if not words or all(word in evidence for word in words):
+            kept.append(sentence)
+    if kept:
+        return " ".join(kept)
+    return _speak_record(blocks)
+
+
+def _repair_mixed_graph_answer(question: str, blocks: list[str], answer: str) -> str | None:
+    """If a reply uses someone's fact without their name, put the fact back on them."""
+    facts = _graph_facts(blocks)
+    if not facts:
+        return None
+    lowered = answer.lower()
+    about_self = bool(re.search(r"\b(am i|do i|did i|have i)\b", question.lower()))
+    sentences: list[str] = []
+    for subject, predicate, value in facts:
+        if subject.upper() in {"SELF", "USER"}:
+            continue
+        words = [word for word in re.findall(r"[a-z0-9]+", value.lower()) if len(word) >= 5]
+        if not words:
+            continue
+        word = max(words, key=len)
+        if not re.search(rf"\b{re.escape(word)}\b", lowered):
+            continue
+        if subject.lower() in lowered:
+            continue
+        sentence = _fact_sentence(subject, predicate, value)
+        if not sentence:
+            continue
+        if about_self:
+            sentence = f"No. {sentence}"
+        if sentence not in sentences:
+            sentences.append(sentence)
+        if len(sentences) == 2:
+            break
+    if not sentences:
+        return None
+    return " ".join(sentences)
+
+
 def _speak_record(evidence_blocks: list[str]) -> str:
     """Turn retrieved lines into a short answer without graph syntax."""
     lines: list[str] = []
@@ -1254,8 +1418,9 @@ def _speak_record(evidence_blocks: list[str]) -> str:
             fact = re.match(r"Fact:\s+(\S+)\s+(.+?)\s*=\s*(.+)", text)
             if fact:
                 subject, predicate, value = fact.groups()
-                who = "You" if subject == "SELF" else subject
-                text = f"{who}: {predicate.replace('_', ' ')} is {value}."
+                sentence = _fact_sentence(subject, predicate, value)
+                if sentence:
+                    text = sentence
         elif text.startswith("Memory:"):
             text = text[len("Memory:") :].strip()
         if text and text not in lines:
@@ -1501,9 +1666,19 @@ def _looks_like_memory_query(
     return False
 
 
+def _plain_chat(question: str) -> str:
+    """Lowercase a chat line and close the gaps people leave in a hurry."""
+    q = question.lower().replace("'", "").replace("’", "")
+    q = re.sub(r"\bushow\b", "you show", q)
+    q = re.sub(r"\b(?:didnt|dint|didn)\b", "did not", q)
+    q = re.sub(r"\bu\b", "you", q)
+    q = re.sub(r"[^a-z0-9\s]", " ", q)
+    return re.sub(r"\s+", " ", q).strip()
+
+
 def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> str | None:
     """Reply naturally to simple greetings, routine questions, and small-talk without hitting abstention."""
-    q = re.sub(r"[^a-z0-9\s]", "", question.lower()).strip()
+    q = _plain_chat(question)
     if not q:
         return None
     user = db.get(User, user_id)
@@ -1569,8 +1744,35 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
         "thats good",
         "that is good",
         "sounds good",
+        "yeah",
+        "yep",
+        "yup",
+        "yes",
+        "ya",
+        "yea",
+        "right",
+        "true",
+        "correct",
+        "exactly",
+        "sure",
+        "i know",
+        "yeah thats right",
+        "ya thats right",
+        "thats right",
+        "that is right",
+        "yeah that is right",
     }:
-        return f"Glad to help{name_part}! Let me know whenever you want to check anything else."
+        return "Okay. Ask when you want something from your notes."
+    if re.search(
+        r"\b(?:did not ask|was not asking|not what i asked|i did not mean|why did you (?:answer|say|show)|that is not what i)\b",
+        q,
+    ):
+        return "You're right. I'll wait until you ask."
+    if re.search(
+        r"\b(?:what did you (?:show|say|tell)(?: me)?|what was that|what are you (?:saying|showing|talking about))\b",
+        q,
+    ):
+        return "That was a note already in your records. I should only bring one up when you ask."
     if re.search(r"\b(?:thanks|thank\s+you|thx|ty)\b", q) and len(q.split()) <= 5:
         return "You're welcome! Let me know whenever you want to look something up."
     if re.search(r"\b(?:bye|goodbye|see\s+you|good\s+night)\b", q) and len(q.split()) <= 5:
@@ -2246,6 +2448,9 @@ def answer_question(
     on_topic = _on_topic_blocks(
         evidence_blocks, terms, matched_entities, year_walk=year_walk, target_date=target_date
     )
+    asked_people = [
+        entity for entity in matched_entities if entity.entity_type == "person" and not entity.is_self
+    ]
     if on_topic:
         evidence_blocks = on_topic
     elif _looks_like_memory_query(question, matched_entities, target_date):
@@ -2254,6 +2459,20 @@ def answer_question(
             status="not_found",
             citations=[],
         )
+    else:
+        # A remark that is not a memory question must not be answered with a nearby note.
+        evidence_blocks = []
+
+    if asked_people and target_date is None and not year_walk and evidence_blocks:
+        narrowed = _evidence_about_people(evidence_blocks, asked_people)
+        if narrowed:
+            evidence_blocks = narrowed
+
+    if _user_only_question(question, matched_entities) and evidence_blocks:
+        evidence_blocks = _keep_user_blocks(evidence_blocks)
+        personality = _personality_answer(question, evidence_blocks)
+        if personality:
+            return AskResponse(answer=personality, status="answered", citations=[])
 
     if not evidence_blocks:
         if _looks_like_memory_query(question, matched_entities, target_date):
@@ -2290,8 +2509,13 @@ def answer_question(
     )
 
     evidence_text = "\n".join(evidence_blocks)
+    repaired = _repair_mixed_graph_answer(question, evidence_blocks, answer_text)
+    if repaired:
+        answer_text = repaired
+    if _user_only_question(question, matched_entities):
+        answer_text = _ground_user_answer(answer_text, evidence_blocks)
     if answer_text.startswith("Based on your recorded memories") or _is_abstention(answer_text):
-        answer_text = _speak_record(on_topic) if on_topic else "I couldn't find a record of that in your memories."
+        answer_text = _speak_record(evidence_blocks) if evidence_blocks else "I couldn't find a record of that in your memories."
         if _is_abstention(answer_text):
             return AskResponse(
                 answer="I couldn't find a record of that in your memories.",
@@ -2299,7 +2523,7 @@ def answer_question(
                 citations=[],
             )
     elif _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text):
-        answer_text = _speak_record(on_topic or evidence_blocks)
+        answer_text = _speak_record(evidence_blocks)
     answer_text = _polish_answer(answer_text)
 
     used_source_ids = set(re.findall(r"\[([0-9a-fA-F-]{36})\]", evidence_text))

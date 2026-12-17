@@ -21,7 +21,7 @@ interface Props {
 }
 
 const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-const WHEEL_ITEM_H = 32;
+const WHEEL_ITEM_H = 28;
 const FAN_PAGES = [
   { angle: -72, rise: 8 },
   { angle: -50, rise: 26 },
@@ -269,10 +269,6 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
     day: "numeric",
   });
   const stamp = `${MONTHS_SHORT[month]} ${String(clampedDay).padStart(2, "0")} · ${year}`;
-  const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
-  const bookH = stageBox.h > 0 ? Math.max(140, Math.round(stageBox.h * 0.34)) : 168;
-  const bookW = stageBox.w > 0 ? Math.round(stageBox.w * 0.86) : 280;
-  const dialW = Math.round(bookW * 0.9);
 
   const triggerCinematicPageTurn = () => {
     clearAutoTimer();
@@ -536,15 +532,9 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   }
 
   return (
-    <View
-      style={styles.stage}
-      onLayout={(event) => {
-        const { width, height } = event.nativeEvent.layout;
-        setStageBox({ w: width, h: height });
-      }}
-    >
-      <Pressable style={[styles.journal, { width: bookW, height: bookH }]} onPress={triggerCinematicPageTurn}>
-        <View style={styles.cover}>
+    <View style={styles.stage}>
+      <View style={styles.column}>
+        <Pressable style={styles.journal} onPress={triggerCinematicPageTurn}>
           <View style={styles.spine} />
           <View style={styles.face}>
             <Text style={styles.kicker}>PERSONAL ARCHIVE</Text>
@@ -552,35 +542,34 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
             <Text style={styles.stamp} numberOfLines={1}>{stamp}</Text>
           </View>
           <View style={styles.pageEdge} />
-        </View>
-      </Pressable>
+        </Pressable>
 
-      <View style={[styles.lockerPlate, { width: dialW }]}>
-        <View style={styles.wheelsRow}>
-          <SlidingWheel
-            label="DAY"
-            items={dayItems}
-            selectedIndex={Math.max(0, clampedDay - 1)}
-            onCommit={selectDay}
-            onActiveChange={onWheelActive}
-          />
-          <SlidingWheel
-            label="MONTH"
-            items={monthItems}
-            selectedIndex={Math.min(month, monthItems.length - 1)}
-            onCommit={selectMonth}
-            onActiveChange={onWheelActive}
-          />
-          <SlidingWheel
-            label="YEAR"
-            items={yearItems}
-            selectedIndex={Math.max(0, year - 1980)}
-            onCommit={selectYear}
-            onActiveChange={onWheelActive}
-          />
+        <View style={styles.lockerPlate}>
+          <View style={styles.wheelsRow}>
+            <SlidingWheel
+              label="DAY"
+              items={dayItems}
+              selectedIndex={Math.max(0, clampedDay - 1)}
+              onCommit={selectDay}
+              onActiveChange={onWheelActive}
+            />
+            <SlidingWheel
+              label="MONTH"
+              items={monthItems}
+              selectedIndex={Math.min(month, monthItems.length - 1)}
+              onCommit={selectMonth}
+              onActiveChange={onWheelActive}
+            />
+            <SlidingWheel
+              label="YEAR"
+              items={yearItems}
+              selectedIndex={Math.max(0, year - 1980)}
+              onCommit={selectYear}
+              onActiveChange={onWheelActive}
+            />
+          </View>
         </View>
       </View>
-
     </View>
   );
 }
@@ -589,20 +578,27 @@ const styles = StyleSheet.create({
   stage: {
     flex: 1,
     alignItems: "center",
-    justifyContent: "flex-start",
-    paddingTop: 6,
+    width: "100%",
+    paddingTop: 8,
+    paddingBottom: 8,
+  },
+  column: {
+    width: "72%",
+    maxWidth: 280,
+    flex: 1,
+    alignItems: "center",
     gap: 16,
   },
-  journal: {},
-  cover: {
+  journal: {
+    width: "100%",
     flex: 1,
     flexDirection: "row",
     backgroundColor: "#1C1D1B",
-    borderRadius: 18,
+    borderRadius: 16,
     overflow: "hidden",
     shadowColor: "#14120E",
-    shadowOpacity: 0.22,
-    shadowRadius: 14,
+    shadowOpacity: 0.2,
+    shadowRadius: 12,
     shadowOffset: { width: 0, height: 8 },
   },
   spine: {
@@ -644,14 +640,18 @@ const styles = StyleSheet.create({
     color: "#C8C6BE",
   },
   lockerPlate: {
-    width: "100%",
+    width: "84%",
     ...theme.glassCard,
-    borderRadius: 18,
-    paddingVertical: 10,
-    paddingHorizontal: 10,
+    borderRadius: 14,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 2,
   },
-  wheelsRow: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
-  wheelCol: { flex: 1, alignItems: "center", gap: 6 },
+  wheelsRow: { flexDirection: "row", gap: 2 },
+  wheelCol: { flex: 1, alignItems: "center", gap: 2 },
   wheelLabel: {
     fontSize: 9,
     fontWeight: "700",
@@ -679,7 +679,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   wheelGhostText: {
-    fontSize: 15,
+    fontSize: 13,
     color: theme.colors.textMuted,
     fontVariant: ["tabular-nums"],
   },
@@ -696,7 +696,7 @@ const styles = StyleSheet.create({
     borderColor: "rgba(22, 23, 21, 0.08)",
   },
   wheelActiveText: {
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: "600",
     fontFamily: theme.fonts.serif,
     color: theme.colors.textPrimary,

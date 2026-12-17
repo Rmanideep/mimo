@@ -123,23 +123,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    getAuthSession().then(async (s) => {
-      if (s) {
-        setSession(s);
-      } else {
-        // Personal single-user mode: enter directly as local founder without login friction
-        const personalSession: AuthSession = {
-          accessToken: "offline-local-session",
-          identifier: "founder@memorypalace.local",
-          channel: "gmail",
-          userId: "00000000-0000-0000-0000-000000000001",
-          isOffline: true,
-        };
-        await saveAuthSession(personalSession);
-        setSession(personalSession);
-      }
-      setAuthLoaded(true);
-    });
+    getAuthSession()
+      .then((saved) => {
+        setSession(saved);
+      })
+      .catch(() => {
+        setSession(null);
+      })
+      .finally(() => setAuthLoaded(true));
   }, []);
 
   useEffect(() => {
@@ -297,7 +288,6 @@ export default function App() {
             experienceCounts={experienceCounts}
             memorySignatures={memorySignatures}
           />
-          <View style={styles.topBar} />
           <View style={styles.phoneNotch} />
           <View style={styles.phoneScreen}>{mainContent}</View>
         </View>
@@ -345,16 +335,7 @@ const styles = StyleSheet.create({
     shadowRadius: 30,
     shadowOffset: { width: 0, height: 14 },
   },
-  phoneScreen: { flex: 1, paddingTop: 46 },
-  topBar: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    height: 48,
-    backgroundColor: theme.colors.canvas,
-    zIndex: 30,
-  },
+  phoneScreen: { flex: 1, paddingTop: 46, zIndex: 1 },
   phoneNotch: {
     position: "absolute",
     top: 12,
