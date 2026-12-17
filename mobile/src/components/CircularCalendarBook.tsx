@@ -540,17 +540,25 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
       showsVerticalScrollIndicator={false}
       scrollEnabled={!wheelActive}
     >
-      <Pressable style={styles.hardcoverWrap} onPress={triggerCinematicPageTurn}>
-        <View style={styles.hardcoverPagesEdge} />
-        <View style={styles.hardcoverBody}>
-          <View style={styles.hardcoverSpine} />
-          <View style={styles.hardcoverFace}>
-            <Text style={styles.coverMicro}>PERSONAL ARCHIVE</Text>
-            <Text style={styles.coverTitle}>Memory Book</Text>
-            <View style={styles.coverDateBadge}>
-              <Text style={[styles.coverDateText, styles.coverDateCompact]} numberOfLines={1}>{stamp}</Text>
-            </View>
+      <Pressable style={styles.journal} onPress={triggerCinematicPageTurn}>
+        <View style={styles.journalPages}>
+          <View style={styles.journalPageLine} />
+          <View style={styles.journalPageLine} />
+          <View style={styles.journalPageLine} />
+        </View>
+        <View style={styles.journalCover}>
+          <View style={styles.journalSpine}>
+            <View style={styles.spineBand} />
+            <View style={styles.spineBand} />
           </View>
+          <View style={styles.journalFace}>
+            <Text style={styles.coverMicro}>PERSONAL ARCHIVE</Text>
+            <View style={styles.coverRule} />
+            <Text style={styles.coverTitle}>Memory Book</Text>
+            <View style={styles.coverRule} />
+            <Text style={styles.coverStamp} numberOfLines={1}>{stamp}</Text>
+          </View>
+          <View style={styles.journalBand} />
         </View>
       </Pressable>
 
@@ -589,56 +597,91 @@ const styles = StyleSheet.create({
   wrapper: {
     alignItems: "center",
     paddingHorizontal: theme.spacing.lg,
-    paddingBottom: 18,
-    gap: 12,
+    paddingBottom: 8,
+    gap: 10,
   },
-  hardcoverWrap: {
-    width: 180,
-    height: 136,
+  journal: {
+    width: 188,
+    height: 124,
     position: "relative",
   },
-  hardcoverPagesEdge: {
+  journalPages: {
     position: "absolute",
-    top: 8,
-    right: -6,
-    bottom: 8,
-    width: 14,
-    backgroundColor: "#EAE4D5",
-    borderTopRightRadius: 10,
-    borderBottomRightRadius: 10,
+    top: 0,
+    bottom: 0,
+    left: 10,
+    right: 0,
+    backgroundColor: "#F3EEE3",
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: "#D2C9B5",
-  },
-  hardcoverBody: {
-    flex: 1,
+    borderColor: "#E4D8C4",
     flexDirection: "row",
-    backgroundColor: "#1D1E1C",
-    borderRadius: 16,
+    justifyContent: "flex-end",
+    alignItems: "stretch",
+    gap: 2,
+    paddingRight: 3,
+    paddingVertical: 16,
+  },
+  journalPageLine: {
+    width: 1,
+    backgroundColor: "rgba(92, 74, 52, 0.35)",
+  },
+  journalCover: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 8,
+    bottom: 0,
+    flexDirection: "row",
+    backgroundColor: "#2C261F",
+    borderRadius: 10,
     overflow: "hidden",
     shadowColor: "#14120E",
     shadowOpacity: 0.22,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 12 },
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 10 },
   },
-  hardcoverSpine: {
+  journalSpine: {
     width: 16,
-    backgroundColor: "#2C2E2B",
+    backgroundColor: "#1C1814",
     borderRightWidth: 1,
-    borderRightColor: "#121311",
-  },
-  hardcoverFace: {
-    flex: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    borderRightColor: "#3A332B",
     alignItems: "center",
-    justifyContent: "space-between",
+    justifyContent: "space-evenly",
+    paddingVertical: 22,
+  },
+  spineBand: {
+    width: 8,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: "#4A4036",
+  },
+  journalFace: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+    paddingLeft: 8,
+    paddingRight: 26,
+  },
+  journalBand: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    right: 16,
+    width: 8,
+    backgroundColor: "#6B4636",
   },
   coverMicro: {
     fontSize: 9,
     fontWeight: "700",
-    letterSpacing: 1.8,
-    color: "#8E918A",
-    marginTop: 6,
+    letterSpacing: 1.6,
+    color: "#A39888",
+  },
+  coverRule: {
+    width: 64,
+    height: 1,
+    backgroundColor: "rgba(244, 241, 234, 0.42)",
   },
   coverTitle: {
     fontSize: 18,
@@ -648,21 +691,17 @@ const styles = StyleSheet.create({
     color: "#F4F1EA",
     textAlign: "center",
   },
-  coverDateBadge: {
-    backgroundColor: "rgba(255,255,255,0.08)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.16)",
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: theme.radius.pill,
+  coverStamp: {
+    fontSize: 10,
+    fontWeight: "700",
+    letterSpacing: 1.1,
+    color: "#C9C0B2",
   },
-  coverDateText: { fontSize: 12, fontWeight: "600", color: "#E6E2D8", letterSpacing: 0.6 },
-  coverDateCompact: { fontSize: 11, letterSpacing: 0 },
   lockerPlate: {
     width: "100%",
     ...theme.glassCard,
     borderRadius: 24,
-    paddingVertical: 12,
+    paddingVertical: 8,
     paddingHorizontal: 12,
   },
   wheelsRow: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
