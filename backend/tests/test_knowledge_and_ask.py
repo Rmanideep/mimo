@@ -1034,6 +1034,18 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
     assert who["answer"] == "Jack Reacher is a movie you were watching. There's no person by that name."
     assert "show" not in who["answer"].lower()
 
+    with patch(
+        "app.services.retrieval.synthesize_grounded_answer",
+        return_value="I couldn't find a record of that in your memories.",
+    ):
+        starred = client.post(
+            "/api/v1/ask",
+            json={"question": "who starred in chor nikkal ke baga movie?"},
+        ).json()
+    assert "Yami Gautram Dal" in starred["answer"]
+    assert "Vicky Kaushal's brother" in starred["answer"]
+    assert "no movie recorded" not in starred["answer"].lower()
+
 
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):
     m1 = client.post(

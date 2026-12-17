@@ -2528,6 +2528,65 @@ def _answer_from_keyword_links(
         phrased = _phrase_from_links(question, pack, names, history)
         return AskResponse(answer=phrased or fallback, status="answered", citations=citations)
 
+    movies = db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.entity_type == "movie",
+            Entity.merged_into_id.is_(None),
+        )
+    ).all()
+    named_movies: list[Entity] = []
+    for work in movies:
+        title_words = [word for word in re.findall(r"[a-z']+", work.canonical_name.lower()) if len(word) >= 3]
+        if not title_words:
+            continue
+        hits = sum(1 for word in terms if any(_words_align(word, title) for title in title_words))
+        if hits >= min(2, len(title_words)):
+            named_movies.append(work)
+    if named_movies:
+        parts: list[str] = []
+        citations: list[EvidenceCitation] = []
+        required: list[str] = []
+        pack: list[str] = []
+        for work in named_movies:
+            cast_facts = db.scalars(
+                select(Fact).where(
+                    Fact.user_id == user_id,
+                    Fact.subject_entity_id == work.id,
+                    Fact.predicate == "starring",
+                    Fact.valid_until.is_(None),
+                    Fact.epistemic_status.in_(("stated", "extracted")),
+                )
+            ).all()
+            cast_names = [fact.object_value.strip() for fact in cast_facts if (fact.object_value or "").strip()]
+            if not cast_names:
+                continue
+            source = db.get(Source, cast_facts[0].source_id)
+            if source is not None and source.deleted_at is None:
+                citations.append(_citation_for(source))
+                pack.append(
+                    f"[{source.id}] {work.canonical_name} stars {_join_names(cast_names)}. {_memory_meta(source)}."
+                )
+            parts.append(f"{work.canonical_name} stars {_join_names(cast_names)}")
+            required.extend([work.canonical_name, *cast_names])
+        if parts:
+            fallback = ". ".join(parts) + "."
+            chat = _compressed_chat(history)
+            chat_line = ""
+            if chat:
+                chat_line = "Chat: " + " | ".join(
+                    f"{'User' if turn['role'] == 'user' else 'Mimo'}: {turn['text']}" for turn in chat
+                )
+            pack = [line for line in [chat_line, f"Question: {question}", *pack] if line]
+            phrased = _phrase_from_links(question, pack, required, history)
+            return AskResponse(answer=phrased or fallback, status="answered", citations=citations)
+        if len(named_movies) == 1:
+            return AskResponse(
+                answer=f"There's no cast recorded for {named_movies[0].canonical_name}.",
+                status="not_found",
+                citations=[],
+            )
+
     credits = db.scalars(
         select(Fact).where(
             Fact.user_id == user_id,
@@ -2540,7 +2599,10 @@ def _answer_from_keyword_links(
     asked = [
         word
         for word in terms
-        if word not in {"movie", "movies", "film", "films", "watch", "watched", "watching", "starring"}
+        if word not in {
+            "movie", "movies", "film", "films", "watch", "watched", "watching",
+            "starring", "starred", "stars", "star",
+        }
     ]
     best_credit: tuple[int, Fact, Entity, Source] | None = None
     for credit in credits:
