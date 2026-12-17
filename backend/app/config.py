@@ -32,4 +32,21 @@ class Settings(BaseSettings):
     auth_secret: str = "memory-palace-local-dev-secret"
 
 
+def _dotenv_value(name: str) -> str:
+    """Read one value from backend/.env. A shell variable must not replace it."""
+    path = Path(__file__).resolve().parent.parent / ".env"
+    if not path.exists():
+        return ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        if key.strip() == name:
+            return value.strip().strip('"').strip("'")
+    return ""
+
+
 settings = Settings()
+# The Gemini key lives only in backend/.env.
+settings.gemini_api_key = _dotenv_value("GEMINI_API_KEY")
