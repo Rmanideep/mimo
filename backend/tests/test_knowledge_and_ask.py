@@ -1936,5 +1936,25 @@ def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
         assert got["citations"][0]["source_id"] == dog["id"]
         spoken = spoken + [
             {"role": "user", "text": question},
-            {"role": "mimo", "text": got["answer"]},
+            {
+                "role": "mimo",
+                "text": got["answer"],
+                "source_ids": [item["source_id"] for item in got["citations"][:3]],
+            },
         ]
+
+    # The reply text no longer has to contain "dog". The source id is enough.
+    by_id = client.post(
+        "/api/v1/ask",
+        json={
+            "question": "time",
+            "history": [
+                {"role": "user", "text": "and the clock?"},
+                {"role": "mimo", "text": "Noted.", "source_ids": [dog["id"]]},
+            ],
+        },
+    ).json()
+    assert "December 17, 2026" in by_id["answer"]
+    assert by_id["citations"][0]["source_id"] == dog["id"]
+    assert "GATE" not in by_id["answer"]
+    assert "7 in the morning" not in by_id["answer"]

@@ -1822,6 +1822,49 @@ def _asks_when_recorded(question: str) -> bool:
     )
 
 
+def _cited_source_ids(history: list[ChatTurn] | None) -> list[str]:
+    """Source ids the last answer already used. A follow-up keeps those notes."""
+    if not history:
+        return []
+    for turn in reversed(history):
+        if turn.role in {"mimo", "assistant"} and turn.source_ids:
+            return [source_id for source_id in turn.source_ids if source_id][:3]
+    return []
+
+
+def _owned_sources(db: Session, user_id: str, source_ids: list[str]) -> list[Source]:
+    owned: list[Source] = []
+    for source_id in source_ids:
+        source = db.get(Source, source_id)
+        if source is None or source.user_id != user_id or source.deleted_at is not None:
+            continue
+        owned.append(source)
+    return owned
+
+
+def _topic_words(question: str) -> list[str]:
+    """Words that name a note. 'Name' and 'time' ask for an attribute, they do not name one."""
+    attributes = {"name", "names", "birthday", "age", "job", "where", "when"}
+    return [word for word in _subject_words(_plain_chat(question)) if word not in attributes]
+
+
+def _lock_to_cited(question: str, sources: list[Source]) -> bool:
+    if not sources:
+        return False
+    if not (
+        _asks_when_recorded(question)
+        or _has_pronoun_reference(question)
+        or _asks_for_a_name(question)
+        or _is_followup_detail_query(question)
+    ):
+        return False
+    words = _topic_words(question)
+    if not words:
+        return True
+    blob = " ".join((source.raw_text or source.transcript_text or "") for source in sources).lower()
+    return all(re.search(rf"\b{re.escape(word)}\b", blob) for word in words)
+
+
 def _history_focus_words(history: list[ChatTurn] | None) -> list[str]:
     if not history:
         return []
@@ -1861,10 +1904,14 @@ def _when_recorded_answer(
     """Read the saved timestamp of the memory just discussed. Do not search the word 'time'."""
     if not _asks_when_recorded(question):
         return None
-    # A named topic in the question wins. Filler and typos fall back to the note just discussed.
-    source = _source_for_focus(db, user_id, _subject_words(_plain_chat(question)))
-    if source is None:
-        source = _source_for_focus(db, user_id, _history_focus_words(history))
+    # The note the last answer cited wins, unless this question names a different one.
+    cited = _owned_sources(db, user_id, _cited_source_ids(history))
+    if _lock_to_cited(question, cited):
+        source = cited[0]
+    else:
+        source = _source_for_focus(db, user_id, _topic_words(question))
+        if source is None:
+            source = _source_for_focus(db, user_id, _history_focus_words(history))
     if source is None or source.recorded_at is None:
         if history:
             return AskResponse(
@@ -2709,6 +2756,13 @@ def answer_question(
     if subject_words and (has_pronoun or asks_name or is_followup):
         evidence_blocks = [
             block for block in evidence_blocks if _text_term_hits(block, subject_words) > 0
+        ]
+
+    cited_sources = _owned_sources(db, user_id, _cited_source_ids(history))
+    if _lock_to_cited(question, cited_sources):
+        cited_ids = {source.id for source in cited_sources}
+        evidence_blocks = [
+            block for block in evidence_blocks if any(source_id in block for source_id in cited_ids)
         ]
 
     if asked_people and target_date is None and not year_walk and evidence_blocks:

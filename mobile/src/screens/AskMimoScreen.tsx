@@ -33,6 +33,14 @@ interface Props {
   onOpenSourceId: (sourceId: string) => void;
 }
 
+function recentHistory(messages: ChatMessage[]) {
+  return messages.slice(-6).map((message) => ({
+    role: message.role,
+    text: message.text,
+    source_ids: (message.response?.citations ?? []).slice(0, 3).map((citation) => citation.source_id),
+  }));
+}
+
 function wantsTheRecord(question?: string): boolean {
   return /\b(when|what day|which day|what date|show me|the notes)\b/i.test(question || "");
 }
@@ -119,10 +127,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
     setLoading(true);
     try {
       const serverUrl = await getServerUrl();
-      const recentHistory = messages
-        .slice(-6)
-        .map((m) => ({ role: m.role, text: m.text }));
-      const res = await askMimoText(serverUrl, trimmed, clarifyEntityId, recentHistory);
+      const res = await askMimoText(serverUrl, trimmed, clarifyEntityId, recentHistory(messages));
       setMessages((prev) => [
         ...prev,
         {
@@ -150,10 +155,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
         setRecording(null);
         if (!uri) return;
         const serverUrl = await getServerUrl();
-        const recentHistory = messages
-          .slice(-6)
-          .map((m) => ({ role: m.role, text: m.text }));
-        const res = await askMimoVoice(serverUrl, uri, recentHistory);
+        const res = await askMimoVoice(serverUrl, uri, recentHistory(messages));
         const spoken = res.transcribed_question || "Hey Mimo (voice)";
         setMessages((prev) => [
           ...prev,

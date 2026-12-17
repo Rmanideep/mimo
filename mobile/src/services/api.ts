@@ -257,7 +257,7 @@ export async function askMimoText(
   serverUrl: string,
   question: string,
   clarifyEntityId?: string,
-  history: { role: string; text: string }[] = []
+  history: { role: string; text: string; source_ids?: string[] }[] = []
 ): Promise<AskResponse> {
   const res = await fetch(`${serverUrl}/api/v1/ask`, {
     method: "POST",
@@ -275,7 +275,7 @@ export async function askMimoText(
 export async function askMimoVoice(
   serverUrl: string,
   audioUri: string,
-  history?: Array<{ role: "user" | "mimo"; text: string }>
+  history?: Array<{ role: "user" | "mimo"; text: string; source_ids?: string[] }>
 ): Promise<AskResponse> {
   const formData = new FormData();
   if (Platform.OS === "web") {
