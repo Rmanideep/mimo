@@ -1064,6 +1064,20 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
     assert "no movie recorded" not in starred["answer"].lower()
 
 
+def test_extraction_copy_fixes_ordinary_spelling_and_keeps_names():
+    from app.services.note_tidy import tidy_for_extraction
+
+    tidied = tidy_for_extraction(
+        "I recieve a note. Kasak Gohil is in Sulur. We went to the dock for a rabbi's booster.",
+        ["Kasak Gohil", "Sulur"],
+    )
+    assert "receive" in tidied
+    assert "Kasak Gohil" in tidied
+    assert "Sulur" in tidied
+    assert "dock" in tidied
+    assert "rabbi's" in tidied
+
+
 def test_called_as_does_not_invent_a_nickname(client: TestClient):
     from app.services.learning import parse_statements
 

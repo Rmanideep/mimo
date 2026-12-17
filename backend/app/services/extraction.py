@@ -786,7 +786,16 @@ def extract_source_knowledge(
     Returns True if extraction succeeded, False if skipped/failed.
     """
     text = (source.raw_text or source.transcript_text or "").strip()
-    record_text = (grounding_text if grounding_text is not None else text).strip()
+    from app.services.note_tidy import tidy_for_extraction
+
+    protected = [
+        entity.canonical_name
+        for entity in db.scalars(
+            select(Entity).where(Entity.user_id == source.user_id, Entity.merged_into_id.is_(None))
+        ).all()
+    ]
+    tidied = tidy_for_extraction(text, protected)
+    record_text = (grounding_text if grounding_text is not None else tidied).strip()
     if not text and override_payload is None:
         return False
 
@@ -803,7 +812,7 @@ def extract_source_knowledge(
         try:
             payload = call_accepting(
                 extract_structured_memory,
-                text,
+                tidied,
                 source.recorded_at.isoformat(),
                 recent_context=recent_context,
                 provider=prefs.get("llm_provider") or None,
