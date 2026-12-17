@@ -239,24 +239,15 @@ def extract_structured_memory(
     provider: str | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Extract structured memory units with Gemini only. A local model is not a fallback."""
-    context_block = f"Recent Context:\n{recent_context.strip()}\n\n" if recent_context and recent_context.strip() else ""
-    user_prompt = f"Recorded at: {recorded_at_iso}\n\n{context_block}Memory text:\n{text}"
-    if not (settings.gemini_api_key or "").strip():
-        raise LLMUnavailableError("Gemini extraction requires GEMINI_API_KEY")
-    try:
-        content = _gemini_chat(
-            _EXTRACTION_SYSTEM_PROMPT,
-            user_prompt,
-            json_mode=True,
-            temperature=0.1,
-            timeout=90.0,
-            model=settings.gemini_model,
-            allow_substitute=True,
-        )
-        return _parse_json_lenient(content)
-    except Exception as exc:
-        raise LLMUnavailableError(f"Gemini extraction failed: {exc}") from exc
+    """Extract structured memory units with the LangGraph extraction pipeline.
+
+    Gemini is the only model. A local model is not a fallback. provider and model
+    are accepted so older callers keep working; extraction always walks the free-tier list.
+    """
+    del provider, model
+    from app.services.brain import run_extraction
+
+    return run_extraction(text, recorded_at_iso, recent_context)
 
 
 def extract_memory_from_photo(
@@ -284,7 +275,7 @@ def extract_memory_from_photo(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
                 headers={"x-goog-api-key": settings.gemini_api_key.strip()},
                 json={
-                    "systemInstruction": {"parts": [{"text": _EXTRACTION_SYSTEM_PROMPT}]},
+                    "systemInstruction": {"parts": [{"text": _extraction_prompt()}]},
                     "contents": [
                         {
                             "role": "user",
@@ -368,6 +359,12 @@ def _format_history_block(history: list[dict[str, str]] | None) -> str:
     return ("Recent Conversation:\n" + "\n".join(lines) + "\n\n") if lines else ""
 
 
+def _extraction_prompt() -> str:
+    from app.services.brain import EXTRACTION_PROMPT
+
+    return str(EXTRACTION_PROMPT.format_messages(recorded_at="", context_block="", claims="", text="")[0].content)
+
+
 def synthesize_grounded_answer(
     question: str,
     evidence_blocks: list[str],
@@ -375,64 +372,10 @@ def synthesize_grounded_answer(
     provider: str | None = None,
     model: str | None = None,
 ) -> str:
-    """Synthesize a natural-language answer strictly from retrieved evidence blocks."""
-    joined_evidence = "\n\n".join(evidence_blocks)
-    history_block = _format_history_block(history)
-    system_prompt = (
-        "You are Mimo, the user's personal memory assistant. "
-        "CRITICAL PERSPECTIVE RULE: In the evidence, 'SELF', 'I', and 'my' refer to the USER, NOT to you (Mimo). "
-        "Always address the user as 'you' / 'your' (e.g., 'You met Rahul', 'Your friend Manindra'). "
-        "NEVER say 'I met...' or 'my friend...' when referring to the user's memories. "
-        "Use Recent Conversation to resolve pronouns ('he', 'she', 'him', 'her', 'they') and follow-up clarifications (e.g. if the user previously asked 'what does he do?' and now replies with a name). "
-        "CONCISENESS & RELEVANCE RULE: Answer only what was asked. Do not retell the recording. "
-        "Do not mention food, greetings, mood, or other events that share a note unless the question asks about them. "
-        "(1) 'Who is X?' is one sentence: the name and the relationship or role. Do not add job, hometown, shop, or mood. "
-        "(2) A specific question (birthday, where, what they fly) is one sentence and nothing else. "
-        "(3) 'Tell me about him/her' or 'what is she like?' uses only the facts about that person, in two sentences. "
-        "Never include raw source IDs, UUIDs, brackets, markdown, or technical metadata. "
-        "Write one or two plain sentences. Do not ask if they want more, and do not say 'let me know'. "
-        "If the user asks a specific detail about a known person (like their job/occupation) and that specific detail is not in the evidence, state clearly that it wasn't recorded without dumping unrelated trivia. "
-        "If the user asks broadly about themselves (e.g. 'tell me about myself'), give a concise 2-3 sentence personality and profile summary (their character, core interests, and goals) rather than listing every individual task, chore, or transient event. "
-        "If the evidence does not answer the question, simply say you couldn't find a record of it. "
-        "Never add a personality, a value, or a feeling that is not written in the evidence. "
-        "A fact stays with the subject named on that line. Do not give one person's job, place, or relationship to someone else, or to the user. "
-        "Never invent a person, place, date, or event that is not in the evidence. "
-        "Never merge two separate memories into one event. "
-        "Never turn a plan, a joke, a wish, or an intention into something that already happened. "
-        "Words like 'maybe', 'one day', or 'I want to' are not a current fact. "
-        "'I might one day sing for my girlfriend' does not mean the user has a girlfriend now. "
-        "If a year corridor says more memories exist than the lines you were shown, say how many were filed and do not fill the gaps."
-    )
-    user_prompt = f"{history_block}Question: {question}\n\nRetrieved Evidence:\n{joined_evidence}"
-    chosen = (provider or settings.llm_provider or "auto").strip().lower()
-    if _use_gemini(chosen):
-        try:
-            text = _gemini_chat(
-                system_prompt,
-                user_prompt,
-                temperature=0.1,
-                timeout=45.0,
-                model=model if chosen == "gemini" else None,
-            )
-            if text:
-                return text
-        except Exception:
-            if chosen == "gemini":
-                return "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
-    try:
-        text = _ollama_chat(
-            model=(model or settings.ollama_model) if chosen == "ollama" else settings.ollama_model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=0.1,
-            timeout=180.0,
-        )
-        if text:
-            return text
-        return "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
-    except Exception:
-        # Deterministic grounded fallback when LLM is offline
-        return "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
+    """Phrase an answer from graph evidence with the LangGraph answer pipeline."""
+    from app.services.brain import run_answer
+
+    return run_answer(question, evidence_blocks, history, provider, model)
 
 
 def reply_conversational(

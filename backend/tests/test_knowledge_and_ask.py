@@ -812,7 +812,7 @@ def test_gemini_provider_routing():
         patch("app.services.llm.httpx.post", side_effect=fake_post),
     ):
         extracted = llm.extract_structured_memory("Met Hemanth", "2026-12-16T12:00:00Z")
-        assert extracted == {"memory_units": []}
+        assert "Hemanth" in str(extracted)
         ans = llm.synthesize_grounded_answer("Who?", ["Hemanth is your friend"])
         assert ans == "Gemini grounded reply"
 
