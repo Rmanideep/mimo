@@ -573,47 +573,6 @@ function AnimatedPersonCard({
   );
 }
 
-function classifyPossession(item: string, note: string): {
-  icon: string;
-  category: string;
-  bg: string;
-  border: string;
-} {
-  const low = item.toLowerCase();
-  const nLow = (note || "").toLowerCase();
-  if (nLow.includes("lent")) {
-    return { icon: "🤝", category: "Lent", bg: "#FDF6EC", border: "#EAD7B7" };
-  }
-  if (/\b(bike|motorcycle|scooter|car|royal enfield|helmet|vehicle)\b/.test(low)) {
-    return { icon: "🏍️", category: "Ride", bg: "#FAF3EB", border: "#E8D5C0" };
-  }
-  if (nLow === "book" || /\b(book|novel|hurt me|never lie|atomic habits|psychology of money)\b/.test(low)) {
-    return { icon: "📚", category: "Book", bg: "#F2F7F4", border: "#D5E5DB" };
-  }
-  if (/\b(mouse)\b/.test(low)) {
-    return { icon: "🖱️", category: "Accessory", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(keyboard)\b/.test(low)) {
-    return { icon: "⌨️", category: "Accessory", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(watch|watches|smartwatch)\b/.test(low)) {
-    return { icon: "⌚", category: "Wearable", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(earphones|airpods|headphones|earbuds|speaker|audio)\b/.test(low)) {
-    return { icon: "🎧", category: "Audio", bg: "#F4F2FA", border: "#DDD6EC" };
-  }
-  if (/\b(ipad|tablet|iphone|nokia|mobile|phone|smartphone)\b/.test(low)) {
-    return { icon: "📱", category: "Device", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(camera|gopro|dslr)\b/.test(low)) {
-    return { icon: "📷", category: "Gear", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  if (/\b(macbook|laptop|desktop|pc|monitor|charger|portronics|tonics|gadget)\b/.test(low)) {
-    return { icon: "💻", category: "Tech", bg: "#F1F5F8", border: "#D3DFE8" };
-  }
-  return { icon: "✨", category: "Item", bg: "#F7F6F2", border: theme.colors.border };
-}
-
 export function PeopleScreen({ userName, userGender }: { userName?: string; userGender?: string | null }) {
   const [people, setPeople] = useState<EntityItem[]>([]);
   const [detailsMap, setDetailsMap] = useState<Record<string, EntityDetail>>({});
@@ -888,8 +847,29 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
     const family = selfProfile.family ?? [];
     const portrait = selfProfile.portrait ?? [];
     const youColor = family.length > 0 ? "#8C4A3A" : "#2F5E4E";
+    const ownedGroups = new Map<string, string[]>();
+    const ownOrder = ["Ride", "Desk", "Phone", "Books", "Other"];
+    for (const possession of selfProfile.possessions) {
+      const low = possession.item.toLowerCase();
+      const group = /\b(bike|enfield|motorcycle|scooter)\b/.test(low)
+        ? "Ride"
+        : /\b(book|never lie|hurt me)\b/.test(low)
+          ? "Books"
+          : /\b(nokia|phone|mobile)\b/.test(low)
+            ? "Phone"
+            : /\b(macbook|ipad|mouse|earphones|earphone|headphones|headphone|laptop)\b/.test(low)
+              ? "Desk"
+              : "Other";
+      const current = ownedGroups.get(group) ?? [];
+      current.push(possession.item);
+      ownedGroups.set(group, current);
+    }
+    const ownedSections = ownOrder
+      .filter((group) => ownedGroups.has(group))
+      .map((group) => ({ group, items: ownedGroups.get(group) ?? [] }));
+
     return (
-      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      <ScrollView style={styles.container} contentContainerStyle={[styles.content, styles.youContent]}>
         <Pressable onPress={() => setViewingSelf(false)}>
           <Text style={styles.backText}>← All People</Text>
         </Pressable>
@@ -897,11 +877,11 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
         <View style={styles.profileHeader}>
           <View
             style={[
-              styles.profileAvatarFallback,
-              { backgroundColor: "#F8F1EC", borderWidth: 1.5, borderColor: youColor },
+              styles.youMonogram,
+              { backgroundColor: "#F8F1EC", borderColor: youColor },
             ]}
           >
-            <Text style={[styles.profileInitial, { color: youColor }]}>
+            <Text style={[styles.youMonogramLetter, { color: youColor }]}>
               {(userName || "Y").slice(0, 1).toUpperCase()}
             </Text>
           </View>
@@ -916,9 +896,9 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
         {family.length > 0 ? (
           <ProfileSection title="Family" tone="family">
             {family.map((person) => (
-              <View key={`${person.role}-${person.name}`} style={styles.dossierRow}>
-                <Text style={styles.dossierLabel}>{person.role}</Text>
-                <Text style={styles.dossierValue}>{person.name}</Text>
+              <View key={`${person.role}-${person.name}`} style={styles.youMoment}>
+                <Text style={[styles.youMomentLabel, { color: "#8C4A3A" }]}>{person.role}</Text>
+                <Text style={styles.youMomentValue}>{person.name}</Text>
               </View>
             ))}
           </ProfileSection>
@@ -926,41 +906,33 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
         {portrait.length > 0 ? (
           <ProfileSection title="Right now">
             {portrait.map((line) => (
-              <View key={`${line.label}-${line.value}`} style={styles.dossierRow}>
-                <Text style={styles.dossierLabel}>{line.label}</Text>
-                <Text style={styles.dossierValue}>{line.value}</Text>
+              <View key={`${line.label}-${line.value}`} style={styles.youMoment}>
+                <Text style={styles.youMomentLabel}>{line.label}</Text>
+                <Text style={styles.youMomentValue}>{line.value.replace(", and", " and")}</Text>
               </View>
             ))}
           </ProfileSection>
         ) : null}
 
-        <View style={{ flexDirection: "row", gap: 10 }}>
-          <View style={[styles.card, { flex: 1, backgroundColor: "#F2F7F4", borderColor: "#D8E5DD" }]}>
+        <View style={styles.youPair}>
+          <View style={[styles.card, styles.youPairCard, styles.youLikes]}>
             <Text style={[styles.sectionLabel, { color: theme.colors.accentSage }]}>Likes</Text>
             {selfProfile.likes.length === 0 ? (
-              <Text style={styles.legendText}>Nothing yet</Text>
+              <Text style={styles.youQuiet}>Nothing yet</Text>
             ) : (
-              <View style={styles.pillWrap}>
-                {selfProfile.likes.map((like) => (
-                  <View key={like} style={[styles.traitPill, { backgroundColor: "#FFFFFF", borderColor: "#D8E5DD" }]}>
-                    <Text style={styles.traitPillText}>{like}</Text>
-                  </View>
-                ))}
-              </View>
+              selfProfile.likes.map((like) => (
+                <Text key={like} style={styles.youTaste}>{like}</Text>
+              ))
             )}
           </View>
-          <View style={[styles.card, { flex: 1, backgroundColor: "#FAF2F2", borderColor: "#ECD9D9" }]}>
+          <View style={[styles.card, styles.youPairCard, styles.youDislikes]}>
             <Text style={[styles.sectionLabel, { color: theme.colors.danger }]}>Dislikes</Text>
             {selfProfile.dislikes.length === 0 ? (
-              <Text style={styles.legendText}>Nothing yet</Text>
+              <Text style={styles.youQuiet}>Nothing yet</Text>
             ) : (
-              <View style={styles.pillWrap}>
-                {selfProfile.dislikes.map((dislike) => (
-                  <View key={dislike} style={[styles.traitPill, { backgroundColor: "#FFFFFF", borderColor: "#ECD9D9" }]}>
-                    <Text style={styles.traitPillText}>{dislike}</Text>
-                  </View>
-                ))}
-              </View>
+              selfProfile.dislikes.map((dislike) => (
+                <Text key={dislike} style={styles.youTaste}>{dislike}</Text>
+              ))
             )}
           </View>
         </View>
@@ -970,28 +942,14 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
           {selfProfile.possessions.length === 0 ? (
             <Text style={styles.legendText}>Books, tech, rides, and gear you own appear here.</Text>
           ) : (
-            <View style={styles.possessionGrid}>
-              {selfProfile.possessions.map((p, idx) => {
-                const meta = classifyPossession(p.item, p.note);
-                return (
-                  <View
-                    key={`${p.item}-${idx}`}
-                    style={[
-                      styles.possessionChip,
-                      { backgroundColor: meta.bg, borderColor: meta.border },
-                    ]}
-                  >
-                    <Text style={styles.possessionIcon}>{meta.icon}</Text>
-                    <View style={{ flex: 1, gap: 2 }}>
-                      <Text style={styles.possessionTitle} numberOfLines={3}>
-                        {p.item}
-                      </Text>
-                      <Text style={styles.factChipLabel}>{meta.category}</Text>
-                    </View>
-                  </View>
-                );
-              })}
-            </View>
+            ownedSections.map(({ group, items }) => (
+              <View key={group} style={styles.youMoment}>
+                <Text style={styles.youMomentLabel}>{group}</Text>
+                {items.map((item) => (
+                  <Text key={item} style={styles.youMomentValue}>{item}</Text>
+                ))}
+              </View>
+            ))
           )}
         </View>
 
@@ -1479,7 +1437,42 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "rgba(182, 224, 204, 0.34)",
   },
-  youMeta: { fontSize: 13, color: "rgba(255,255,255,0.72)" },
+  youMeta: { fontSize: 13, color: "rgba(255,255,255,0.9)" },
+  youContent: { paddingBottom: 128 },
+  youMonogram: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    borderWidth: 1.5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  youMonogramLetter: { fontSize: 30, fontWeight: "700", fontFamily: theme.fonts.serif },
+  youMoment: { gap: 2 },
+  youMomentLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.8,
+    textTransform: "uppercase",
+    color: theme.colors.textMuted,
+  },
+  youMomentValue: {
+    fontSize: 17,
+    lineHeight: 24,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
+  youPair: { flexDirection: "row", gap: 10, alignItems: "flex-start" },
+  youPairCard: { flex: 1 },
+  youLikes: { backgroundColor: "#F2F7F4", borderColor: "#D8E5DD" },
+  youDislikes: { backgroundColor: "#FAF2F2", borderColor: "#ECD9D9" },
+  youTaste: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
+  youQuiet: { fontSize: 15, lineHeight: 22, fontFamily: theme.fonts.serif, color: theme.colors.textMuted },
   avatarImg: { width: 52, height: 52, borderRadius: 26 },
   avatarFallback: {
     width: 52,
