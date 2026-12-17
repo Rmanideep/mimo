@@ -957,6 +957,31 @@ def test_the_graph_is_the_vault_for_add_edit_and_delete(client: TestClient, monk
     ]
 
 
+def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
+    """A film is a movie. The count names every one, including a note that never says 'movie'."""
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "movie-jack",
+            "raw_text": "And I'm also watching, maybe re-watching a movie called Jack Reacher.",
+            "recorded_at": "2026-12-16T18:53:52Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "movie-chor",
+            "raw_text": "I am right now watching a two-part film which is called as Chor Nikkal Ke Baga on Netflix.",
+            "recorded_at": "2026-12-17T08:35:33Z",
+        },
+    )
+    asked = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"})
+    assert asked.status_code == 200
+    answer = asked.json()["answer"]
+    assert answer == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+    assert len(asked.json()["citations"]) == 2
+
+
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):
     m1 = client.post(
         "/api/v1/memories/text",

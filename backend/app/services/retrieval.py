@@ -57,7 +57,7 @@ _STOPWORDS = {
     "say", "said", "dint", "didnt", "dont", "pls", "please",
     "currently", "now", "today", "latest", "right", "used", "before",
     "explain", "detail", "details", "everything", "thing", "things", "stuff",
-    "am", "asking", "whats", "it", "its",
+    "am", "asking", "whats", "it", "its", "many",
     "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs",
     "memory", "memories", "record", "recorded", "recording", "happen", "happened",
     "happening", "check", "meant", "exact", "time", "date", "clock",
@@ -1707,9 +1707,14 @@ _WORD_ENDINGS = frozenset({
 })
 
 
+_MEDIA_WORDS = frozenset({"movie", "movies", "film", "films"})
+
+
 def _words_align(term: str, word: str) -> bool:
     """True when two words are the same word, a one-letter slip, or a close long name."""
     if word == term:
+        return True
+    if term in _MEDIA_WORDS and word in _MEDIA_WORDS:
         return True
     if len(term) >= 6 and len(word) >= 6 and SequenceMatcher(None, term, word).ratio() >= 0.84:
         return True
@@ -2312,6 +2317,93 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
     return None
 
 
+_TITLE_AFTER = re.compile(
+    r"\b(?:movie|film)s?\b(?:\s+[a-z0-9'-]+){0,6}\s+(?:called|named)(?:\s+as)?\s+"
+    r"(.+?)(?=\s+on\s+[a-z]|\s+which\s+is|\s+starring|\s+because|[.!?,]|$)",
+    re.IGNORECASE,
+)
+
+
+def _clean_title(raw: str) -> str:
+    title = re.sub(r"\s+", " ", raw).strip(" .,-")
+    title = re.sub(r"^(?:a|an|the)\s+", "", title, flags=re.IGNORECASE)
+    return title.strip()
+
+
+def _watched_movies(db: Session, user_id: str) -> list[tuple[str, Source]]:
+    """Every movie or film the notes say you watched, in the order they were recorded."""
+    found: list[tuple[str, Source]] = []
+    seen: set[str] = set()
+
+    def add(title: str, source: Source) -> None:
+        clean = _clean_title(title)
+        key = clean.lower()
+        if len(clean) < 2 or key in seen or key in {"movie", "film", "it", "this", "that", "one"}:
+            return
+        seen.add(key)
+        found.append((clean, source))
+
+    sources = db.scalars(
+        select(Source)
+        .where(Source.user_id == user_id, Source.deleted_at.is_(None))
+        .order_by(Source.recorded_at.asc())
+    ).all()
+    watch_predicates = {"watch", "watching", "watched", "rewatch", "rewatching", "rewatched"}
+    for source in sources:
+        body = source.raw_text or source.transcript_text or ""
+        if not re.search(r"\b(?:movie|film)s?\b", body, re.IGNORECASE):
+            continue
+        for match in _TITLE_AFTER.finditer(body):
+            add(match.group(1), source)
+        for fact in db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.source_id == source.id,
+                Fact.valid_until.is_(None),
+                Fact.epistemic_status.in_(("stated", "extracted")),
+            )
+        ).all():
+            if fact.predicate.lower().replace("-", " ").split()[0] not in watch_predicates:
+                continue
+            if fact.object_value:
+                add(fact.object_value, source)
+    return found
+
+
+def _movies_reply(db: Session, user_id: str, question: str) -> AskResponse | None:
+    """Count the movies in the vault. A film is a movie. Do not quote one note and skip the rest."""
+    q = question.lower()
+    if re.search(r"\b(?:he|she|they|his|her|their|him)\b", q):
+        return None
+    if not re.search(r"\b(?:movies?|films?)\b", q):
+        return None
+    if not re.search(r"\b(?:how|what|which|list|name|watch(?:ed|ing)?)\b", q):
+        return None
+    watched = _watched_movies(db, user_id)
+    citations: list[EvidenceCitation] = []
+    seen_ids: set[str] = set()
+    for _title, source in watched:
+        if source.id in seen_ids:
+            continue
+        seen_ids.add(source.id)
+        citations.append(_citation_for(source))
+    if not watched:
+        return AskResponse(answer="There's no movie recorded.", status="not_found", citations=[])
+    names = [title for title, _source in watched]
+    if len(names) == 1:
+        listed = names[0]
+    elif len(names) == 2:
+        listed = f"{names[0]} and {names[1]}"
+    else:
+        listed = ", ".join(names[:-1]) + f", and {names[-1]}"
+    word = "movie" if len(names) == 1 else "movies"
+    return AskResponse(
+        answer=f"You watched {len(names)} {word}: {listed}.",
+        status="answered",
+        citations=citations,
+    )
+
+
 def answer_question(
     db: Session,
     user_id: str,
@@ -2331,6 +2423,10 @@ def answer_question(
             clarify_entity_id=clarify_entity_id,
             history=history,
         )
+
+    movies = _movies_reply(db, user_id, question)
+    if movies is not None:
+        return movies
 
     focused = _focus_reply(db, user_id, question, history)
     if focused is not None:
