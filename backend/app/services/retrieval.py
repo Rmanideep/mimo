@@ -2213,7 +2213,7 @@ def _sentences_about(body: str, words: list[str]) -> str:
 def _describe_person_reply(
     db: Session, user_id: str, question: str, history: list[ChatTurn] | None
 ) -> AskResponse | None:
-    """'How is she?' stays on the person just named and uses the lines about her."""
+    """'Tell me about her' uses that person's facts. The model writes the sentence."""
     if not _asks_what_they_are_like(question) or not history:
         return None
     previous = next((turn.text for turn in reversed(history) if turn.role in {"mimo", "assistant"}), "")
@@ -2233,17 +2233,45 @@ def _describe_person_reply(
     if not named:
         return None
     person = max(named, key=lambda item: len(item.canonical_name))
-    sources = db.scalars(
-        select(Source).where(Source.user_id == user_id, Source.deleted_at.is_(None))
+    lines: list[str] = []
+    citations: list[EvidenceCitation] = []
+    seen: set[str] = set()
+    facts = db.scalars(
+        select(Fact).where(
+            Fact.user_id == user_id,
+            Fact.subject_entity_id == person.id,
+            Fact.valid_until.is_(None),
+            Fact.epistemic_status.in_(("stated", "extracted")),
+        )
     ).all()
-    for source in sources:
-        body = (source.raw_text or source.transcript_text or "").strip()
-        if person.canonical_name.lower() not in body.lower():
-            continue
-        lines = _person_lines(body)
-        if lines:
-            return AskResponse(answer=lines, status="answered", citations=[_citation_for(source)])
-    return None
+    for fact in facts:
+        lines.append(f"Fact: {person.canonical_name} {fact.predicate} = {fact.object_value}")
+        if fact.source_id not in seen:
+            source = db.get(Source, fact.source_id)
+            if source is not None and source.deleted_at is None:
+                citations.append(_citation_for(source))
+                seen.add(source.id)
+    rels = db.scalars(
+        select(Relationship).where(
+            Relationship.user_id == user_id,
+            Relationship.valid_until.is_(None),
+            Relationship.epistemic_status.in_(("stated", "extracted")),
+            or_(Relationship.from_entity_id == person.id, Relationship.to_entity_id == person.id),
+        )
+    ).all()
+    for rel in rels:
+        other_id = rel.to_entity_id if rel.from_entity_id == person.id else rel.from_entity_id
+        other = db.get(Entity, other_id)
+        other_name = "you" if other is not None and other.is_self else (other.canonical_name if other else "someone")
+        lines.append(f"Relationship: {person.canonical_name} --[{rel.relation_type}]--> {other_name}")
+    if not lines:
+        return None
+    phrased = _phrase_from_links(question, lines, [person.canonical_name], history)
+    if not phrased:
+        phrased = " ".join(_fact_sentence(person.canonical_name, fact.predicate, fact.object_value or "") or "" for fact in facts[:4]).strip()
+    if not phrased:
+        return None
+    return AskResponse(answer=phrased, status="answered", citations=citations[:2])
 
 
 def _focus_reply(
@@ -2265,10 +2293,6 @@ def _focus_reply(
             status="answered",
             citations=citation,
         )
-    if _asks_what_they_are_like(question):
-        portrait = _person_lines(body)
-        if portrait:
-            return AskResponse(answer=portrait, status="answered", citations=citation)
     if _asks_for_a_name(question):
         recorded = _recorded_name(body)
         if recorded:

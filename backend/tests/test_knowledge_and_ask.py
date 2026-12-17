@@ -1137,12 +1137,21 @@ def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
         {"role": "user", "text": "who is my girlfriend?"},
         {"role": "mimo", "text": "Kasak Gohil is your girlfriend."},
     ]
-    like = client.post("/api/v1/ask", json={"question": "how is she like ?", "history": history}).json()
-    about = client.post("/api/v1/ask", json={"question": "tell me about her?", "history": history}).json()
+    seen: list[str] = []
+
+    def fake_phrase(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        seen.append(text)
+        assert "cheese" not in text.lower()
+        assert "I miss college" not in text
+        assert "beautiful" in text
+        return "Kasak Gohil is beautiful, picky, and five feet six inches."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_phrase):
+        like = client.post("/api/v1/ask", json={"question": "how is she like ?", "history": history}).json()
+        about = client.post("/api/v1/ask", json={"question": "tell me about her?", "history": history}).json()
     for reply in (like, about):
-        assert "beautiful" in reply["answer"]
-        assert "picky" in reply["answer"]
-        assert "five feet six inches" in reply["answer"]
+        assert reply["answer"] == "Kasak Gohil is beautiful, picky, and five feet six inches."
         assert "I miss college" not in reply["answer"]
 
 
