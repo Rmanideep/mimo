@@ -19,6 +19,9 @@ _MONTH_DATE = (
     r"october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?"
 )
 _NAME = r"[a-z]{2,}"
+_NOT_A_PERSON = {
+    "his", "her", "their", "its", "him", "she", "they", "you", "the", "and", "my", "our",
+}
 _QUESTION_START = re.compile(
     r"^(?:what|when|where|who|why|how|am|do|did|does|is|are|can|could|whats|where's)\b",
     re.IGNORECASE,
@@ -48,19 +51,24 @@ def parse_statements(text: str) -> list[dict]:
         if item not in found and item.get("person") and (item.get("alias") or item.get("value")):
             found.append(item)
 
+    def person_name(raw: str) -> str:
+        if raw.lower() in _NOT_A_PERSON:
+            return ""
+        return _title(raw)
+
     for match in re.finditer(rf"\b({_NAME})(?:'s)?\s+nickname\s+is\s+({_NAME})\b", low):
-        add({"kind": "nickname", "person": _title(match.group(1)), "alias": _title(match.group(2))})
+        add({"kind": "nickname", "person": person_name(match.group(1)), "alias": _title(match.group(2))})
     for match in re.finditer(rf"\b({_NAME})\s+is\s+({_NAME})(?:'s)?\s+nickname\b", low):
-        add({"kind": "nickname", "person": _title(match.group(2)), "alias": _title(match.group(1))})
+        add({"kind": "nickname", "person": person_name(match.group(2)), "alias": _title(match.group(1))})
     for match in re.finditer(
         rf"\b({_NAME})\s+is\s+(?:also\s+)?(?:called|known as)\s+({_NAME})\b",
         low,
     ):
-        add({"kind": "nickname", "person": _title(match.group(1)), "alias": _title(match.group(2))})
+        add({"kind": "nickname", "person": person_name(match.group(1)), "alias": _title(match.group(2))})
     for match in re.finditer(rf"\b({_NAME})(?:'s)?\s+birthday\s+is\s+(?:on\s+)?({_MONTH_DATE})\b", low):
-        add({"kind": "fact", "person": _title(match.group(1)), "predicate": "birthday", "value": _title(match.group(2))})
+        add({"kind": "fact", "person": person_name(match.group(1)), "predicate": "birthday", "value": _title(match.group(2))})
     for match in re.finditer(rf"\b({_NAME})\s+works\s+as\s+(?:an?\s+)?([a-z][a-z ]{{2,40}})", low):
-        add({"kind": "fact", "person": _title(match.group(1)), "predicate": "occupation", "value": match.group(2).strip()})
+        add({"kind": "fact", "person": person_name(match.group(1)), "predicate": "occupation", "value": match.group(2).strip()})
 
     # "Mani ... his birthday is on January 3rd" names one person in that sentence.
     for sentence in re.split(r"(?<=[.!?])\s+", raw):
@@ -267,8 +275,99 @@ def link_nickname(db: Session, user_id: str, person_name: str, alias: str, sourc
     return person
 
 
+# A film is a movie. Construction stores that once, so a later question can count movies.
+_WORK_KINDS = {"movie": "movie", "movies": "movie", "film": "movie", "films": "movie"}
+_WORK_TITLE = re.compile(
+    r"\b(movie|movies|film|films)\b(?:\s+[a-z0-9'-]+){0,6}\s+(?:called|named)(?:\s+as)?\s+"
+    r"(.+?)(?=\s+on\s+[a-z]|\s+which\s+is|\s+starring|\s+because|[.!?,]|$)",
+    re.IGNORECASE,
+)
+_WATCH_PREDICATES = ("watching", "watched", "rewatching", "rewatched")
+
+
+def _clean_title(raw: str) -> str:
+    title = re.sub(r"\s+", " ", raw).strip(" .,-")
+    title = re.sub(r"^(?:a|an|the)\s+", "", title, flags=re.IGNORECASE)
+    return title.strip()
+
+
+def _ensure_work(db: Session, user_id: str, title: str) -> Entity:
+    low = title.lower()
+    for work in db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.entity_type == "movie",
+            Entity.merged_into_id.is_(None),
+        )
+    ).all():
+        if work.canonical_name.strip().lower() == low:
+            return work
+    work = Entity(
+        id=str(uuid4()),
+        user_id=user_id,
+        entity_type="movie",
+        canonical_name=title,
+        aliases=[],
+        is_named=True,
+        is_self=False,
+    )
+    db.add(work)
+    db.flush()
+    return work
+
+
+def file_works(db: Session, user_id: str, text: str, source_id: str) -> list[Entity]:
+    """File each named movie or film as a movie the user is watching."""
+    filed: list[Entity] = []
+    if not text or not _WORK_TITLE.search(text):
+        return filed
+    person = ensure_self_person(db, user_id)
+    for match in _WORK_TITLE.finditer(text):
+        if match.group(1).lower() not in _WORK_KINDS:
+            continue
+        title = _clean_title(match.group(2))
+        if len(title) < 2:
+            continue
+        work = _ensure_work(db, user_id, title)
+        existing = db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.subject_entity_id == person.id,
+                Fact.valid_until.is_(None),
+                Fact.predicate.in_(_WATCH_PREDICATES),
+            )
+        ).all()
+        linked = None
+        for fact in existing:
+            if fact.object_value.strip().lower() == title.lower() or fact.object_entity_id == work.id:
+                linked = fact
+                break
+        if linked is None:
+            db.add(
+                Fact(
+                    id=str(uuid4()),
+                    user_id=user_id,
+                    subject_entity_id=person.id,
+                    predicate="watching",
+                    object_value=title,
+                    object_entity_id=work.id,
+                    epistemic_status="stated",
+                    confidence=0.9,
+                    valid_from=datetime.now(timezone.utc),
+                    source_id=source_id,
+                )
+            )
+        else:
+            linked.object_entity_id = work.id
+            linked.object_value = title
+        filed.append(work)
+    if filed:
+        db.flush()
+    return filed
+
+
 def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[dict]:
-    """Write the plain facts in a note onto the people they name."""
+    """Write the plain facts in a note onto the graph: people, and works they watched."""
     statements = parse_statements(text)
     for item in statements:
         if item["kind"] == "nickname":
@@ -276,6 +375,7 @@ def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[
         else:
             person = find_person(db, user_id, item["person"]) or _ensure_person(db, user_id, item["person"])
             _add_fact(db, user_id, person, item["predicate"], item["value"], source_id)
+    file_works(db, user_id, text, source_id)
     if statements:
         db.flush()
     return statements

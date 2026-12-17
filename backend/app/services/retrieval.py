@@ -1707,14 +1707,9 @@ _WORD_ENDINGS = frozenset({
 })
 
 
-_MEDIA_WORDS = frozenset({"movie", "movies", "film", "films"})
-
-
 def _words_align(term: str, word: str) -> bool:
     """True when two words are the same word, a one-letter slip, or a close long name."""
     if word == term:
-        return True
-    if term in _MEDIA_WORDS and word in _MEDIA_WORDS:
         return True
     if len(term) >= 6 and len(word) >= 6 and SequenceMatcher(None, term, word).ratio() >= 0.84:
         return True
@@ -2317,61 +2312,8 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
     return None
 
 
-_TITLE_AFTER = re.compile(
-    r"\b(?:movie|film)s?\b(?:\s+[a-z0-9'-]+){0,6}\s+(?:called|named)(?:\s+as)?\s+"
-    r"(.+?)(?=\s+on\s+[a-z]|\s+which\s+is|\s+starring|\s+because|[.!?,]|$)",
-    re.IGNORECASE,
-)
-
-
-def _clean_title(raw: str) -> str:
-    title = re.sub(r"\s+", " ", raw).strip(" .,-")
-    title = re.sub(r"^(?:a|an|the)\s+", "", title, flags=re.IGNORECASE)
-    return title.strip()
-
-
-def _watched_movies(db: Session, user_id: str) -> list[tuple[str, Source]]:
-    """Every movie or film the notes say you watched, in the order they were recorded."""
-    found: list[tuple[str, Source]] = []
-    seen: set[str] = set()
-
-    def add(title: str, source: Source) -> None:
-        clean = _clean_title(title)
-        key = clean.lower()
-        if len(clean) < 2 or key in seen or key in {"movie", "film", "it", "this", "that", "one"}:
-            return
-        seen.add(key)
-        found.append((clean, source))
-
-    sources = db.scalars(
-        select(Source)
-        .where(Source.user_id == user_id, Source.deleted_at.is_(None))
-        .order_by(Source.recorded_at.asc())
-    ).all()
-    watch_predicates = {"watch", "watching", "watched", "rewatch", "rewatching", "rewatched"}
-    for source in sources:
-        body = source.raw_text or source.transcript_text or ""
-        if not re.search(r"\b(?:movie|film)s?\b", body, re.IGNORECASE):
-            continue
-        for match in _TITLE_AFTER.finditer(body):
-            add(match.group(1), source)
-        for fact in db.scalars(
-            select(Fact).where(
-                Fact.user_id == user_id,
-                Fact.source_id == source.id,
-                Fact.valid_until.is_(None),
-                Fact.epistemic_status.in_(("stated", "extracted")),
-            )
-        ).all():
-            if fact.predicate.lower().replace("-", " ").split()[0] not in watch_predicates:
-                continue
-            if fact.object_value:
-                add(fact.object_value, source)
-    return found
-
-
 def _movies_reply(db: Session, user_id: str, question: str) -> AskResponse | None:
-    """Count the movies in the vault. A film is a movie. Do not quote one note and skip the rest."""
+    """Count movie nodes. A film was stored as a movie when the note was filed."""
     q = question.lower()
     if re.search(r"\b(?:he|she|they|his|her|their|him)\b", q):
         return None
@@ -2379,17 +2321,37 @@ def _movies_reply(db: Session, user_id: str, question: str) -> AskResponse | Non
         return None
     if not re.search(r"\b(?:how|what|which|list|name|watch(?:ed|ing)?)\b", q):
         return None
-    watched = _watched_movies(db, user_id)
-    citations: list[EvidenceCitation] = []
-    seen_ids: set[str] = set()
-    for _title, source in watched:
-        if source.id in seen_ids:
+    works = db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.entity_type == "movie",
+            Entity.merged_into_id.is_(None),
+        )
+    ).all()
+    watched: list[tuple[datetime, str, Source]] = []
+    seen: set[str] = set()
+    for work in works:
+        fact = db.scalar(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.object_entity_id == work.id,
+                Fact.valid_until.is_(None),
+                Fact.epistemic_status.in_(("stated", "extracted")),
+                Fact.predicate.in_(("watching", "watched", "rewatching", "rewatched")),
+            )
+        )
+        if fact is None or work.canonical_name.lower() in seen:
             continue
-        seen_ids.add(source.id)
-        citations.append(_citation_for(source))
+        source = db.get(Source, fact.source_id)
+        if source is None or source.deleted_at is not None:
+            continue
+        seen.add(work.canonical_name.lower())
+        watched.append((source.recorded_at, work.canonical_name, source))
     if not watched:
         return AskResponse(answer="There's no movie recorded.", status="not_found", citations=[])
-    names = [title for title, _source in watched]
+    watched.sort(key=lambda item: item[0] or datetime.min.replace(tzinfo=timezone.utc))
+    names = [title for _when, title, _source in watched]
+    citations = [_citation_for(source) for _when, _title, source in watched]
     if len(names) == 1:
         listed = names[0]
     elif len(names) == 2:

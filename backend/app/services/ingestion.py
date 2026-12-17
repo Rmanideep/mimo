@@ -108,6 +108,10 @@ def create_text_memory(db: Session, user_id: str, payload: TextMemoryCreate) -> 
     db.add(source)
     db.commit()
     db.refresh(source)
+    from app.services.learning import absorb_record
+
+    absorb_record(db, user_id, source.raw_text or "", source.id)
+    db.commit()
     return source
 
 

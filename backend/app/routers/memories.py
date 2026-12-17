@@ -168,6 +168,10 @@ def update_text_memory(
     db.commit()
     if text_changed:
         extract_source_knowledge(db, source)
+        from app.services.learning import absorb_record
+
+        absorb_record(db, user_id, source.raw_text or source.transcript_text or "", source.id)
+        db.commit()
     db.refresh(source)
     return to_memory_read(source)
 

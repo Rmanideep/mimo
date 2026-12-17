@@ -958,7 +958,7 @@ def test_the_graph_is_the_vault_for_add_edit_and_delete(client: TestClient, monk
 
 
 def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
-    """A film is a movie. The count names every one, including a note that never says 'movie'."""
+    """Saving a film files it as a movie. The count reads those graph nodes."""
     client.post(
         "/api/v1/memories/text",
         json={
@@ -975,6 +975,11 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
             "recorded_at": "2026-12-17T08:35:33Z",
         },
     )
+    titles = sorted(
+        row["canonical_name"]
+        for row in client.get("/api/v1/entities", params={"entity_type": "movie"}).json()
+    )
+    assert titles == ["Chor Nikkal Ke Baga", "Jack Reacher"]
     asked = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"})
     assert asked.status_code == 200
     answer = asked.json()["answer"]
