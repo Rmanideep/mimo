@@ -1,0 +1,305 @@
+"""Turn an edit or a plain statement into graph facts.
+
+A recording stays unchanged. When the user states a nickname, a birthday,
+or another simple fact — in Ask, in a note, or on a profile — the person
+it names is updated, and a nickname pulls the other profile in with it.
+"""
+
+from datetime import datetime, timezone
+import re
+from uuid import uuid4
+
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from app.models import Entity, Event, Fact, MemoryUnitEntity, Relationship
+
+_MONTH_DATE = (
+    r"(?:january|february|march|april|may|june|july|august|september|"
+    r"october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?"
+)
+_NAME = r"[a-z]{2,}"
+_QUESTION_START = re.compile(
+    r"^(?:what|when|where|who|why|how|am|do|did|does|is|are|can|could|whats|where's)\b",
+    re.IGNORECASE,
+)
+
+
+def _title(word: str) -> str:
+    cleaned = word.strip().strip("'")
+    if not cleaned:
+        return ""
+    return cleaned[:1].upper() + cleaned[1:]
+
+
+def parse_statements(text: str) -> list[dict]:
+    """Facts a person stated outright. Questions stay questions."""
+    raw = (text or "").strip()
+    if len(raw) < 8:
+        return []
+    low = raw.lower()
+    tells_a_fact = any(token in low for token in ("nickname", "birthday is", "also called", "known as", "works as"))
+    if _QUESTION_START.match(low) and not tells_a_fact:
+        return []
+
+    found: list[dict] = []
+
+    def add(item: dict) -> None:
+        if item not in found and item.get("person") and (item.get("alias") or item.get("value")):
+            found.append(item)
+
+    for match in re.finditer(rf"\b({_NAME})(?:'s)?\s+nickname\s+is\s+({_NAME})\b", low):
+        add({"kind": "nickname", "person": _title(match.group(1)), "alias": _title(match.group(2))})
+    for match in re.finditer(rf"\b({_NAME})\s+is\s+({_NAME})(?:'s)?\s+nickname\b", low):
+        add({"kind": "nickname", "person": _title(match.group(2)), "alias": _title(match.group(1))})
+    for match in re.finditer(
+        rf"\b({_NAME})\s+is\s+(?:also\s+)?(?:called|known as)\s+({_NAME})\b",
+        low,
+    ):
+        add({"kind": "nickname", "person": _title(match.group(1)), "alias": _title(match.group(2))})
+    for match in re.finditer(rf"\b({_NAME})(?:'s)?\s+birthday\s+is\s+(?:on\s+)?({_MONTH_DATE})\b", low):
+        add({"kind": "fact", "person": _title(match.group(1)), "predicate": "birthday", "value": _title(match.group(2))})
+    for match in re.finditer(rf"\b({_NAME})\s+works\s+as\s+(?:an?\s+)?([a-z][a-z ]{{2,40}})", low):
+        add({"kind": "fact", "person": _title(match.group(1)), "predicate": "occupation", "value": match.group(2).strip()})
+
+    # "Mani ... his birthday is on January 3rd" names one person in that sentence.
+    for sentence in re.split(r"(?<=[.!?])\s+", raw):
+        date = re.search(rf"\bbirthday\s+is\s+(?:on\s+)?({_MONTH_DATE})\b", sentence, flags=re.IGNORECASE)
+        if not date:
+            continue
+        names = []
+        for name in re.findall(r"\b[A-Z][a-z]{2,}\b", sentence):
+            if re.search(rf"\b{name}\s+shop\b", sentence):
+                continue
+            if name.lower() in {"his", "her", "the", "and"} or name.lower() in {
+                "january", "february", "march", "april", "may", "june", "july",
+                "august", "september", "october", "november", "december",
+            }:
+                continue
+            if name not in names:
+                names.append(name)
+        if len(names) == 1:
+            add({"kind": "fact", "person": names[0], "predicate": "birthday", "value": _title(date.group(1))})
+    return found
+
+
+def _active_people(db: Session, user_id: str) -> list[Entity]:
+    return list(
+        db.scalars(
+            select(Entity).where(
+                Entity.user_id == user_id,
+                Entity.entity_type == "person",
+                Entity.is_self.is_(False),
+                Entity.merged_into_id.is_(None),
+            )
+        ).all()
+    )
+
+
+def find_person(db: Session, user_id: str, name: str) -> Entity | None:
+    """The one person who uses this name or nickname. Two matches stay unresolved."""
+    low = name.strip().lower()
+    if not low:
+        return None
+    exact: list[Entity] = []
+    aliased: list[Entity] = []
+    for person in _active_people(db, user_id):
+        if person.canonical_name.strip().lower() == low:
+            exact.append(person)
+        elif low in {alias.strip().lower() for alias in (person.aliases or []) if alias}:
+            aliased.append(person)
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    if len(aliased) == 1:
+        return aliased[0]
+    return None
+
+
+def _ensure_person(db: Session, user_id: str, name: str) -> Entity:
+    found = find_person(db, user_id, name)
+    if found is not None:
+        return found
+    created = Entity(
+        id=str(uuid4()),
+        user_id=user_id,
+        entity_type="person",
+        canonical_name=name.strip(),
+        aliases=[],
+        is_named=True,
+        is_self=False,
+    )
+    db.add(created)
+    db.flush()
+    return created
+
+
+def fold_person_into(db: Session, user_id: str, source_ent: Entity, target_ent: Entity) -> None:
+    """Move one person's facts onto another and keep the old name as a nickname."""
+    if source_ent.id == target_ent.id or source_ent.is_self or target_ent.is_self:
+        return
+    aliases = [*(target_ent.aliases or []), source_ent.canonical_name, *(source_ent.aliases or [])]
+    kept: list[str] = []
+    seen: set[str] = set()
+    for alias in aliases:
+        if not alias or alias.strip().lower() == target_ent.canonical_name.lower():
+            continue
+        key = alias.strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(alias.strip())
+    target_ent.aliases = kept
+    if not target_ent.avatar_url and source_ent.avatar_url:
+        target_ent.avatar_url = source_ent.avatar_url
+    if not target_ent.description and source_ent.description:
+        target_ent.description = source_ent.description
+
+    for fact in db.scalars(select(Fact).where(Fact.user_id == user_id, Fact.subject_entity_id == source_ent.id)).all():
+        fact.subject_entity_id = target_ent.id
+    for fact in db.scalars(select(Fact).where(Fact.user_id == user_id, Fact.object_entity_id == source_ent.id)).all():
+        fact.object_entity_id = target_ent.id
+    for event in db.scalars(select(Event).where(Event.user_id == user_id, Event.location_entity_id == source_ent.id)).all():
+        event.location_entity_id = target_ent.id
+    for rel in db.scalars(
+        select(Relationship).where(Relationship.user_id == user_id, Relationship.from_entity_id == source_ent.id)
+    ).all():
+        rel.from_entity_id = target_ent.id
+    for rel in db.scalars(
+        select(Relationship).where(Relationship.user_id == user_id, Relationship.to_entity_id == source_ent.id)
+    ).all():
+        rel.to_entity_id = target_ent.id
+    for link in db.scalars(select(MemoryUnitEntity).where(MemoryUnitEntity.entity_id == source_ent.id)).all():
+        exists = db.scalar(
+            select(MemoryUnitEntity).where(
+                MemoryUnitEntity.memory_unit_id == link.memory_unit_id,
+                MemoryUnitEntity.entity_id == target_ent.id,
+            )
+        )
+        if exists:
+            db.delete(link)
+        else:
+            link.entity_id = target_ent.id
+
+    source_ent.merged_into_id = target_ent.id
+    db.flush()
+
+    seen: set[tuple[str, str]] = set()
+    for fact in db.scalars(
+        select(Fact)
+        .where(Fact.user_id == user_id, Fact.subject_entity_id == target_ent.id, Fact.valid_until.is_(None))
+        .order_by(Fact.confidence.desc(), Fact.valid_from.desc())
+    ).all():
+        key = (fact.predicate.lower(), fact.object_value.strip().lower())
+        if key in seen:
+            db.delete(fact)
+        else:
+            seen.add(key)
+
+    seen_rels: set[tuple[str, str, str]] = set()
+    for rel in db.scalars(
+        select(Relationship)
+        .where(
+            Relationship.user_id == user_id,
+            Relationship.valid_until.is_(None),
+            or_(Relationship.from_entity_id == target_ent.id, Relationship.to_entity_id == target_ent.id),
+        )
+        .order_by(Relationship.confidence.desc(), Relationship.valid_from.desc())
+    ).all():
+        key = (rel.from_entity_id, rel.to_entity_id, rel.relation_type.lower())
+        if key in seen_rels:
+            db.delete(rel)
+        else:
+            seen_rels.add(key)
+    db.flush()
+
+
+def _add_alias(person: Entity, alias: str) -> None:
+    cleaned = alias.strip()
+    if not cleaned or cleaned.lower() == person.canonical_name.lower():
+        return
+    aliases = list(person.aliases or [])
+    if cleaned.lower() not in {item.lower() for item in aliases}:
+        aliases.append(cleaned)
+        person.aliases = aliases
+
+
+def _add_fact(db: Session, user_id: str, person: Entity, predicate: str, value: str, source_id: str) -> None:
+    existing = db.scalars(
+        select(Fact).where(
+            Fact.user_id == user_id,
+            Fact.subject_entity_id == person.id,
+            Fact.predicate == predicate,
+            Fact.valid_until.is_(None),
+        )
+    ).all()
+    for fact in existing:
+        if fact.object_value.strip().lower() == value.strip().lower():
+            return
+    db.add(
+        Fact(
+            id=str(uuid4()),
+            user_id=user_id,
+            subject_entity_id=person.id,
+            predicate=predicate,
+            object_value=value.strip(),
+            epistemic_status="stated",
+            confidence=1.0,
+            valid_from=datetime.now(timezone.utc),
+            source_id=source_id,
+        )
+    )
+
+
+def link_nickname(db: Session, user_id: str, person_name: str, alias: str, source_id: str) -> Entity:
+    """Record a nickname and bring a separate profile with that name along."""
+    person = _ensure_person(db, user_id, person_name)
+    other = find_person(db, user_id, alias)
+    if other is not None and other.id != person.id and other.canonical_name.lower() == alias.lower():
+        fold_person_into(db, user_id, other, person)
+    elif other is not None and other.id != person.id and person.canonical_name.lower() == alias.lower():
+        fold_person_into(db, user_id, person, other)
+        person = other
+    _add_alias(person, alias)
+    _add_fact(db, user_id, person, "nickname", alias, source_id)
+    db.flush()
+    return person
+
+
+def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[dict]:
+    """Write the plain facts in a note onto the people they name."""
+    statements = parse_statements(text)
+    for item in statements:
+        if item["kind"] == "nickname":
+            link_nickname(db, user_id, item["person"], item["alias"], source_id)
+        else:
+            person = find_person(db, user_id, item["person"]) or _ensure_person(db, user_id, item["person"])
+            _add_fact(db, user_id, person, item["predicate"], item["value"], source_id)
+    if statements:
+        db.flush()
+    return statements
+
+
+def statement_reply(statements: list[dict]) -> str:
+    parts: list[str] = []
+    for item in statements:
+        if item["kind"] == "nickname":
+            parts.append(f"{item['alias']} is {item['person']}'s nickname, so I'll treat them as the same person")
+        elif item["predicate"] == "birthday":
+            parts.append(f"{item['person']}'s birthday is {item['value']}")
+        else:
+            parts.append(f"{item['person']}'s {item['predicate']} is {item['value']}")
+    if not parts:
+        return ""
+    return "Got it. " + ". ".join(parts) + "."
+
+
+def fold_aliases(db: Session, user_id: str, person: Entity) -> None:
+    """A nickname saved on a profile pulls in a separate person of that name."""
+    for alias in list(person.aliases or []):
+        other = find_person(db, user_id, alias)
+        if other is None or other.id == person.id:
+            continue
+        if other.canonical_name.strip().lower() == alias.strip().lower():
+            fold_person_into(db, user_id, other, person)

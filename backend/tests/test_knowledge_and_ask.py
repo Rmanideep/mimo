@@ -2066,3 +2066,109 @@ def test_a_shorter_name_does_not_take_someone_elses_birthday(client: TestClient)
     assert mani_birthday["citations"][0]["source_id"] == mani_id
     assert "January" not in manendra_birthday["answer"]
     assert "Manendra" in manendra_birthday["answer"]
+
+
+def test_a_nickname_joins_the_person_in_the_graph(client: TestClient):
+    """Saying or saving a nickname makes both names one person, including facts already recorded."""
+    mani_note = "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+    manendra_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "manendra-real",
+            "raw_text": "His name is Manendra. He is from Yelamanchili.",
+            "recorded_at": "2026-12-15T11:00:00Z",
+        },
+    ).json()["id"]
+    mani_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "mani-real",
+            "raw_text": mani_note,
+            "recorded_at": "2026-12-15T16:00:00Z",
+        },
+    ).json()["id"]
+    extracts = [
+        {
+            "memory_units": [{
+                "content_text": "His name is Manendra. He is from Yelamanchili.",
+                "knowledge_domain": "people",
+                "entities": [{"name": "Manendra", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Manendra", "predicate": "origin_location", "object_value": "Yelamanchili", "epistemic_status": "stated", "confidence": 0.9},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": mani_note,
+                "knowledge_domain": "people",
+                "entities": [{"name": "Mani", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Mani", "predicate": "birthday", "object_value": "January 3rd", "epistemic_status": "stated", "confidence": 0.9},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{manendra_id}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{mani_id}/extract").status_code == 200
+
+    told = client.post("/api/v1/ask", json={"question": "Manendra's nickname is Mani"}).json()
+    assert "nickname" in told["answer"].lower()
+    assert "same person" in told["answer"].lower()
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        by_nickname = client.post("/api/v1/ask", json={"question": "when is Mani's birthday"}).json()
+        by_name = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
+
+    assert by_nickname["answer"] == "Mani's birthday is January 3rd."
+    assert by_name["answer"] == "Manendra's birthday is January 3rd."
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    names = [person["canonical_name"] for person in people]
+    assert "Manendra" in names
+    assert "Mani" not in names
+    manendra = next(person for person in people if person["canonical_name"] == "Manendra")
+    assert "Mani" in manendra["aliases"]
+
+
+def test_editing_a_profile_nickname_joins_the_other_person(client: TestClient):
+    """Saving a nickname on a profile pulls that person's facts onto the same profile."""
+    mani_note = "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+    manendra_id = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "profile-manendra", "raw_text": "His name is Manendra.", "recorded_at": "2026-12-15T11:00:00Z"},
+    ).json()["id"]
+    mani_id = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "profile-mani", "raw_text": mani_note, "recorded_at": "2026-12-15T16:00:00Z"},
+    ).json()["id"]
+    extracts = [
+        {"memory_units": [{"content_text": "His name is Manendra.", "knowledge_domain": "people", "entities": [{"name": "Manendra", "type": "person", "is_named": True}], "facts": [], "relationships": [], "events": [], "reminders": []}]},
+        {"memory_units": [{"content_text": mani_note, "knowledge_domain": "people", "entities": [{"name": "Mani", "type": "person", "is_named": True}], "facts": [{"subject": "Mani", "predicate": "birthday", "object_value": "January 3rd", "epistemic_status": "stated", "confidence": 0.9}], "relationships": [], "events": [], "reminders": []}]},
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{manendra_id}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{mani_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    manendra = next(person for person in people if person["canonical_name"] == "Manendra")
+    saved = client.patch(f"/api/v1/entities/{manendra['id']}", json={"aliases": ["Mani"]})
+    assert saved.status_code == 200
+    assert "Mani" in saved.json()["aliases"]
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        asked = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
+    assert asked["answer"] == "Manendra's birthday is January 3rd."

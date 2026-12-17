@@ -15,6 +15,7 @@ from app.deps import get_current_user_id
 from app.schemas import AskRequest, AskResponse, ChatTurn, TextMemoryCreate
 from app.services.extraction import extract_source_knowledge
 from app.services.ingestion import create_text_memory
+from app.services.learning import absorb_record, parse_statements, statement_reply
 from app.services.llm import LLMUnavailableError
 from app.services.retrieval import answer_question
 from app.services.transcription import WhisperUnavailableError, transcribe_audio_file
@@ -56,6 +57,27 @@ def _resolve_capture_subject_hint(history: list[ChatTurn] | None) -> str | None:
         if names:
             return names[-1]
     return None
+
+
+def _remember_statement(db: Session, user_id: str, text: str) -> AskResponse | None:
+    """A plain fact, such as a nickname, is saved and written onto that person."""
+    if not parse_statements(text):
+        return None
+    source = create_text_memory(
+        db,
+        user_id,
+        TextMemoryCreate(
+            client_id=f"ask-statement-{uuid4()}",
+            raw_text=text.strip().rstrip("?").strip(),
+            recorded_at=datetime.now(timezone.utc),
+        ),
+    )
+    statements = absorb_record(db, user_id, source.raw_text or "", source.id)
+    db.commit()
+    reply = statement_reply(statements)
+    if not reply:
+        return None
+    return AskResponse(answer=reply, status="answered", citations=[])
 
 
 def _maybe_capture_from_ask(
@@ -144,6 +166,9 @@ def ask_memory_palace(
     captured = _maybe_capture_from_ask(db, user_id, cleaned_question, history=payload.history)
     if captured is not None:
         return captured
+    remembered = _remember_statement(db, user_id, cleaned_question)
+    if remembered is not None:
+        return remembered
     return answer_question(
         db=db,
         user_id=user_id,
@@ -200,6 +225,10 @@ async def ask_memory_palace_by_voice(
     if captured is not None:
         captured.transcribed_question = cleaned_question
         return captured
+    remembered = _remember_statement(db, user_id, cleaned_question)
+    if remembered is not None:
+        remembered.transcribed_question = cleaned_question
+        return remembered
 
     response = answer_question(
         db=db,

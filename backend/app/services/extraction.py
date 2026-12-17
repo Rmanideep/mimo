@@ -336,6 +336,29 @@ def _evidenced_relation(rel_type: str, record_text: str) -> str | None:
     return None
 
 
+def _subject_named_in_record(db: Session, user_id: str, name: str, record_text: str) -> bool:
+    """True when the note says this name, or a nickname already stored for that person."""
+    if re.search(rf"\b{re.escape(name)}\b", record_text or "", flags=re.IGNORECASE):
+        return True
+    low = name.strip().lower()
+    people = db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.entity_type == "person",
+            Entity.is_self.is_(False),
+            Entity.merged_into_id.is_(None),
+        )
+    ).all()
+    for person in people:
+        labels = [person.canonical_name, *(person.aliases or [])]
+        if low not in {label.strip().lower() for label in labels if label}:
+            continue
+        for label in labels:
+            if label and re.search(rf"\b{re.escape(label)}\b", record_text or "", flags=re.IGNORECASE):
+                return True
+    return False
+
+
 def _supported_by_record(value: str, record_text: str) -> bool:
     """A claim is kept only when the record itself contains it.
 
@@ -936,10 +959,10 @@ def extract_source_knowledge(
                 rel_prefix = poss_match.group(2).strip().lower().replace(" ", "_")
                 if not predicate.lower().startswith(rel_prefix):
                     predicate = f"{rel_prefix}_{predicate}"
-            # A fact stays on a person only when this recording says their name.
-            # "Mani" is not stored on Manendra because both own a tiffin shop.
-            if subj_name.upper() not in {"SELF", "USER", "ME", "I", "MYSELF"} and not re.search(
-                rf"\b{re.escape(subj_name)}\b", record_text or "", flags=re.IGNORECASE
+            # A fact stays on a person only when this recording says their name
+            # or a nickname already saved for them. A shared shop is not a nickname.
+            if subj_name.upper() not in {"SELF", "USER", "ME", "I", "MYSELF"} and not _subject_named_in_record(
+                db, source.user_id, subj_name, record_text or ""
             ):
                 continue
             subj_ent = get_or_resolve(subj_name, "other", role="subject")
@@ -1165,6 +1188,9 @@ def extract_source_knowledge(
                     )
                 )
 
+    from app.services.learning import absorb_record
+
+    absorb_record(db, source.user_id, text, source.id)
     repair_person_profiles(db, source.user_id)
 
     source.processing_status = "extracted"

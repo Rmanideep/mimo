@@ -1319,16 +1319,25 @@ def _people_in_sentence(sentence: str) -> list[str]:
     return found
 
 
-def _name_the_record_uses(graph_name: str, record: str, value: str) -> str | None:
+def _name_the_record_uses(
+    graph_name: str,
+    record: str,
+    value: str,
+    also_known: list[str] | None = None,
+) -> str | None:
     """The name to speak for a fact.
 
-    A graph subject the recording never says is dropped. The name in the
-    sentence that states the fact is used instead.
+    A graph subject the recording never says is dropped. A saved nickname
+    in the recording still belongs to that person. Otherwise the name in
+    the sentence that states the fact is used.
     """
     if graph_name.upper() in {"SELF", "USER", "ENTITY"}:
         return graph_name
     if graph_name and re.search(rf"\b{re.escape(graph_name)}\b", record, flags=re.IGNORECASE):
         return graph_name
+    for alias in also_known or []:
+        if alias and re.search(rf"\b{re.escape(alias)}\b", record, flags=re.IGNORECASE):
+            return graph_name
     tokens = [token.lower() for token in re.findall(r"[A-Za-z0-9]+", value) if len(token) >= 3]
     sentences = re.split(r"(?<=[.!?])\s+", record.strip()) or [record]
     for sentence in sentences:
@@ -1359,19 +1368,50 @@ def _asked_person_birthday(question: str) -> str | None:
     return name
 
 
-def _birthday_reply(question: str, blocks: list[str]) -> str | None:
-    """Answer a named birthday from the person the recording names."""
+def _alias_groups(db: Session, user_id: str) -> list[set[str]]:
+    """Each set is one person: their name and every saved nickname."""
+    groups: list[set[str]] = []
+    for person in db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.entity_type == "person",
+            Entity.merged_into_id.is_(None),
+        )
+    ).all():
+        names = {person.canonical_name.strip().lower()}
+        names.update(alias.strip().lower() for alias in (person.aliases or []) if alias and alias.strip())
+        names.discard("")
+        if names:
+            groups.append(names)
+    return groups
+
+
+def _known_names(name: str, groups: list[set[str]]) -> set[str]:
+    low = name.strip().lower()
+    for group in groups:
+        if low in group:
+            return group
+    return {low}
+
+
+def _birthday_reply(
+    question: str,
+    blocks: list[str],
+    groups: list[set[str]] | None = None,
+) -> str | None:
+    """Answer a named birthday, including a saved nickname for that person."""
     asked = _asked_person_birthday(question)
     if asked is None:
         return None
+    known = _known_names(asked, groups or [])
     for subject, predicate, value in _graph_facts(blocks):
         if predicate.lower() != "birthday":
             continue
-        if re.search(rf"\b{re.escape(asked)}\b", subject, flags=re.IGNORECASE):
+        if subject.strip().lower() in known:
             when = value.strip().rstrip(".")
-            return f"{subject}'s birthday is {when}."
+            return f"{asked}'s birthday is {when}."
     for sentence in re.split(r"(?<=[.!?])\s+", "\n".join(blocks)):
-        if not re.search(rf"\b{re.escape(asked)}\b", sentence, flags=re.IGNORECASE):
+        if not any(re.search(rf"\b{re.escape(name)}\b", sentence, flags=re.IGNORECASE) for name in known):
             continue
         if not re.search(r"\bbirthday\b", sentence, flags=re.IGNORECASE):
             continue
@@ -2589,11 +2629,14 @@ def answer_question(
                 fact_blob = f"{f.predicate} {f.object_value}"
                 subject = entities_by_id.get(f.subject_entity_id)
                 if subject is not None:
-                    fact_blob = f"{subject.canonical_name} {fact_blob}"
+                    aka = " ".join(alias for alias in (subject.aliases or []) if alias)
+                    fact_blob = f"{subject.canonical_name} {aka} {fact_blob}"
                 if _text_term_hits(fact_blob, non_year_terms or terms) == 0:
                     continue
-            subj_name = entities_by_id[f.subject_entity_id].canonical_name if f.subject_entity_id in entities_by_id else "Entity"
-            subj_name = _name_the_record_uses(subj_name, record, f.object_value or "")
+            subject_ent = entities_by_id.get(f.subject_entity_id)
+            subj_name = subject_ent.canonical_name if subject_ent is not None else "Entity"
+            also_known = list(subject_ent.aliases or []) if subject_ent is not None else []
+            subj_name = _name_the_record_uses(subj_name, record, f.object_value or "", also_known)
             if subj_name is None:
                 continue
             validity = f"from {f.valid_from.date()}" + (f" until {f.valid_until.date()}" if f.valid_until else " (current)")
@@ -3027,13 +3070,15 @@ def answer_question(
             citations=[_citation_for(source) for source in kept],
         )
 
-    birthday_line = _birthday_reply(question, evidence_blocks)
+    name_groups = _alias_groups(db, user_id)
+    birthday_line = _birthday_reply(question, evidence_blocks, name_groups)
     if birthday_line is not None:
         asked = _asked_person_birthday(question) or ""
+        known = _known_names(asked, name_groups)
         kept_ids = [
             source_id
             for block in evidence_blocks
-            if re.search(rf"\b{re.escape(asked)}\b", block, flags=re.IGNORECASE)
+            if any(re.search(rf"\b{re.escape(name)}\b", block, flags=re.IGNORECASE) for name in known)
             and "birthday" in block.lower()
             for source_id in re.findall(r"\[([0-9a-fA-F-]{36})\]", block)
         ]
