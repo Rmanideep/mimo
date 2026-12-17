@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
   Easing,
+  Image,
   PanResponder,
   Platform,
   Pressable,
@@ -10,8 +11,6 @@ import {
   Text,
   View,
 } from "react-native";
-
-import Svg, { Defs, G, LinearGradient, Path, Rect, Stop, Text as SvgText } from "react-native-svg";
 
 import { theme } from "../theme";
 import { LocalMemoryItem } from "../types";
@@ -24,8 +23,8 @@ interface Props {
 
 const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 const WHEEL_ITEM_H = 26;
-const BOOK_W = 236;
-const BOOK_H = 186;
+const COVER_RATIO = 346 / 550;
+const journalCover = require("../../assets/journal-cover.jpg");
 const FAN_PAGES = [
   { angle: -72, rise: 8 },
   { angle: -50, rise: 26 },
@@ -212,69 +211,6 @@ function SlidingWheel({ label, items, selectedIndex, onCommit, onActiveChange }:
   );
 }
 
-const CORNER = "M3 36 C3 16 8 7 32 3 M7 36 C7 18 12 11 32 7 M14 28 C16 18 18 14 26 12";
-
-function DiaryCover({ stamp }: { stamp: string }) {
-  const mid = BOOK_W / 2;
-  return (
-    <Svg width={BOOK_W} height={BOOK_H} viewBox={`0 0 ${BOOK_W} ${BOOK_H}`}>
-      <Defs>
-        <LinearGradient id="leather" x1="0" y1="0" x2="1" y2="1">
-          <Stop offset="0" stopColor="#A06840" />
-          <Stop offset="0.42" stopColor="#7A4626" />
-          <Stop offset="1" stopColor="#4A2916" />
-        </LinearGradient>
-        <LinearGradient id="brass" x1="0" y1="0" x2="0" y2="1">
-          <Stop offset="0" stopColor="#F3DDB0" />
-          <Stop offset="0.5" stopColor="#C4964C" />
-          <Stop offset="1" stopColor="#8A6230" />
-        </LinearGradient>
-        <LinearGradient id="strap" x1="0" y1="0" x2="0" y2="1">
-          <Stop offset="0" stopColor="#6E3C20" />
-          <Stop offset="0.5" stopColor="#4A2814" />
-          <Stop offset="1" stopColor="#6A381C" />
-        </LinearGradient>
-      </Defs>
-
-      <Rect x="12" y="174" width={BOOK_W - 24} height="12" rx="3" fill="#E7DCC8" />
-      <Rect x="18" y="177" width={BOOK_W - 36} height="1" fill="rgba(92,74,52,0.35)" />
-      <Rect x="18" y="181" width={BOOK_W - 36} height="1" fill="rgba(92,74,52,0.28)" />
-      <Rect x="0" y="0" width={BOOK_W} height="178" rx="8" fill="url(#leather)" />
-      <Path d="M20 48 C70 58 110 36 170 50" stroke="rgba(255,220,180,0.1)" strokeWidth="1.2" fill="none" />
-      <Path d="M28 150 C90 138 140 162 210 144" stroke="rgba(40,16,8,0.2)" strokeWidth="1.2" fill="none" />
-
-      <G stroke="url(#brass)" strokeWidth="1.5" fill="none" strokeLinecap="round">
-        <Path d={CORNER} />
-        <Path d={CORNER} transform={`translate(${BOOK_W} 0) scale(-1 1)`} />
-        <Path d={CORNER} transform="translate(0 178) scale(1 -1)" />
-        <Path d={CORNER} transform={`translate(${BOOK_W} 178) scale(-1 -1)`} />
-      </G>
-
-      <Rect x={mid - 68} y="22" width="136" height="46" rx="4" fill="url(#brass)" />
-      <Rect x={mid - 64} y="26" width="128" height="38" rx="2" fill="#5A341C" />
-      <Rect x={mid - 60} y="30" width="120" height="30" rx="1" fill="#F4E6C8" />
-      <SvgText x={mid} y="50" textAnchor="middle" fontSize="13" fontWeight="700" letterSpacing="2.4" fill="#3C2A18">
-        JOURNAL
-      </SvgText>
-
-      <SvgText x={mid} y="84" textAnchor="middle" fontSize="9" fontWeight="700" letterSpacing="1.4" fill="#F0DCC0">
-        {stamp}
-      </SvgText>
-
-      <Rect x="0" y="96" width={BOOK_W} height="14" fill="url(#strap)" />
-      <Rect x="0" y="96" width={BOOK_W} height="1" fill="rgba(243,221,176,0.28)" />
-      <Rect x="0" y="109" width={BOOK_W} height="1" fill="rgba(30,12,6,0.4)" />
-      <Rect x={mid - 24} y="98" width="48" height="8" rx="1" fill="#6A3C20" transform={`rotate(-16 ${mid} 102)`} />
-      <Rect x={mid - 24} y="98" width="48" height="8" rx="1" fill="#3E2412" transform={`rotate(16 ${mid} 102)`} />
-
-      <Path d={`M${mid} 112 V122`} stroke="#A8843E" strokeWidth="1.5" />
-      <Path d={`M${mid - 7} 130 a7 7 0 1 0 14 0 a7 7 0 1 0 -14 0`} fill="#E8D09A" stroke="#7A5A2C" strokeWidth="1.4" />
-      <Path d={`M${mid} 137 V166`} stroke="#C6A15A" strokeWidth="2.2" />
-      <Path d={`M${mid} 152 H${mid + 8} M${mid} 158 H${mid + 6} M${mid} 164 H${mid + 4}`} stroke="#C6A15A" strokeWidth="1.7" />
-    </Svg>
-  );
-}
-
 function FanSheet() {
   return (
     <View style={styles.fanSheet}>
@@ -295,7 +231,7 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   const [month, setMonth] = useState(todayMonth);
   const [selectedDay, setSelectedDay] = useState(todayDay);
   const [viewPhase, setViewPhase] = useState<"dial" | "opening" | "open">("dial");
-  const [wheelActive, setWheelActive] = useState(false);
+  const [stageHeight, setStageHeight] = useState(0);
   const lift = useRef(new Animated.Value(0)).current;
   const openReveal = useRef(new Animated.Value(1)).current;
   const slip = useRef(new Animated.Value(0)).current;
@@ -336,7 +272,10 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
     month: "long",
     day: "numeric",
   });
-  const stamp = `${MONTHS_SHORT[month]} ${String(clampedDay).padStart(2, "0")} · ${year}`;
+  const availH = stageHeight > 0 ? Math.max(168, stageHeight - 128) : 240;
+  const bookW = Math.round(Math.min(availH * COVER_RATIO, 300));
+  const bookH = Math.round(bookW / COVER_RATIO);
+  const dialW = 210;
 
   const triggerCinematicPageTurn = () => {
     clearAutoTimer();
@@ -436,7 +375,6 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   );
 
   const onWheelActive = (active: boolean) => {
-    setWheelActive(active);
     if (active) clearAutoTimer();
   };
 
@@ -601,17 +539,12 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   }
 
   return (
-    <ScrollView
-      style={styles.dialScroll}
-      contentContainerStyle={styles.wrapper}
-      showsVerticalScrollIndicator={false}
-      scrollEnabled={!wheelActive}
-    >
-      <Pressable style={styles.journal} onPress={triggerCinematicPageTurn}>
-        <DiaryCover stamp={stamp} />
+    <View style={styles.stage} onLayout={(event) => setStageHeight(event.nativeEvent.layout.height)}>
+      <Pressable style={[styles.journal, { width: bookW, height: bookH }]} onPress={triggerCinematicPageTurn}>
+        <Image source={journalCover} style={styles.journalPhoto} resizeMode="cover" />
       </Pressable>
 
-      <View style={styles.lockerPlate}>
+      <View style={[styles.lockerPlate, { width: dialW }]}>
         <View style={styles.wheelsRow}>
           <SlidingWheel
             label="DAY"
@@ -637,29 +570,29 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
         </View>
       </View>
 
-    </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  dialScroll: { flex: 1 },
-  wrapper: {
+  stage: {
+    flex: 1,
     alignItems: "center",
-    paddingHorizontal: theme.spacing.lg,
-    paddingBottom: 8,
-    gap: 10,
+    justifyContent: "flex-end",
+    paddingBottom: 6,
+    gap: 12,
   },
   journal: {
-    width: BOOK_W,
-    height: BOOK_H,
-    borderRadius: 8,
+    borderRadius: 3,
+    overflow: "hidden",
+    backgroundColor: "#5A3822",
     shadowColor: "#3A2416",
-    shadowOpacity: 0.32,
+    shadowOpacity: 0.34,
     shadowRadius: 18,
     shadowOffset: { width: 0, height: 12 },
   },
+  journalPhoto: { width: "100%", height: "100%" },
   lockerPlate: {
-    width: 188,
     ...theme.glassCard,
     borderRadius: 18,
     paddingVertical: 6,
