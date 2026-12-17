@@ -336,6 +336,29 @@ def _evidenced_relation(rel_type: str, record_text: str) -> str | None:
     return None
 
 
+def _subject_named_in_record(db: Session, user_id: str, name: str, record_text: str) -> bool:
+    """True when the note says this name, or a nickname already stored for that person."""
+    if re.search(rf"\b{re.escape(name)}\b", record_text or "", flags=re.IGNORECASE):
+        return True
+    low = name.strip().lower()
+    people = db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.entity_type == "person",
+            Entity.is_self.is_(False),
+            Entity.merged_into_id.is_(None),
+        )
+    ).all()
+    for person in people:
+        labels = [person.canonical_name, *(person.aliases or [])]
+        if low not in {label.strip().lower() for label in labels if label}:
+            continue
+        for label in labels:
+            if label and re.search(rf"\b{re.escape(label)}\b", record_text or "", flags=re.IGNORECASE):
+                return True
+    return False
+
+
 def _supported_by_record(value: str, record_text: str) -> bool:
     """A claim is kept only when the record itself contains it.
 
@@ -763,6 +786,17 @@ def extract_source_knowledge(
     Returns True if extraction succeeded, False if skipped/failed.
     """
     text = (source.raw_text or source.transcript_text or "").strip()
+    from app.services.note_tidy import save_tidied_note, tidy_for_extraction
+
+    protected = [
+        entity.canonical_name
+        for entity in db.scalars(
+            select(Entity).where(Entity.user_id == source.user_id, Entity.merged_into_id.is_(None))
+        ).all()
+    ]
+    tidied = tidy_for_extraction(text, protected)
+    save_tidied_note(source, tidied)
+    text = (source.raw_text or source.transcript_text or tidied).strip()
     record_text = (grounding_text if grounding_text is not None else text).strip()
     if not text and override_payload is None:
         return False
@@ -780,7 +814,7 @@ def extract_source_knowledge(
         try:
             payload = call_accepting(
                 extract_structured_memory,
-                text,
+                tidied,
                 source.recorded_at.isoformat(),
                 recent_context=recent_context,
                 provider=prefs.get("llm_provider") or None,
@@ -793,7 +827,7 @@ def extract_source_knowledge(
                 ProcessingRun(
                     source_id=source.id,
                     stage="extract",
-                    model_name=settings.ollama_model,
+                    model_name=settings.gemini_model,
                     status="skipped",
                     error_message=str(exc),
                 )
@@ -936,6 +970,12 @@ def extract_source_knowledge(
                 rel_prefix = poss_match.group(2).strip().lower().replace(" ", "_")
                 if not predicate.lower().startswith(rel_prefix):
                     predicate = f"{rel_prefix}_{predicate}"
+            # A fact stays on a person only when this recording says their name
+            # or a nickname already saved for them. A shared shop is not a nickname.
+            if subj_name.upper() not in {"SELF", "USER", "ME", "I", "MYSELF"} and not _subject_named_in_record(
+                db, source.user_id, subj_name, record_text or ""
+            ):
+                continue
             subj_ent = get_or_resolve(subj_name, "other", role="subject")
             obj_ent_name = _clean_str(fact_data.get("object_entity"))
             obj_ent = get_or_resolve(obj_ent_name, role="object") if obj_ent_name else None
@@ -1159,7 +1199,13 @@ def extract_source_knowledge(
                     )
                 )
 
+    from app.services.learning import absorb_record
+
+    absorb_record(db, source.user_id, text, source.id)
     repair_person_profiles(db, source.user_id)
+    from app.services.graph_index import refresh_graph_links
+
+    refresh_graph_links(db, source.user_id)
 
     source.processing_status = "extracted"
     source.processing_error = None
@@ -1168,7 +1214,7 @@ def extract_source_knowledge(
         ProcessingRun(
             source_id=source.id,
             stage="extract",
-            model_name=settings.ollama_model,
+            model_name=settings.gemini_model,
             status="succeeded",
             duration_ms=elapsed_ms,
         )

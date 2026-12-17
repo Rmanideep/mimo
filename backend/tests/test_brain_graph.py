@@ -1,0 +1,116 @@
+"""LangGraph extraction keeps every claim. The answer graph uses the format prompt."""
+
+from unittest.mock import patch
+
+from app.config import settings
+from app.services.brain import _cover_claims_node, run_answer, run_extraction
+
+
+def test_skipped_sentence_is_kept_in_the_users_words():
+    note = "She's five feet six inches. She got her rabbi's booster at the dock."
+    covered = {
+        "memory_units": [
+            {
+                "content_text": "She's five feet six inches.",
+                "entities": [],
+                "facts": [
+                    {
+                        "subject": "Kasak Gohil",
+                        "predicate": "height",
+                        "object_value": "five feet six inches",
+                        "epistemic_status": "stated",
+                    }
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }
+        ]
+    }
+    result = _cover_claims_node({"text": note, "claims": note.split(". "), "payload": covered})
+    filed = str(result["payload"])
+    assert "rabbi's booster" in filed
+    assert "dock" in filed
+    assert "inched" not in filed
+
+
+def test_a_wish_does_not_become_a_current_relationship():
+    note = "Maybe one day I'll sing for my girlfriend."
+    drafted = {
+        "memory_units": [
+            {
+                "content_text": note,
+                "entities": [],
+                "facts": [
+                    {
+                        "subject": "SELF",
+                        "predicate": "girlfriend",
+                        "object_value": "girlfriend",
+                        "epistemic_status": "stated",
+                    }
+                ],
+                "relationships": [
+                    {"from": "SELF", "to": "girlfriend", "relation_type": "girlfriend", "epistemic_status": "stated"}
+                ],
+                "events": [{"title": note, "status": "occurred"}],
+                "reminders": [],
+            }
+        ]
+    }
+    result = _cover_claims_node({"text": note, "claims": [note], "payload": drafted})
+    relationships = result["payload"]["memory_units"][0]["relationships"]
+    assert relationships == []
+    predicates = [
+        fact.get("predicate")
+        for unit in result["payload"]["memory_units"]
+        for fact in unit.get("facts") or []
+    ]
+    assert "girlfriend" not in predicates
+    statuses = [
+        event.get("status")
+        for unit in result["payload"]["memory_units"]
+        for event in unit.get("events") or []
+    ]
+    assert "planned" in statuses
+
+
+def test_answer_graph_uses_the_format_prompt():
+    seen: dict[str, str] = {}
+
+    def fake_chat(system_prompt: str, user_prompt: str, **kwargs):
+        seen["system"] = system_prompt
+        seen["user"] = user_prompt
+        return "Kasak Gohil is your girlfriend."
+
+    with (
+        patch.object(settings, "llm_provider", "auto"),
+        patch.object(settings, "gemini_api_key", "test-key"),
+        patch("app.services.brain._gemini_chat", side_effect=fake_chat),
+    ):
+        answer = run_answer("Who is my girlfriend?", ["Kasak Gohil is your girlfriend."])
+
+    assert answer == "Kasak Gohil is your girlfriend."
+    assert "Their question can be anything" in seen["system"]
+    assert "Let the question decide" in seen["system"]
+    assert "records and captures are the only source" in seen["system"]
+    assert "Question: Who is my girlfriend?" in seen["user"]
+    assert "Records and captures:" in seen["user"]
+
+
+def test_extraction_graph_covers_a_sentence_the_model_skipped():
+    def fake_chat(system_prompt: str, user_prompt: str, **kwargs):
+        assert "Claims to file" in user_prompt
+        assert "File only words and details" in user_prompt
+        assert "no closed list" in system_prompt
+        assert "Those are the only sources" in system_prompt
+        return '{"memory_units": []}'
+
+    with (
+        patch.object(settings, "gemini_api_key", "test-key"),
+        patch.object(settings, "gemini_model", "gemini-3.5-flash-lite"),
+        patch("app.services.brain._gemini_chat", side_effect=fake_chat),
+    ):
+        payload = run_extraction("Met Hemanth at the gate.", "2026-12-17T02:17:25Z")
+
+    assert "Hemanth" in str(payload)
+    assert "gate" in str(payload)

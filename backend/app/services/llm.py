@@ -17,49 +17,36 @@ class LLMUnavailableError(RuntimeError):
     """Raised when the local Ollama server is unreachable or returns an error."""
 
 
-_EXTRACTION_SYSTEM_PROMPT = """You are the Memory Palace structured extraction engine.
-Extract structured memory units from the user's raw text or transcript.
-Rules:
-1. Return ONLY valid JSON matching the schema below.
-2. Distinguish completed events (status: "occurred") from future plans/intentions (status: "planned").
-3. Person profiles accept only what the user explicitly said. Set epistemic_status to "stated". Do not emit inferred, uncertain, or guessed profile facts or relationships.
-4. Use "SELF" as the entity name when the user refers to themselves ("I", "my", "me").
-5. ONLY use `"type": "person"` for people the user personally knows or has directly met/interacted with (e.g., friends, family the user knows, colleagues, or someone the user directly met). If a person is ONLY mentioned indirectly through someone else (e.g., "Apparao's son Rohit", "Hemanth's girlfriend", "Rahul's cousin") and the user has NOT met or known them personally, do NOT emit them as `"type": "person"` — instead, record them as a fact on the known person's profile (e.g. subject: "Apparao", predicate: "son", object_value: "Rohit") or use `"type": "concept"` with `"personally_known": false`. Keep unnamed people distinct (e.g., name: "Rahul's cousin", is_named: false).
-6. Never classify vehicles, gadgets, electronics, or items (e.g. "Royal Enfield bike", "MacBook", "iPad", "mouse", "phone") as "person" — always use "object".
-7. Book/movie/song authors or public figures mentioned only as the creator of a work (e.g. "Can't Hurt Me by David Goggins") are NOT people the user knows — use type "author" (never "person").
-8. Person Profile Purity: For any person's "facts", ONLY extract enduring personal profile attributes about THAT person (personality traits, occupation/role, hometown/origin, birthday, core interests/likes, and key close family/relationship like `has_son: Rohit`). NEVER extract one-off conversational trivia, third-party tuition/fee/cost/price amounts (e.g. "around 8 lakhs"), or transient opinions/advice as profile facts on a person — keep those only in `content_text` so Q&A can still recall them. Never emit redundant or overlapping facts for the same detail, never use booleans ("true", "false", "yes", "no") as object_value, and never emit generic filler traits like "great" or "good".
-9. In "relationships", use a role only when the user named that role (friend, best friend, cousin, grandma, colleague, brother, sister, partner). Meeting, speaking to, visiting, or mentioning someone is not a role. Put those in "events".
-10. Distinguish a person's permanent hometown ("hometown" / "origin_location") from a place they temporarily traveled or visited from ("visited_from" / "traveled_from"). NEVER use "hometown", "origin_location", or "from" for a city someone merely came/traveled/visited from (e.g. "he came from Vijayanagaram" -> use "visited_from", NEVER "origin_location" or "hometown").
-11. Never invent facts, dates, or relationships not present in the text, and never emit placeholder values like "unknown_type" or bare timeframes ("1 to 5 years") as goals.
-12. Likes & Dislikes: Whenever the user mentions favorite foods, hobbies, interests, or things they enjoy or dislike, emit `subject: "SELF", predicate: "likes"` or `"dislikes"` (e.g. `likes: "cheese maggi"`, `likes: "learning guitar"`, `dislikes: "unsolicited career advice"`).
-13. Reminders & Deadlines: Emit a concise item in `"reminders"` whenever the user states a reminder, deadline, or time-bound intention (`"remind me to..."`, `"application deadline..."`, `"need to wish X on Jan 3"`, `"need to complete ... by tomorrow"`).
-14. Connections: Emit a relationship only when the recording itself names the role. Do not turn a mention, a meeting, or concern for someone into "friend", "acquaintance", or "family".
-15. Use the provided Recent Context to recognize when the user is naming or updating an earlier generic/unnamed mention (e.g. earlier memory mentioned "uncle" or "random uncle", and now the user says "that uncle's name is Apparao"). When an entity gives the real name for an earlier generic entity in Recent Context, include `"replaces_or_names": "<earlier generic name>"` on that entity.
+_EXTRACTION_SYSTEM_PROMPT = """Return only JSON in the shape below. The fields are the graph's storage shape. The words inside them come from the recording.
+
+Predicates and relation types are open. Name each one from what the recording says. The entity and event labels below are examples of the field, not a list of allowed topics. When none of them fits, use a short label that does fit, or "other".
+
+A preference the speaker states is a fact, with the thing they like or dislike copied as they said it. A reminder or deadline is an item in "reminders", with their time phrase kept. A plan is an event with status "planned".
 
 JSON Schema:
 {
   "memory_units": [
     {
-      "content_text": "concise faithful segment of the memory",
+      "content_text": "faithful segment of the recording, in the speaker's words",
       "knowledge_domain": "self | people | knowledge_experience | mixed",
       "importance": 0.5,
-      "raw_time_phrase": "optional original time phrase like 'next week' or 'in 2022'",
+      "raw_time_phrase": "the speaker's own time phrase, or null",
       "time_precision": "exact | day | week | month | year | vague | future_plan",
-      "event_time_iso": "optional ISO-8601 date/datetime if known, else null",
+      "event_time_iso": "ISO-8601 date or datetime when the recording gives one, else null",
       "entities": [
-        {"name": "string", "type": "person | place | organization | skill | book | object | goal | concept | other", "is_named": true, "personally_known": true, "replaces_or_names": "optional earlier generic entity name or null"}
+        {"name": "string", "type": "person | place | organization | skill | book | object | goal | concept | other", "is_named": true, "personally_known": true, "replaces_or_names": "earlier unnamed mention, or null"}
       ],
       "facts": [
-        {"subject": "SELF or entity name", "predicate": "snake_case_predicate", "object_value": "string", "object_entity": "optional entity name or null", "epistemic_status": "stated | inferred | uncertain", "confidence": 0.9}
+        {"subject": "SELF or the name in the recording", "predicate": "snake_case_predicate", "object_value": "the speaker's words", "object_entity": "optional name or null", "epistemic_status": "stated", "confidence": 0.9}
       ],
       "relationships": [
-        {"from": "entity name", "to": "entity name", "relation_type": "snake_case_relation", "epistemic_status": "stated | inferred | uncertain", "confidence": 0.9}
+        {"from": "entity name", "to": "entity name", "relation_type": "the role the recording names", "epistemic_status": "stated", "confidence": 0.9}
       ],
       "events": [
-        {"title": "string", "event_type": "meeting | trip | tournament | milestone | reflection | intention | experience", "status": "occurred | planned | uncertain", "location": "optional place name or null"}
+        {"title": "string", "event_type": "a short label for what happened or was planned", "status": "occurred | planned | uncertain", "location": "place name or null"}
       ],
       "reminders": [
-        {"title": "short action to remind user about", "raw_time_phrase": "optional time phrase or null", "due_at_iso": "optional ISO-8601 datetime or null"}
+        {"title": "the action the speaker wants remembered", "raw_time_phrase": "their time phrase or null", "due_at_iso": "ISO-8601 datetime or null"}
       ]
     }
   ]
@@ -112,6 +99,32 @@ def _use_gemini(provider: str | None = None) -> bool:
     return False
 
 
+# Models this key can call that still have free-tier quota, checked 17 Dec 2026.
+# 3.8 Flash is first. A model that does not answer is skipped for the next one.
+# Flash is about 20 requests a day. Flash Lite is about 500. Gemma is much higher.
+_FREE_TIER_GEMINI_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+)
+
+
+def _models_to_try(chosen_model: str, allow_substitute: bool) -> list[str]:
+    models = [chosen_model]
+    if not allow_substitute:
+        return models
+    for name in _FREE_TIER_GEMINI_MODELS:
+        if name not in models:
+            models.append(name)
+    return models
+
+
 def _gemini_chat(
     system_prompt: str,
     user_prompt: str,
@@ -120,6 +133,7 @@ def _gemini_chat(
     temperature: float = 0.1,
     timeout: float = 45.0,
     model: str | None = None,
+    allow_substitute: bool = True,
 ) -> str:
     """Call Gemini REST API using the configured API key and model."""
     gen_config: dict[str, Any] = {"temperature": temperature}
@@ -127,27 +141,41 @@ def _gemini_chat(
         gen_config["responseMimeType"] = "application/json"
 
     chosen_model = (model or settings.gemini_model).strip()
-    models_to_try = [chosen_model]
-    if chosen_model != "gemini-flash-lite-latest":
-        models_to_try.append("gemini-flash-lite-latest")
+    models_to_try = _models_to_try(chosen_model, allow_substitute)
 
     response = None
+    last_error: Exception | None = None
     for model_name in models_to_try:
-        response = httpx.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-            headers={"x-goog-api-key": settings.gemini_api_key.strip()},
-            json={
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": gen_config,
-            },
-            timeout=timeout,
-        )
-        if response.status_code in {404, 429, 503} and model_name != models_to_try[-1]:
+        try:
+            response = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                headers={"x-goog-api-key": settings.gemini_api_key.strip()},
+                json={
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": gen_config,
+                },
+                timeout=timeout,
+            )
+        except httpx.TransportError as exc:
+            last_error = exc
             continue
-        response.raise_for_status()
+        if response.status_code in {404, 429, 500, 503} and model_name != models_to_try[-1]:
+            last_error = httpx.HTTPStatusError(
+                f"{response.status_code} from {model_name}",
+                request=response.request,
+                response=response,
+            )
+            continue
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            last_error = exc
+            response = None
+            continue
         break
-    assert response is not None
+    if response is None:
+        raise LLMUnavailableError(f"Gemini request failed: {last_error}")
     data = response.json()
     candidates = data.get("candidates") or []
     if not candidates:
@@ -197,36 +225,15 @@ def extract_structured_memory(
     provider: str | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Extract structured memory units via the user's selected model, with a local fallback."""
-    context_block = f"Recent Context:\n{recent_context.strip()}\n\n" if recent_context and recent_context.strip() else ""
-    user_prompt = f"Recorded at: {recorded_at_iso}\n\n{context_block}Memory text:\n{text}"
-    chosen = (provider or settings.llm_provider or "auto").strip().lower()
-    if _use_gemini(chosen):
-        try:
-            content = _gemini_chat(
-                _EXTRACTION_SYSTEM_PROMPT,
-                user_prompt,
-                json_mode=True,
-                temperature=0.1,
-                timeout=90.0,
-                model=model if chosen == "gemini" else None,
-            )
-            return _parse_json_lenient(content)
-        except Exception as exc:
-            if chosen == "gemini":
-                raise LLMUnavailableError(f"Gemini extraction failed: {exc}") from exc
-    try:
-        content = _ollama_chat(
-            model=model or settings.ollama_extract_model,
-            system_prompt=_EXTRACTION_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            json_mode=True,
-            temperature=0.1,
-            timeout=180.0,
-        )
-        return _parse_json_lenient(content)
-    except Exception as exc:
-        raise LLMUnavailableError(f"Ollama extraction failed: {exc}") from exc
+    """Extract structured memory units with the LangGraph extraction pipeline.
+
+    Gemini is the only model. A local model is not a fallback. provider and model
+    are accepted so older callers keep working; extraction always walks the free-tier list.
+    """
+    del provider, model
+    from app.services.brain import run_extraction
+
+    return run_extraction(text, recorded_at_iso, recent_context)
 
 
 def extract_memory_from_photo(
@@ -254,7 +261,7 @@ def extract_memory_from_photo(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
                 headers={"x-goog-api-key": settings.gemini_api_key.strip()},
                 json={
-                    "systemInstruction": {"parts": [{"text": _EXTRACTION_SYSTEM_PROMPT}]},
+                    "systemInstruction": {"parts": [{"text": _extraction_prompt()}]},
                     "contents": [
                         {
                             "role": "user",
@@ -338,6 +345,12 @@ def _format_history_block(history: list[dict[str, str]] | None) -> str:
     return ("Recent Conversation:\n" + "\n".join(lines) + "\n\n") if lines else ""
 
 
+def _extraction_prompt() -> str:
+    from app.services.brain import EXTRACTION_PROMPT
+
+    return str(EXTRACTION_PROMPT.format_messages(recorded_at="", context_block="", claims="", text="")[0].content)
+
+
 def synthesize_grounded_answer(
     question: str,
     evidence_blocks: list[str],
@@ -345,63 +358,10 @@ def synthesize_grounded_answer(
     provider: str | None = None,
     model: str | None = None,
 ) -> str:
-    """Synthesize a natural-language answer strictly from retrieved evidence blocks."""
-    joined_evidence = "\n\n".join(evidence_blocks)
-    history_block = _format_history_block(history)
-    system_prompt = (
-        "You are Mimo, the user's personal memory assistant. "
-        "CRITICAL PERSPECTIVE RULE: In the evidence, 'SELF', 'I', and 'my' refer to the USER, NOT to you (Mimo). "
-        "Always address the user as 'you' / 'your' (e.g., 'You met Rahul', 'Your friend Manindra'). "
-        "NEVER say 'I met...' or 'my friend...' when referring to the user's memories. "
-        "Use Recent Conversation to resolve pronouns ('he', 'she', 'him', 'her', 'they') and follow-up clarifications (e.g. if the user previously asked 'what does he do?' and now replies with a name). "
-        "CONCISENESS & RELEVANCE RULE: Never dump all facts at once. Match the scope of the user's question: "
-        "(1) If the user just types a name (e.g. 'mani') or asks 'who is X?' / 'do I know X?', give a brief 1-sentence answer (who they are / your relationship + 1 key highlight at most), and optionally offer to share more if they want. "
-        "(2) If the user asks a specific question (e.g. 'when is his birthday?', 'where is he from?'), answer ONLY that question directly in 1 sentence — do not add unasked facts. "
-        "(3) Only share full details when the user explicitly asks for everything or more details ('tell me more', 'in detail', 'what else'). "
-        "Never include raw source IDs, UUIDs, brackets, markdown, or technical metadata. "
-        "Write one or two plain sentences. Do not ask if they want more, and do not say 'let me know'. "
-        "If the user asks a specific detail about a known person (like their job/occupation) and that specific detail is not in the evidence, state clearly that it wasn't recorded without dumping unrelated trivia. "
-        "If the user asks broadly about themselves (e.g. 'tell me about myself'), give a concise 2-3 sentence personality and profile summary (their character, core interests, and goals) rather than listing every individual task, chore, or transient event. "
-        "If the evidence does not answer the question, simply say you couldn't find a record of it. "
-        "Never add a personality, a value, or a feeling that is not written in the evidence. "
-        "A fact stays with the subject named on that line. Do not give one person's job, place, or relationship to someone else, or to the user. "
-        "Never invent a person, place, date, or event that is not in the evidence. "
-        "Never merge two separate memories into one event. "
-        "Never turn a plan, a joke, a wish, or an intention into something that already happened. "
-        "Words like 'maybe', 'one day', or 'I want to' are not a current fact. "
-        "'I might one day sing for my girlfriend' does not mean the user has a girlfriend now. "
-        "If a year corridor says more memories exist than the lines you were shown, say how many were filed and do not fill the gaps."
-    )
-    user_prompt = f"{history_block}Question: {question}\n\nRetrieved Evidence:\n{joined_evidence}"
-    chosen = (provider or settings.llm_provider or "auto").strip().lower()
-    if _use_gemini(chosen):
-        try:
-            text = _gemini_chat(
-                system_prompt,
-                user_prompt,
-                temperature=0.1,
-                timeout=45.0,
-                model=model if chosen == "gemini" else None,
-            )
-            if text:
-                return text
-        except Exception:
-            if chosen == "gemini":
-                return "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
-    try:
-        text = _ollama_chat(
-            model=(model or settings.ollama_model) if chosen == "ollama" else settings.ollama_model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=0.1,
-            timeout=180.0,
-        )
-        if text:
-            return text
-        return "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
-    except Exception:
-        # Deterministic grounded fallback when LLM is offline
-        return "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
+    """Phrase an answer from graph evidence with the LangGraph answer pipeline."""
+    from app.services.brain import run_answer
+
+    return run_answer(question, evidence_blocks, history, provider, model)
 
 
 def reply_conversational(
@@ -420,11 +380,10 @@ def reply_conversational(
     system_prompt = (
         "You are Mimo, the user's calm and friendly personal memory assistant. "
         f"{name_hint} {time_hint} "
-        "You help the user capture, organize, and recall THEIR memories — those memories belong to the user, not to you. "
-        "Reply naturally, helpfully, and concisely (1-2 sentences) to casual greetings, routine everyday questions, or general chat. "
-        "If the user is reacting to the last message, answer that reaction in one sentence. Do not retell their notes. "
-        "Never add a name, a tool, a plan, or a feeling that is not already in the conversation. "
-        "Never claim the user's friends, places, or experiences as your own, and never invent any memories."
+        "You help this person capture, organize, and recall their memories. Those memories belong to them. "
+        "This turn has no records and no captures attached. Reply in plain speech to a greeting or a remark about the last message. "
+        "A greeting stays short. Do not retell their notes, and do not answer a question about their life, people, places, or past from general knowledge. "
+        "Do not add a name, a plan, or a feeling that is not already in the conversation."
     )
     chosen = (provider or settings.llm_provider or "auto").strip().lower()
     try:

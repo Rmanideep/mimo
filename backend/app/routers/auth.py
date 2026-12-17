@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.deps import get_current_user_id, sign_token
 from app.models import OtpChallenge, User
+from app.services.learning import sync_self_profile
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
@@ -197,6 +198,7 @@ def update_user_basics(
     if payload.llm_model is not None:
         prefs["llm_model"] = payload.llm_model.strip()
     user.settings_json = prefs
+    sync_self_profile(db, user.id, user.display_name, user.gender, user.date_of_birth)
     db.commit()
     db.refresh(user)
     return _serialize_user(user)

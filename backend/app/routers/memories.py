@@ -47,7 +47,7 @@ def capture_text_memory(
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ) -> MemoryRead:
-    """Capture or idempotently sync a text memory."""
+    """Capture a text memory. Plain facts are linked at once; the model extract follows."""
     source = create_text_memory(db, user_id, payload)
     if settings.auto_extract and source.processing_status == "transcribed":
         background_tasks.add_task(run_extraction_job, source.id)
@@ -169,6 +169,10 @@ def update_text_memory(
     db.commit()
     if text_changed:
         extract_source_knowledge(db, source)
+        from app.services.learning import absorb_record
+
+        absorb_record(db, user_id, source.raw_text or source.transcript_text or "", source.id)
+        db.commit()
     db.refresh(source)
     return to_memory_read(source)
 
@@ -191,18 +195,18 @@ def retry_transcription(
 @router.post("/{source_id}/extract", response_model=MemoryRead)
 def trigger_extraction(
     source_id: str,
-    background_tasks: BackgroundTasks,
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ) -> MemoryRead:
-    """Trigger or re-run structured knowledge extraction on a memory."""
+    """Re-file a memory in the knowledge graph before returning."""
     source = _get_active_source(db, source_id, user_id)
     if not (source.raw_text or source.transcript_text):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Memory has no text or transcript to extract from",
         )
-    background_tasks.add_task(run_extraction_job, source.id)
+    extract_source_knowledge(db, source)
+    db.refresh(source)
     return to_memory_read(source)
 
 

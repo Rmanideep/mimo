@@ -812,13 +812,30 @@ def test_gemini_provider_routing():
         patch("app.services.llm.httpx.post", side_effect=fake_post),
     ):
         extracted = llm.extract_structured_memory("Met Hemanth", "2026-12-16T12:00:00Z")
-        assert extracted == {"memory_units": []}
+        assert "Hemanth" in str(extracted)
         ans = llm.synthesize_grounded_answer("Who?", ["Hemanth is your friend"])
         assert ans == "Gemini grounded reply"
 
     assert len(calls) == 2
     assert "gemini-2.5-flash:generateContent" in calls[0][0]
     assert calls[0][1]["headers"]["x-goog-api-key"] == "test-gem-key"
+
+    failed: list[str] = []
+
+    def failing_post(url: str, **kwargs):
+        failed.append(url)
+        raise RuntimeError("gemini down")
+
+    with (
+        patch.object(settings, "gemini_api_key", "test-gem-key"),
+        patch.object(settings, "gemini_model", "gemini-3.8-flash"),
+        patch("app.services.llm.httpx.post", side_effect=failing_post),
+    ):
+        with pytest.raises(llm.LLMUnavailableError):
+            llm.extract_structured_memory("Met Hemanth", "2026-12-16T12:00:00Z")
+    assert failed
+    assert all("generativelanguage.googleapis.com" in url for url in failed)
+    assert all("11434" not in url for url in failed)
 
 
 def test_edit_memory_resyncs_knowledge_graph(client: TestClient):
@@ -883,6 +900,259 @@ def test_edit_memory_resyncs_knowledge_graph(client: TestClient):
     owned = [p["item"] for p in self_prof["possessions"]]
     assert "Portronics" in owned
     assert "4 tonics" not in owned
+
+
+def test_the_graph_is_the_vault_for_add_edit_and_delete(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """A memory is filed in the one graph as it is saved, replaced, or removed."""
+    monkeypatch.setattr(settings, "auto_extract", True)
+    bought = {
+        "memory_units": [{
+            "content_text": "Bought a blue kettle.",
+            "knowledge_domain": "objects",
+            "entities": [],
+            "facts": [
+                {"subject": "SELF", "predicate": "owns", "object_value": "blue kettle", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    replaced = {
+        "memory_units": [{
+            "content_text": "Bought a red kettle.",
+            "knowledge_domain": "objects",
+            "entities": [],
+            "facts": [
+                {"subject": "SELF", "predicate": "owns", "object_value": "red kettle", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=[bought, replaced]),
+    ):
+        created = client.post(
+            "/api/v1/memories/text",
+            json={"client_id": "vault-kettle", "raw_text": "I bought a blue kettle."},
+        )
+        assert created.status_code == 201
+        sid = created.json()["id"]
+        owned = [item["item"] for item in client.get("/api/v1/self-profile").json()["possessions"]]
+        assert "blue kettle" in owned
+
+        updated = client.patch(f"/api/v1/memories/{sid}", json={"raw_text": "I bought a red kettle."})
+        assert updated.status_code == 200
+
+    owned = [item["item"] for item in client.get("/api/v1/self-profile").json()["possessions"]]
+    assert "red kettle" in owned
+    assert "blue kettle" not in owned
+
+    removed = client.delete(f"/api/v1/memories/{sid}")
+    assert removed.status_code == 204
+    owned = [item["item"] for item in client.get("/api/v1/self-profile").json()["possessions"]]
+    assert "red kettle" not in owned
+    assert "blue kettle" not in owned
+
+    asked = client.post("/api/v1/ask", json={"question": "what do I own"})
+    assert asked.status_code == 200
+    assert "kettle" not in asked.json()["answer"].lower()
+
+    from app.services.retrieval import _vault_blocks
+
+    mixed = [
+        "[abc] Fact: You owns = red kettle",
+        "[abc] Memory: I bought a blue kettle.",
+    ]
+    kept = _vault_blocks(mixed, ["kettle"])
+    assert kept == ["[abc] Fact: You owns = red kettle"]
+    assert _vault_blocks(["[abc] Memory: I bought a blue kettle."], ["kettle"]) == [
+        "[abc] Memory: I bought a blue kettle."
+    ]
+
+
+def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
+    """Saving a film files it as a movie. The count reads those graph nodes."""
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "movie-jack",
+            "raw_text": "And I'm also watching, maybe re-watching a movie called Jack Reacher.",
+            "recorded_at": "2026-12-16T18:53:52Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "movie-chor",
+            "raw_text": (
+                "I am right now watching a two-part film which is called as Chor Nikkal Ke Baga "
+                "on Netflix which is starring Vicky Kaushal's brother and Yami Gautram Dal."
+            ),
+            "recorded_at": "2026-12-17T08:35:33Z",
+        },
+    )
+    titles = sorted(
+        row["canonical_name"]
+        for row in client.get("/api/v1/entities", params={"entity_type": "movie"}).json()
+    )
+    assert titles == ["Chor Nikkal Ke Baga", "Jack Reacher"]
+
+    seen: list[list[str]] = []
+
+    def fake_phrase(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        seen.append(evidence_blocks)
+        if "starring" in question.lower():
+            text = "\n".join(evidence_blocks)
+            memory = text.split("Question:", 1)[-1]
+            assert "Yami Gautram Dal" in memory
+            assert "Jack Reacher" not in memory
+            assert "recorded" in memory
+            assert "no photo" in memory
+            assert "Chat:" in text
+            return "Yes. Chor Nikkal Ke Baga stars Yami Gautram Dal, recorded with that note."
+        text = "\n".join(evidence_blocks)
+        assert "Jack Reacher" in text
+        assert "Chor Nikkal Ke Baga" in text
+        assert "recorded" in text
+        assert "no photo" in text
+        return "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_phrase):
+        asked = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"})
+        assert asked.status_code == 200
+        assert asked.json()["answer"] == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+        assert len(asked.json()["citations"]) == 2
+
+        cast = client.post(
+            "/api/v1/ask",
+            json={
+                "question": "have i watched movie starring yami gowtham if yes, which time did i watch it?",
+                "history": [
+                    {"role": "user", "text": "How many movies did I watch?"},
+                    {"role": "mimo", "text": "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."},
+                ],
+            },
+        ).json()
+        assert cast["answer"] == "Yes. Chor Nikkal Ke Baga stars Yami Gautram Dal, recorded with that note."
+        assert len(cast["citations"]) == 1
+
+    with patch(
+        "app.services.retrieval.synthesize_grounded_answer",
+        return_value="I couldn't find a record of that in your memories.",
+    ):
+        fallback = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"}).json()
+        assert fallback["answer"] == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+
+    who = client.post("/api/v1/ask", json={"question": "who is jack?"}).json()
+    assert who["answer"] == "Jack Reacher is a movie you were watching. There's no person by that name."
+    assert "show" not in who["answer"].lower()
+
+    with patch(
+        "app.services.retrieval.synthesize_grounded_answer",
+        return_value="I couldn't find a record of that in your memories.",
+    ):
+        starred = client.post(
+            "/api/v1/ask",
+            json={"question": "who starred in chor nikkal ke baga movie?"},
+        ).json()
+    assert "Yami Gautram Dal" in starred["answer"]
+    assert "Vicky Kaushal's brother" in starred["answer"]
+    assert "no movie recorded" not in starred["answer"].lower()
+
+
+def test_extraction_copy_fixes_ordinary_spelling_and_keeps_names():
+    from app.services.note_tidy import tidy_for_extraction
+
+    tidied = tidy_for_extraction(
+        "I recieve a note. Kasak Gohil is in Sulur. We went to the dock for a rabbi's booster.",
+        ["Kasak Gohil", "Sulur"],
+    )
+    assert "receive" in tidied
+    assert "Kasak Gohil" in tidied
+    assert "Sulur" in tidied
+    assert "dock" in tidied
+    assert "rabbi's" in tidied
+    assert tidy_for_extraction("She's five feet six inches.") == "She's five feet six inches."
+
+
+def test_a_cleaned_note_is_saved_and_then_extracted(client: TestClient):
+    created = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "tidy-save", "raw_text": "I recieve a gift from Kasak."},
+    ).json()
+    with patch("app.services.extraction.extract_structured_memory", return_value={"memory_units": []}):
+        assert client.post(f"/api/v1/memories/{created['id']}/extract").status_code == 200
+    saved = client.get(f"/api/v1/memories/{created['id']}").json()
+    assert saved["raw_text"] == "I receive a gift from Kasak."
+
+
+def test_called_as_does_not_invent_a_nickname(client: TestClient):
+    from app.services.learning import parse_statements
+
+    assert parse_statements("I'm building an app which is called as MIMO.") == []
+
+
+def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "wish-girlfriend",
+            "raw_text": "Maybe one day I'll sing a song for my girlfriend.",
+        },
+    )
+    missing = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
+    assert missing["answer"] == "There's no record of you having a girlfriend."
+
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "kasak-note",
+            "raw_text": (
+                "I miss college. I miss fourth year. I miss my girlfriend, Kasak Gohil. "
+                "She's beautiful. She's five feet six inches. She's picky. She's talkative. "
+                "But she's always happy and disciplined. I like how she used to smell. I love her. I miss her."
+            ),
+        },
+    )
+    who = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
+    assert who["answer"] == "Kasak Gohil is your girlfriend."
+    confirm = client.post(
+        "/api/v1/ask",
+        json={"question": "but kasak gohil is my girlfriend right?"},
+    ).json()
+    assert "Kasak Gohil" in confirm["answer"]
+    assert "girlfriend" in confirm["answer"].lower()
+    assert confirm["answer"].lower().startswith("yes")
+
+    slipped = client.post("/api/v1/ask", json={"question": "who is m ygirlfriend?"}).json()
+    assert slipped["answer"] == "Kasak Gohil is your girlfriend."
+    assert "Hemanth" not in slipped["answer"]
+    assert "Delhi" not in slipped["answer"]
+
+    history = [
+        {"role": "user", "text": "who is my girlfriend?"},
+        {"role": "mimo", "text": "Kasak Gohil is your girlfriend."},
+    ]
+    seen: list[str] = []
+
+    def fake_phrase(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        seen.append(text)
+        assert "cheese" not in text.lower()
+        assert "I miss college" not in text
+        assert "beautiful" in text
+        return "Kasak Gohil is beautiful, picky, and five feet six inches."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_phrase):
+        like = client.post("/api/v1/ask", json={"question": "how is she like ?", "history": history}).json()
+        about = client.post("/api/v1/ask", json={"question": "tell me about her?", "history": history}).json()
+    for reply in (like, about):
+        assert reply["answer"] == "Kasak Gohil is beautiful, picky, and five feet six inches."
+        assert "I miss college" not in reply["answer"]
 
 
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):
@@ -1804,3 +2074,475 @@ def test_my_personality_does_not_use_someone_elses_traits(client: TestClient):
     assert own == "Your personality is calm."
     assert missing == "There's no personality recorded for you."
     assert "Jathin" not in own and "Jathin" not in missing
+
+
+def test_name_followup_stays_on_the_last_note_and_complaints_do_not_invent(client: TestClient):
+    """'His' means the last reply. A complaint is not a reason to read out another note."""
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "unnamed-dog",
+            "raw_text": "I have a golden retriever dog that was born on October 15th of last year.",
+            "recorded_at": "2025-10-15T10:00:00Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-note",
+            "raw_text": (
+                "My best friend name is Jathin and he is a flying officer in Indian Air Force. "
+                "Right now he is in Sulur in Tamil Nadu. He is flying Tejas. "
+                "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+            ),
+            "recorded_at": "2026-12-01T10:00:00Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "gate-note",
+            "raw_text": (
+                "I am kind of lazy and I don't know what's happening to me. "
+                "I want to start up a company. It's 7 in the morning in December and I need to prepare for the GATE exam."
+            ),
+            "recorded_at": "2026-12-16T07:00:00Z",
+        },
+    )
+    history = [
+        {"role": "user", "text": "do I have a dog"},
+        {
+            "role": "mimo",
+            "text": "Yes, you have a golden retriever dog that was born on October 15th of last year.",
+        },
+    ]
+    named = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
+    assert "no name recorded" in named["answer"].lower()
+    assert "Jathin" not in named["answer"]
+    assert "Tejas" not in named["answer"]
+    assert "Sulur" not in named["answer"]
+
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "named-dog",
+            "raw_text": "The golden retriever is named Bruno.",
+            "recorded_at": "2025-10-16T10:00:00Z",
+        },
+    )
+    known = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
+    assert known["answer"] == "His name is Bruno."
+    assert "Jathin" not in known["answer"]
+
+    outrage = client.post("/api/v1/ask", json={"question": "?what thehell", "history": history}).json()
+    assert outrage["answer"] == "I didn't understand that. Could you ask the question again?"
+    assert "sorry" not in outrage["answer"].lower()
+    assert "Jathin" not in outrage["answer"]
+
+    junk = client.post("/api/v1/ask", json={"question": "asdfgh ??"}).json()
+    assert junk["answer"] == "I didn't understand that. Could you ask the question again?"
+
+    asked_again = history + [
+        {"role": "user", "text": "whats his name"},
+        {"role": "mimo", "text": named["answer"]},
+    ]
+    pressing = client.post(
+        "/api/v1/ask",
+        json={"question": "i am asking you do u know it ?", "history": asked_again},
+    ).json()
+    assert "no name recorded" in pressing["answer"].lower()
+    assert "GATE" not in pressing["answer"]
+    assert "lazy" not in pressing["answer"]
+    assert "Jathin" not in pressing["answer"]
+
+
+def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
+    """'When' and 'time' read the clock on the note under discussion."""
+    dog = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "dog-bitten",
+            "raw_text": "My golden retriever dog was bitten.",
+            "recorded_at": "2026-12-17T08:10:00Z",
+        },
+    ).json()
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "uncle-tcs",
+            "raw_text": "Met an unsolicited uncle advising me to join a company like TCS or Wipro, which I strongly disliked.",
+            "recorded_at": "2026-12-10T04:00:00Z",
+        },
+    )
+    client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "gate-morning",
+            "raw_text": "I need to prepare for the GATE exam. It's 7 in the morning.",
+            "recorded_at": "2026-12-16T01:30:00Z",
+        },
+    )
+    history = [
+        {"role": "user", "text": "what happened to my dog"},
+        {"role": "mimo", "text": "Your golden retriever dog was bitten."},
+    ]
+    asked = [
+        "okay when did this happen?",
+        "u can chdeck the date of the memory righthand time too",
+        "the memory is record at which time ?",
+        "i ment the dog bitten memory is recorded when?",
+        "time",
+    ]
+    # "time" is asked after Mimo has already said when the dog note was recorded.
+    spoken = list(history)
+    for question in asked:
+        got = client.post("/api/v1/ask", json={"question": question, "history": spoken}).json()
+        assert "December 17, 2026" in got["answer"], got["answer"]
+        assert "recorded" in got["answer"].lower()
+        assert " AM" in got["answer"] or " PM" in got["answer"]
+        assert "GATE" not in got["answer"]
+        assert "Wipro" not in got["answer"]
+        assert "TCS" not in got["answer"]
+        assert got["citations"][0]["source_id"] == dog["id"]
+        spoken = spoken + [
+            {"role": "user", "text": question},
+            {
+                "role": "mimo",
+                "text": got["answer"],
+                "source_ids": [item["source_id"] for item in got["citations"][:3]],
+            },
+        ]
+
+    # The reply text no longer has to contain "dog". The source id is enough.
+    by_id = client.post(
+        "/api/v1/ask",
+        json={
+            "question": "time",
+            "history": [
+                {"role": "user", "text": "and the clock?"},
+                {"role": "mimo", "text": "Noted.", "source_ids": [dog["id"]]},
+            ],
+        },
+    ).json()
+    assert "December 17, 2026" in by_id["answer"]
+    assert by_id["citations"][0]["source_id"] == dog["id"]
+    assert "GATE" not in by_id["answer"]
+    assert "7 in the morning" not in by_id["answer"]
+
+    held = [
+        {"role": "user", "text": "what happened to my dog"},
+        {"role": "mimo", "text": "Your golden retriever dog was bitten.", "source_ids": [dog["id"]]},
+    ]
+    named = client.post("/api/v1/ask", json={"question": "whats his name", "history": held}).json()
+    assert "no name recorded" in named["answer"].lower()
+    assert named["citations"][0]["source_id"] == dog["id"]
+    assert "Jathin" not in named["answer"]
+    assert "GATE" not in named["answer"]
+    assert "Wipro" not in named["answer"]
+
+    missing = client.post("/api/v1/ask", json={"question": "where does he live", "history": held}).json()
+    assert missing["answer"] == "That isn't in this note."
+    assert missing["citations"][0]["source_id"] == dog["id"]
+    assert "GATE" not in missing["answer"]
+    assert "Wipro" not in missing["answer"]
+
+    switched = client.post(
+        "/api/v1/ask",
+        json={"question": "the gate exam memory is recorded when?", "history": held},
+    ).json()
+    assert switched["citations"][0]["source_id"] != dog["id"]
+    assert "recorded on" in switched["answer"].lower()
+    assert "golden" not in switched["answer"].lower()
+    assert "Wipro" not in switched["answer"]
+
+
+def test_a_shorter_name_does_not_take_someone_elses_birthday(client: TestClient):
+    """Mani and Manendra both have a tiffin shop. Mani's birthday stays Mani's."""
+    from app.services.retrieval import _fact_sentence, _name_the_record_uses, _text_term_hits
+
+    assert _text_term_hits("Manendra birthday is January 3rd", ["mani"]) == 0
+    assert _text_term_hits("cheese maggie", ["maggi"]) == 1
+    assert _text_term_hits("Manendra", ["manindra"]) == 1
+    assert _fact_sentence("Jathin", "flies", "Tejas") == "Jathin flies Tejas."
+    mani_note = "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+    assert _name_the_record_uses("Manendra", mani_note, "January 3rd") == "Mani"
+    assert (
+        _name_the_record_uses("Manendra", "His name is Manendra. He has a tiffin shop too.", "tiffin shop")
+        == "Manendra"
+    )
+
+    manendra_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "manendra-note",
+            "raw_text": "His name is Manendra. He is from Yelamanchili. He has a tiffin shop too.",
+            "recorded_at": "2026-12-15T11:00:00Z",
+        },
+    ).json()["id"]
+    mani_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "mani-birthday",
+            "raw_text": mani_note,
+            "recorded_at": "2026-12-15T16:00:00Z",
+        },
+    ).json()["id"]
+    manendra_extract = {
+        "memory_units": [{
+            "content_text": "His name is Manendra. He is from Yelamanchili. He has a tiffin shop too.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Manendra", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Manendra", "predicate": "origin_location", "object_value": "Yelamanchili", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    # The model guessed Manendra because of the shared shop. The recording says Mani.
+    mani_extract = {
+        "memory_units": [{
+            "content_text": mani_note,
+            "knowledge_domain": "people",
+            "entities": [{"name": "Manendra", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Manendra", "predicate": "birthday", "object_value": "January 3rd", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "Manendra", "predicate": "owns", "object_value": "tiffin shop", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=[manendra_extract, mani_extract]),
+    ):
+        assert client.post(f"/api/v1/memories/{manendra_id}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{mani_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    manendra = next(person for person in people if person["canonical_name"] == "Manendra")
+    detail = client.get(f"/api/v1/entities/{manendra['id']}").json()
+    assert all(fact["predicate"] != "birthday" for fact in detail["facts"])
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        mani_birthday = client.post("/api/v1/ask", json={"question": "when is Mani's birthday"}).json()
+        manendra_birthday = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
+
+    assert mani_birthday["answer"] == "Mani's birthday is January 3rd."
+    assert "Manendra" not in mani_birthday["answer"]
+    assert mani_birthday["citations"][0]["source_id"] == mani_id
+    assert "January" not in manendra_birthday["answer"]
+    assert "Manendra" in manendra_birthday["answer"]
+
+
+def test_a_nickname_joins_the_person_in_the_graph(client: TestClient):
+    """Saying or saving a nickname makes both names one person, including facts already recorded."""
+    mani_note = "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+    manendra_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "manendra-real",
+            "raw_text": "His name is Manendra. He is from Yelamanchili.",
+            "recorded_at": "2026-12-15T11:00:00Z",
+        },
+    ).json()["id"]
+    mani_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "mani-real",
+            "raw_text": mani_note,
+            "recorded_at": "2026-12-15T16:00:00Z",
+        },
+    ).json()["id"]
+    extracts = [
+        {
+            "memory_units": [{
+                "content_text": "His name is Manendra. He is from Yelamanchili.",
+                "knowledge_domain": "people",
+                "entities": [{"name": "Manendra", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Manendra", "predicate": "origin_location", "object_value": "Yelamanchili", "epistemic_status": "stated", "confidence": 0.9},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": mani_note,
+                "knowledge_domain": "people",
+                "entities": [{"name": "Mani", "type": "person", "is_named": True}],
+                "facts": [
+                    {"subject": "Mani", "predicate": "birthday", "object_value": "January 3rd", "epistemic_status": "stated", "confidence": 0.9},
+                ],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{manendra_id}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{mani_id}/extract").status_code == 200
+
+    told = client.post("/api/v1/ask", json={"question": "Manendra's nickname is Mani"}).json()
+    assert "nickname" in told["answer"].lower()
+    assert "same person" in told["answer"].lower()
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        by_nickname = client.post("/api/v1/ask", json={"question": "when is Mani's birthday"}).json()
+        by_name = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
+
+    assert by_nickname["answer"] == "Mani's birthday is January 3rd."
+    assert by_name["answer"] == "Manendra's birthday is January 3rd."
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    names = [person["canonical_name"] for person in people]
+    assert "Manendra" in names
+    assert "Mani" not in names
+    manendra = next(person for person in people if person["canonical_name"] == "Manendra")
+    assert "Mani" in manendra["aliases"]
+
+
+def test_editing_a_profile_nickname_joins_the_other_person(client: TestClient):
+    """Saving a nickname on a profile pulls that person's facts onto the same profile."""
+    mani_note = "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
+    manendra_id = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "profile-manendra", "raw_text": "His name is Manendra.", "recorded_at": "2026-12-15T11:00:00Z"},
+    ).json()["id"]
+    mani_id = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "profile-mani", "raw_text": mani_note, "recorded_at": "2026-12-15T16:00:00Z"},
+    ).json()["id"]
+    extracts = [
+        {"memory_units": [{"content_text": "His name is Manendra.", "knowledge_domain": "people", "entities": [{"name": "Manendra", "type": "person", "is_named": True}], "facts": [], "relationships": [], "events": [], "reminders": []}]},
+        {"memory_units": [{"content_text": mani_note, "knowledge_domain": "people", "entities": [{"name": "Mani", "type": "person", "is_named": True}], "facts": [{"subject": "Mani", "predicate": "birthday", "object_value": "January 3rd", "epistemic_status": "stated", "confidence": 0.9}], "relationships": [], "events": [], "reminders": []}]},
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{manendra_id}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{mani_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    manendra = next(person for person in people if person["canonical_name"] == "Manendra")
+    saved = client.patch(f"/api/v1/entities/{manendra['id']}", json={"aliases": ["Mani"]})
+    assert saved.status_code == 200
+    assert "Mani" in saved.json()["aliases"]
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        asked = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
+    assert asked["answer"] == "Manendra's birthday is January 3rd."
+
+
+def test_a_small_edit_replaces_what_ask_says(client: TestClient):
+    """A correction, a profile line, or your own birthday wins over the old note."""
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jathin-edit",
+            "raw_text": "Jathin is a flying officer.",
+            "recorded_at": "2026-12-15T12:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Jathin is a flying officer.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Jathin", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Jathin", "predicate": "occupation", "object_value": "flying officer", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    jathin = next(person for person in people if person["canonical_name"] == "Jathin")
+    detail = client.get(f"/api/v1/entities/{jathin['id']}").json()
+    occupation = next(fact for fact in detail["facts"] if fact["predicate"] == "occupation")
+    corrected = client.patch(
+        f"/api/v1/facts/{occupation['id']}",
+        json={"object_value": "harbour pilot"},
+    )
+    assert corrected.status_code == 200
+    described = client.patch(
+        f"/api/v1/entities/{jathin['id']}",
+        json={"description": "keeps a blue notebook"},
+    )
+    assert described.status_code == 200
+    mine = client.patch("/api/v1/auth/me", json={"display_name": "Manideep", "date_of_birth": "1998-04-02"})
+    assert mine.status_code == 200
+
+    with patch("app.services.retrieval.embed_text", return_value=None):
+        who = client.post("/api/v1/ask", json={"question": "who is Jathin"}).json()
+        birthday = client.post("/api/v1/ask", json={"question": "what's my birthday"}).json()
+
+    assert "harbour pilot" in who["answer"].lower()
+    assert "flying officer" not in who["answer"].lower()
+    assert "blue notebook" in who["answer"].lower()
+    assert "1998-04-02" in birthday["answer"]
+
+
+def test_question_keywords_open_the_linked_capture(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "gate-key",
+            "raw_text": "The gate key is under the blue pot.",
+            "recorded_at": "2026-12-17T02:17:25Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "The gate key is under the blue pot.",
+            "knowledge_domain": "self",
+            "entities": [{"name": "gate", "type": "object", "is_named": True}],
+            "facts": [{
+                "subject": "SELF",
+                "predicate": "keeps_key",
+                "object_value": "under the blue pot at the gate",
+                "epistemic_status": "stated",
+                "confidence": 0.9,
+            }],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    seen: dict[str, list[str]] = {}
+
+    def fake_phrase(question: str, evidence: list[str], **kwargs):
+        seen["evidence"] = evidence
+        return "The gate key is under the blue pot."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_phrase):
+        answer = client.post("/api/v1/ask", json={"question": "where is the gate key"}).json()
+
+    assert answer["status"] == "answered"
+    blob = "\n".join(seen["evidence"])
+    assert "under the blue pot at the gate" in blob
+    assert "Capture:" in blob
+    assert "The gate key is under the blue pot." in blob

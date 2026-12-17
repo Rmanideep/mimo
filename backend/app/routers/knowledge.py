@@ -26,6 +26,7 @@ from app.models import (
     Reminder,
     Source,
 )
+from app.services.learning import find_person, fold_aliases, fold_person_into, note_user_edit
 from app.services.profile_canon import family_lines, fully_supported, self_portrait_lines
 from app.schemas import (
     DisambiguationRead,
@@ -117,8 +118,27 @@ def update_entity(
     if payload.aliases is not None:
         cleaned_aliases = [a.strip() for a in payload.aliases if a.strip() and a.strip().lower() != entity.canonical_name.lower()]
         entity.aliases = list(dict.fromkeys(cleaned_aliases))
+        fold_aliases(db, user_id, entity)
     if payload.description is not None:
         entity.description = payload.description
+        text = payload.description.strip()
+        current = db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.subject_entity_id == entity.id,
+                Fact.predicate == "background",
+                Fact.valid_until.is_(None),
+            )
+        ).all()
+        if text:
+            note_user_edit(db, user_id, entity, "background", text, fact=current[0] if current else None)
+            for extra in current[1:]:
+                extra.epistemic_status = "retracted"
+                extra.valid_until = datetime.now(timezone.utc)
+        else:
+            for fact in current:
+                fact.epistemic_status = "retracted"
+                fact.valid_until = datetime.now(timezone.utc)
     if payload.avatar_url is not None:
         entity.avatar_url = payload.avatar_url
     if payload.latitude is not None:
@@ -166,6 +186,9 @@ def add_entity_fact(
         if val and val.lower() not in {a.lower() for a in aliases} and val.lower() != entity.canonical_name.lower():
             aliases.append(val)
             entity.aliases = aliases
+            other = find_person(db, user_id, val)
+            if other is not None and other.id != entity.id and other.canonical_name.lower() == val.lower():
+                fold_person_into(db, user_id, other, entity)
 
     fact = Fact(
         id=str(uuid4()),
@@ -178,6 +201,7 @@ def add_entity_fact(
         source_id=manual_source.id,
     )
     db.add(fact)
+    note_user_edit(db, user_id, entity, pred, val, fact=fact)
     db.commit()
     db.refresh(fact)
     return FactRead.model_validate(fact)
@@ -205,68 +229,7 @@ def merge_entities(
     ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entity not found")
 
-    # Merge aliases
-    merged_aliases = list(dict.fromkeys([*(target_ent.aliases or []), source_ent.canonical_name, *(source_ent.aliases or [])]))
-    target_ent.aliases = [a for a in merged_aliases if a != target_ent.canonical_name]
-    if not target_ent.avatar_url and source_ent.avatar_url:
-        target_ent.avatar_url = source_ent.avatar_url
-    if not target_ent.description and source_ent.description:
-        target_ent.description = source_ent.description
-
-    # Reassign facts, relationships, events, and memory-unit links
-    for f in db.scalars(select(Fact).where(Fact.user_id == user_id, Fact.subject_entity_id == source_ent.id)).all():
-        f.subject_entity_id = target_ent.id
-    for f in db.scalars(select(Fact).where(Fact.user_id == user_id, Fact.object_entity_id == source_ent.id)).all():
-        f.object_entity_id = target_ent.id
-    for ev in db.scalars(select(Event).where(Event.user_id == user_id, Event.location_entity_id == source_ent.id)).all():
-        ev.location_entity_id = target_ent.id
-    for r in db.scalars(select(Relationship).where(Relationship.user_id == user_id, Relationship.from_entity_id == source_ent.id)).all():
-        r.from_entity_id = target_ent.id
-    for r in db.scalars(select(Relationship).where(Relationship.user_id == user_id, Relationship.to_entity_id == source_ent.id)).all():
-        r.to_entity_id = target_ent.id
-    for link in db.scalars(select(MemoryUnitEntity).where(MemoryUnitEntity.entity_id == source_ent.id)).all():
-        exists = db.scalar(
-            select(MemoryUnitEntity).where(
-                MemoryUnitEntity.memory_unit_id == link.memory_unit_id,
-                MemoryUnitEntity.entity_id == target_ent.id,
-            )
-        )
-        if exists:
-            db.delete(link)
-        else:
-            link.entity_id = target_ent.id
-
-    source_ent.merged_into_id = target_ent.id
-    db.flush()
-
-    # Immediately deduplicate active Facts and Relationships on target_ent
-    seen_merged_facts: set[tuple[str, str]] = set()
-    for f in db.scalars(
-        select(Fact)
-        .where(Fact.user_id == user_id, Fact.subject_entity_id == target_ent.id, Fact.valid_until.is_(None))
-        .order_by(Fact.confidence.desc(), Fact.valid_from.desc())
-    ).all():
-        key = (f.predicate.lower(), f.object_value.strip().lower())
-        if key in seen_merged_facts:
-            db.delete(f)
-        else:
-            seen_merged_facts.add(key)
-
-    seen_merged_rels: set[tuple[str, str, str]] = set()
-    for r in db.scalars(
-        select(Relationship)
-        .where(
-            Relationship.user_id == user_id,
-            Relationship.valid_until.is_(None),
-            or_(Relationship.from_entity_id == target_ent.id, Relationship.to_entity_id == target_ent.id),
-        )
-        .order_by(Relationship.confidence.desc(), Relationship.valid_from.desc())
-    ).all():
-        rkey = (r.from_entity_id, r.to_entity_id, r.relation_type.lower())
-        if rkey in seen_merged_rels:
-            db.delete(r)
-        else:
-            seen_merged_rels.add(rkey)
+    fold_person_into(db, user_id, source_ent, target_ent)
 
     db.add(
         Correction(
@@ -504,6 +467,10 @@ def correct_fact(
     if payload.valid_until is not None:
         fact.valid_until = payload.valid_until
 
+    person = db.get(Entity, fact.subject_entity_id)
+    if person is not None and fact.object_value.strip():
+        note_user_edit(db, user_id, person, fact.predicate, fact.object_value, fact=fact)
+
     new_val = {
         "predicate": fact.predicate,
         "object_value": fact.object_value,
@@ -546,6 +513,9 @@ def delete_fact(
     fact.epistemic_status = "retracted"
     if fact.valid_until is None:
         fact.valid_until = datetime.now(timezone.utc)
+    from app.services.graph_index import refresh_graph_links
+
+    refresh_graph_links(db, user_id)
     db.add(
         Correction(
             id=str(uuid4()),

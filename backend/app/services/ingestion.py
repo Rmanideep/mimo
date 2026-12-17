@@ -12,6 +12,7 @@ from app.models import (
     Entity,
     Event,
     Fact,
+    GraphLink,
     IdentityCandidate,
     Interpretation,
     MemoryLink,
@@ -108,6 +109,10 @@ def create_text_memory(db: Session, user_id: str, payload: TextMemoryCreate) -> 
     db.add(source)
     db.commit()
     db.refresh(source)
+    from app.services.learning import absorb_record
+
+    absorb_record(db, user_id, source.raw_text or "", source.id)
+    db.commit()
     return source
 
 
@@ -326,7 +331,7 @@ def reset_source_knowledge_graph(db: Session, user_id: str, source_id: str) -> N
         ).all():
             db.delete(mue)
 
-    for model_cls in (Fact, Relationship, Event, Reminder, IdentityCandidate, MemoryUnit):
+    for model_cls in (GraphLink, Fact, Relationship, Event, Reminder, IdentityCandidate, MemoryUnit):
         for row in db.scalars(
             select(model_cls).where(model_cls.user_id == user_id, model_cls.source_id == source_id)
         ).all():

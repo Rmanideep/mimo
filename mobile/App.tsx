@@ -10,7 +10,7 @@ import {
   listLocalMemories,
   saveAuthSession,
 } from "./src/db/localQueue";
-import { fetchMemoryById } from "./src/services/api";
+import { fetchEntities, fetchMemoryById } from "./src/services/api";
 import { AskMimoScreen, ChatMessage } from "./src/screens/AskMimoScreen";
 import { CaptureScreen } from "./src/screens/CaptureScreen";
 import { GlobeScreen } from "./src/screens/GlobeScreen";
@@ -84,34 +84,33 @@ export default function App() {
   const [memorySignatures, setMemorySignatures] = useState<string[]>([]);
 
   useEffect(() => {
-    listLocalMemories()
-      .then((items) => {
-        setActivityLevel(items.length);
-        setMemorySignatures(
-          items.slice(0, 12).map((item) => `${item.clientId}:${(item.rawText || item.transcriptText || item.title || "").slice(0, 48)}`)
-        );
+    getServerUrl()
+      .then((serverUrl) => fetchEntities(serverUrl))
+      .then((entities) => {
+        const graph = entities.filter((entity) => !entity.is_self);
+        setActivityLevel(graph.length);
+        setMemorySignatures(graph.slice(0, 12).map((entity) => `${entity.entity_type}:${entity.canonical_name}`));
         const counts: Partial<Record<ExperienceKind, number>> = {};
-        for (const item of items) {
-          const text = `${item.title || ""} ${item.rawText || ""} ${item.transcriptText || ""}`.toLowerCase();
-          if (/\b(friend|met|brother|sister|girlfriend|birthday|family|rahul|jatin|manendra|hemanth|hemant|jagdish|chanikya)\b/.test(text)) {
-            counts.social = (counts.social ?? 0) + 1;
-          }
-          if (/\b(trip|visit|visited|travel|bike|ride|royal enfield|fly|flying|aircraft|sulur|delhi|vijayanagaram|yelamanchili)\b/.test(text)) {
-            counts.travel = (counts.travel ?? 0) + 1;
-          }
-          if (/\b(app|company|startup|gate|exam|study|ssb|bhel|linkedin|job|work|engineer|microsoft|deloitte)\b/.test(text)) {
-            counts.growth = (counts.growth ?? 0) + 1;
-          }
-          if (/\b(maggie|food|ate|book|read|macbook|ipad|earphones|mouse|mobile|coffee|badminton)\b/.test(text)) {
-            counts.cozy = (counts.cozy ?? 0) + 1;
-          }
-          if (/\b(fever|unwell|tired|lazy|injury|fracture|accident|rest|feel|feeling)\b/.test(text)) {
-            counts.reflection = (counts.reflection ?? 0) + 1;
-          }
+        for (const entity of graph) {
+          const kind: ExperienceKind =
+            entity.entity_type === "person"
+              ? "social"
+              : entity.entity_type === "place"
+                ? "travel"
+                : entity.entity_type === "goal" || entity.entity_type === "skill"
+                  ? "growth"
+                  : entity.entity_type === "object" || entity.entity_type === "book"
+                    ? "cozy"
+                    : "reflection";
+          counts[kind] = (counts[kind] ?? 0) + 1;
         }
         setExperienceCounts(counts);
       })
-      .catch(() => {});
+      .catch(() => {
+        setActivityLevel(0);
+        setMemorySignatures([]);
+        setExperienceCounts({});
+      });
   }, [refreshKey, session?.userId]);
 
   const screenFade = useRef(new Animated.Value(1)).current;
