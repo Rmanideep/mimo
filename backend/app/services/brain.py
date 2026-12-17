@@ -211,7 +211,7 @@ def _extract_structure_node(state: ExtractState) -> dict[str, Any]:
             str(messages[1].content),
             json_mode=True,
             temperature=0.1,
-            timeout=90.0,
+            timeout=20.0,
             model=settings.gemini_model,
             allow_substitute=True,
         )
