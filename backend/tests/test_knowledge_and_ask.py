@@ -1865,13 +1865,22 @@ def test_name_followup_stays_on_the_last_note_and_complaints_do_not_invent(clien
     assert "Jathin" not in known["answer"]
 
     outrage = client.post("/api/v1/ask", json={"question": "?what thehell", "history": history}).json()
-    assert outrage["answer"] == "You're right. I'll wait until you ask."
+    assert outrage["answer"] == "I didn't understand that. Could you ask the question again?"
     assert "sorry" not in outrage["answer"].lower()
+    assert "Jathin" not in outrage["answer"]
 
+    junk = client.post("/api/v1/ask", json={"question": "asdfgh ??"}).json()
+    assert junk["answer"] == "I didn't understand that. Could you ask the question again?"
+
+    asked_again = history + [
+        {"role": "user", "text": "whats his name"},
+        {"role": "mimo", "text": named["answer"]},
+    ]
     pressing = client.post(
         "/api/v1/ask",
-        json={"question": "i am asking you do u know it ?", "history": history},
+        json={"question": "i am asking you do u know it ?", "history": asked_again},
     ).json()
-    assert pressing["answer"] == "You're right. I'll wait until you ask."
+    assert "no name recorded" in pressing["answer"].lower()
     assert "GATE" not in pressing["answer"]
     assert "lazy" not in pressing["answer"]
+    assert "Jathin" not in pressing["answer"]

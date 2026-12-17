@@ -44,7 +44,6 @@ from app.services.llm import (
     call_accepting,
     cosine_similarity,
     embed_text,
-    reply_conversational,
     synthesize_grounded_answer,
 )
 
@@ -1730,6 +1729,66 @@ def _missing_name_reply(question: str) -> str:
     return "There's no name recorded for him."
 
 
+_CLARIFY = "I didn't understand that. Could you ask the question again?"
+
+
+def _is_gibberish(question: str) -> bool:
+    """True when the line has no readable words."""
+    q = _plain_chat(question)
+    words = re.findall(r"[a-z]+", q)
+    if not words:
+        return True
+    if not any(re.search(r"[aeiou]", word) for word in words):
+        return True
+    mash = {"asdf", "asdfg", "asdfgh", "qwer", "qwerty", "zxcv", "hjkl", "dfgh", "blah"}
+    return len(words) == 1 and words[0] in mash
+
+
+def _is_bare_reaction(question: str) -> bool:
+    """A complaint or outburst with no question inside it."""
+    q = _plain_chat(question)
+    if re.fullmatch(r"(?:what the hell|huh|hmm+|um+|uh+|bruh|lol|lmao|omg|wtf|idk|whatever)", q):
+        return True
+    return bool(
+        re.search(
+            r"\b(?:did not ask|was not asking|not what i asked|i did not mean|why did you (?:answer|say|show)|that is not what i)\b",
+            q,
+        )
+    )
+
+
+def _pressing_followup(question: str) -> bool:
+    """'Do you know it?' points at the last real question, not at a new note."""
+    q = _plain_chat(question)
+    q = re.sub(r"^(?:i am asking you|im asking you)\s+", "", q).strip()
+    return bool(re.fullmatch(r"do you know(?: (?:it|that|him|her|them))?", q))
+
+
+def _last_real_user_question(history: list[ChatTurn] | None) -> str | None:
+    if not history:
+        return None
+    for turn in reversed(history):
+        if turn.role != "user":
+            continue
+        if _is_gibberish(turn.text) or _is_bare_reaction(turn.text) or _pressing_followup(turn.text):
+            continue
+        return turn.text
+    return None
+
+
+def _resolve_question(question: str, history: list[ChatTurn] | None) -> str | None:
+    """The question to answer, or None when the user should ask it again."""
+    if _is_gibberish(question) or _is_bare_reaction(question):
+        return None
+    if _pressing_followup(question):
+        return _last_real_user_question(history)
+    q = _plain_chat(question)
+    stripped = re.sub(r"^(?:i am asking you|im asking you)\s+", "", q).strip()
+    if stripped and stripped != q and (_asks_for_a_name(stripped) or _looks_like_memory_query(stripped, [])):
+        return stripped
+    return question
+
+
 def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> str | None:
     """Reply naturally to simple greetings, routine questions, and small-talk without hitting abstention."""
     q = _plain_chat(question)
@@ -1817,13 +1876,6 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
         "yeah that is right",
     }:
         return "Okay. Ask when you want something from your notes."
-    short_outrage = len(q.split()) <= 5 and bool(re.search(r"\bwhat the hell\b", q))
-    asking_back = bool(re.search(r"\bi am asking you\b", q)) or q in {"do you know it", "do you know that"}
-    if short_outrage or asking_back or re.search(
-        r"\b(?:did not ask|was not asking|not what i asked|i did not mean|why did you (?:answer|say|show)|that is not what i)\b",
-        q,
-    ):
-        return "You're right. I'll wait until you ask."
     if re.search(
         r"\b(?:what did you (?:show|say|tell)(?: me)?|what was that|what are you (?:saying|showing|talking about))\b",
         q,
@@ -1844,6 +1896,18 @@ def answer_question(
     history: list[ChatTurn] | None = None,
 ) -> AskResponse:
     """Execute research-backed hybrid retrieval and return a strictly grounded, cited answer."""
+    resolved = _resolve_question(question, history)
+    if resolved is None:
+        return AskResponse(answer=_CLARIFY, status="not_found", citations=[])
+    if _plain_chat(resolved) != _plain_chat(question):
+        return answer_question(
+            db=db,
+            user_id=user_id,
+            question=resolved,
+            clarify_entity_id=clarify_entity_id,
+            history=history,
+        )
+
     greeting_reply = _conversational_greeting_reply(db, user_id, question)
     if greeting_reply:
         return AskResponse(answer=greeting_reply, status="answered")
@@ -2516,11 +2580,12 @@ def answer_question(
         entity for entity in matched_entities if entity.entity_type == "person" and not entity.is_self
     ]
     follow_on = bool(subject_words) and (has_pronoun or is_followup or asks_name)
-    memory_query = _looks_like_memory_query(question, matched_entities, target_date)
-    if not memory_query and not follow_on:
-        # A remark that is not a memory question must not be answered with a nearby note.
-        evidence_blocks = []
-    elif on_topic:
+    about_self = _is_self_profile_query(question)
+    memory_query = _looks_like_memory_query(question, matched_entities, target_date) or about_self
+    if about_self:
+        # "Tell me about myself" already gathered the user's own facts.
+        pass
+    elif on_topic and (memory_query or follow_on or terms):
         evidence_blocks = on_topic
     elif memory_query or follow_on:
         if not (asks_name and (has_pronoun or subject_words)):
@@ -2531,6 +2596,7 @@ def answer_question(
             )
         evidence_blocks = []
     else:
+        # A remark that is not a question must not be answered with a nearby note.
         evidence_blocks = []
 
     if subject_words and (has_pronoun or asks_name or is_followup):
@@ -2566,20 +2632,7 @@ def answer_question(
                 status="not_found",
                 citations=[],
             )
-        user = db.get(User, user_id)
-        prefs = (user.settings_json or {}) if user else {}
-        chat_reply = call_accepting(
-            reply_conversational,
-            question,
-            user.display_name if user else None,
-            provider=prefs.get("llm_provider") or None,
-            model=prefs.get("llm_model") or None,
-        )
-        return AskResponse(
-            answer=chat_reply,
-            status="answered",
-            citations=[],
-        )
+        return AskResponse(answer=_CLARIFY, status="not_found", citations=[])
 
     owner = db.get(User, user_id)
     owner_prefs = (owner.settings_json or {}) if owner else {}
