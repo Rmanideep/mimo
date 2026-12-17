@@ -297,8 +297,9 @@ export default function App() {
             experienceCounts={experienceCounts}
             memorySignatures={memorySignatures}
           />
+          <View style={styles.topBar} />
           <View style={styles.phoneNotch} />
-          {mainContent}
+          <View style={styles.phoneScreen}>{mainContent}</View>
         </View>
       </View>
     );
@@ -338,19 +339,31 @@ const styles = StyleSheet.create({
     borderWidth: 8,
     borderColor: "#1E1F1C",
     overflow: "hidden",
+    position: "relative",
     shadowColor: "#000000",
     shadowOpacity: 0.18,
     shadowRadius: 30,
     shadowOffset: { width: 0, height: 14 },
   },
+  phoneScreen: { flex: 1, paddingTop: 46 },
+  topBar: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 48,
+    backgroundColor: theme.colors.canvas,
+    zIndex: 30,
+  },
   phoneNotch: {
+    position: "absolute",
+    top: 12,
     alignSelf: "center",
     width: 110,
-    height: 22,
-    borderRadius: 12,
-    backgroundColor: "#262623",
-    marginTop: 10,
-    marginBottom: 4,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: "#1E1F1C",
+    zIndex: 40,
   },
   loadingBox: { flex: 1, alignItems: "center", justifyContent: "center" },
   loadingText: { fontSize: 15, color: theme.colors.textSecondary },
