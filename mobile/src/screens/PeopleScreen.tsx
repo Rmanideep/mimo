@@ -686,19 +686,6 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
     loadPeople();
   };
 
-  const handleSetVibe = async (vibe: "warm" | "neutral" | "difficult") => {
-    if (!selected) return;
-    try {
-      const serverUrl = await getServerUrl();
-      const updated = await updateEntity(serverUrl, selected.entity.id, { description: vibe });
-      const nextDetail = { ...selected, entity: updated };
-      setSelected(nextDetail);
-      setDetailsMap((prev) => ({ ...prev, [updated.id]: nextDetail }));
-    } catch {
-      // Offline
-    }
-  };
-
   const startEditPerson = () => {
     if (!selected) return;
     setEditPersonName(selected.entity.canonical_name);
@@ -985,7 +972,6 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
     );
     const links = groupedPeers(selected.relationships, selected.entity.id);
     const sections = groupRows(dossier.rows);
-    const activeVibe = (selected.entity.description || "").toLowerCase();
 
     return (
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -1583,20 +1569,6 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
   },
   legendText: { fontSize: 12, color: theme.colors.textSecondary },
-  vibeRow: { flexDirection: "row", gap: 8, paddingTop: 2 },
-  vibeChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: theme.radius.pill,
-    backgroundColor: "#FFFFFF",
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-  },
-  vibeDot: { width: 7, height: 7, borderRadius: 3.5 },
-  vibeText: { fontSize: 12, fontWeight: "600", color: theme.colors.textPrimary },
   pillWrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   factGrid: {
     flexDirection: "row",

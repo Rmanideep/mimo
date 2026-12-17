@@ -15,7 +15,6 @@ import * as ImagePicker from "expo-image-picker";
 
 import { deleteLocalMemory, getServerUrl, saveLocalCapture } from "../db/localQueue";
 import {
-  correctFact,
   deleteRemoteMemory,
   fetchSourceKnowledge,
   resolveDisambiguation,
@@ -24,7 +23,7 @@ import {
 } from "../services/api";
 import { theme } from "../theme";
 import { feel } from "../utils/feel";
-import { FactItem, LocalMemoryItem, SourceKnowledge } from "../types";
+import { LocalMemoryItem, SourceKnowledge } from "../types";
 
 interface Props {
   memory: LocalMemoryItem;
@@ -41,8 +40,6 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
   );
 
   const [knowledge, setKnowledge] = useState<SourceKnowledge | null>(null);
-  const [editingFact, setEditingFact] = useState<FactItem | null>(null);
-  const [factDraft, setFactDraft] = useState("");
   const [photoUri, setPhotoUri] = useState<string | null>(memory.localPhotoUri ?? null);
 
   useEffect(() => {
@@ -144,19 +141,6 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
       onChanged();
     } catch {
       Alert.alert("Disambiguation", "Could not update identity right now.");
-    }
-  };
-
-  const handleSaveFactCorrection = async () => {
-    if (!editingFact || !factDraft.trim()) return;
-    try {
-      const url = await getServerUrl();
-      await correctFact(url, editingFact.id, factDraft.trim());
-      setEditingFact(null);
-      setFactDraft("");
-      await loadKnowledge();
-    } catch {
-      Alert.alert("Correction", "Could not save correction.");
     }
   };
 
