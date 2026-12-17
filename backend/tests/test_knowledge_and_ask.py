@@ -1064,6 +1064,12 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
     assert "no movie recorded" not in starred["answer"].lower()
 
 
+def test_called_as_does_not_invent_a_nickname(client: TestClient):
+    from app.services.learning import parse_statements
+
+    assert parse_statements("I'm building an app which is called as MIMO.") == []
+
+
 def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
     client.post(
         "/api/v1/memories/text",

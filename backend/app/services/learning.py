@@ -21,6 +21,7 @@ _MONTH_DATE = (
 _NAME = r"[a-z]{2,}"
 _NOT_A_PERSON = {
     "his", "her", "their", "its", "him", "she", "they", "you", "the", "and", "my", "our",
+    "which", "what", "this", "that", "called", "as",
 }
 _QUESTION_START = re.compile(
     r"^(?:what|when|where|who|why|how|am|do|did|does|is|are|can|could|whats|where's)\b",
@@ -61,7 +62,7 @@ def parse_statements(text: str) -> list[dict]:
     for match in re.finditer(rf"\b({_NAME})\s+is\s+({_NAME})(?:'s)?\s+nickname\b", low):
         add({"kind": "nickname", "person": person_name(match.group(2)), "alias": _title(match.group(1))})
     for match in re.finditer(
-        rf"\b({_NAME})\s+is\s+(?:also\s+)?(?:called|known as)\s+({_NAME})\b",
+        rf"\b({_NAME})\s+is\s+(?:also\s+)?(?:called|known as)(?:\s+as)?\s+({_NAME})\b",
         low,
     ):
         add({"kind": "nickname", "person": person_name(match.group(1)), "alias": _title(match.group(2))})
