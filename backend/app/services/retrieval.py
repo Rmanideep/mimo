@@ -1501,9 +1501,19 @@ def _looks_like_memory_query(
     return False
 
 
+def _plain_chat(question: str) -> str:
+    """Lowercase a chat line and close the gaps people leave in a hurry."""
+    q = question.lower().replace("'", "").replace("’", "")
+    q = re.sub(r"\bushow\b", "you show", q)
+    q = re.sub(r"\b(?:didnt|dint|didn)\b", "did not", q)
+    q = re.sub(r"\bu\b", "you", q)
+    q = re.sub(r"[^a-z0-9\s]", " ", q)
+    return re.sub(r"\s+", " ", q).strip()
+
+
 def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> str | None:
     """Reply naturally to simple greetings, routine questions, and small-talk without hitting abstention."""
-    q = re.sub(r"[^a-z0-9\s]", "", question.lower()).strip()
+    q = _plain_chat(question)
     if not q:
         return None
     user = db.get(User, user_id)
@@ -1569,8 +1579,35 @@ def _conversational_greeting_reply(db: Session, user_id: str, question: str) -> 
         "thats good",
         "that is good",
         "sounds good",
+        "yeah",
+        "yep",
+        "yup",
+        "yes",
+        "ya",
+        "yea",
+        "right",
+        "true",
+        "correct",
+        "exactly",
+        "sure",
+        "i know",
+        "yeah thats right",
+        "ya thats right",
+        "thats right",
+        "that is right",
+        "yeah that is right",
     }:
-        return f"Glad to help{name_part}! Let me know whenever you want to check anything else."
+        return "Okay. Ask when you want something from your notes."
+    if re.search(
+        r"\b(?:did not ask|was not asking|not what i asked|i did not mean|why did you (?:answer|say|show)|that is not what i)\b",
+        q,
+    ):
+        return "You're right. I'll wait until you ask."
+    if re.search(
+        r"\b(?:what did you (?:show|say|tell)(?: me)?|what was that|what are you (?:saying|showing|talking about))\b",
+        q,
+    ):
+        return "That was a note already in your records. I should only bring one up when you ask."
     if re.search(r"\b(?:thanks|thank\s+you|thx|ty)\b", q) and len(q.split()) <= 5:
         return "You're welcome! Let me know whenever you want to look something up."
     if re.search(r"\b(?:bye|goodbye|see\s+you|good\s+night)\b", q) and len(q.split()) <= 5:
@@ -2254,6 +2291,9 @@ def answer_question(
             status="not_found",
             citations=[],
         )
+    else:
+        # A remark that is not a memory question must not be answered with a nearby note.
+        evidence_blocks = []
 
     if not evidence_blocks:
         if _looks_like_memory_query(question, matched_entities, target_date):

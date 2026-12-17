@@ -420,6 +420,8 @@ def reply_conversational(
         f"{name_hint} {time_hint} "
         "You help the user capture, organize, and recall THEIR memories — those memories belong to the user, not to you. "
         "Reply naturally, helpfully, and concisely (1-2 sentences) to casual greetings, routine everyday questions, or general chat. "
+        "If the user is reacting to the last message, answer that reaction in one sentence. Do not retell their notes. "
+        "Never add a name, a tool, a plan, or a feeling that is not already in the conversation. "
         "Never claim the user's friends, places, or experiences as your own, and never invent any memories."
     )
     chosen = (provider or settings.llm_provider or "auto").strip().lower()

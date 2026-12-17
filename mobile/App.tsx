@@ -336,7 +336,7 @@ const styles = StyleSheet.create({
     shadowRadius: 30,
     shadowOffset: { width: 0, height: 14 },
   },
-  phoneScreen: { flex: 1, paddingTop: 46 },
+  phoneScreen: { flex: 1, paddingTop: 46, zIndex: 2 },
   topBar: {
     position: "absolute",
     top: 0,
@@ -344,7 +344,7 @@ const styles = StyleSheet.create({
     right: 0,
     height: 48,
     backgroundColor: theme.colors.canvas,
-    zIndex: 30,
+    zIndex: 1,
   },
   phoneNotch: {
     position: "absolute",
