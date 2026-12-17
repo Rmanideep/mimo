@@ -727,8 +727,20 @@ export function LoginScreen({ onAuthenticated }: Props) {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: theme.colors.canvas, position: "relative" },
-  bgVignette: { position: "absolute", inset: 0 },
+  root: {
+    flex: 1,
+    backgroundColor: theme.colors.canvas,
+    position: "relative",
+    marginTop: Platform.OS === "web" ? -46 : 0,
+    paddingTop: Platform.OS === "web" ? 46 : 0,
+  },
+  bgVignette: {
+    position: "absolute",
+    top: Platform.OS === "web" ? -46 : 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
   openingContent: {
     flex: 1,
     justifyContent: "space-between",
@@ -806,7 +818,7 @@ const styles = StyleSheet.create({
   // Bottom Sheet
   sheetOverlay: {
     position: "absolute",
-    top: Platform.OS === "web" ? -46 : 0,
+    top: 0,
     right: 0,
     bottom: 0,
     left: 0,
