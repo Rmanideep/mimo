@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
   Easing,
-  Image,
   PanResponder,
   Platform,
   Pressable,
@@ -22,9 +21,7 @@ interface Props {
 }
 
 const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-const WHEEL_ITEM_H = 26;
-const COVER_RATIO = 346 / 550;
-const journalCover = require("../../assets/journal-cover.jpg");
+const WHEEL_ITEM_H = 40;
 const FAN_PAGES = [
   { angle: -72, rise: 8 },
   { angle: -50, rise: 26 },
@@ -231,7 +228,6 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   const [month, setMonth] = useState(todayMonth);
   const [selectedDay, setSelectedDay] = useState(todayDay);
   const [viewPhase, setViewPhase] = useState<"dial" | "opening" | "open">("dial");
-  const [stageHeight, setStageHeight] = useState(0);
   const lift = useRef(new Animated.Value(0)).current;
   const openReveal = useRef(new Animated.Value(1)).current;
   const slip = useRef(new Animated.Value(0)).current;
@@ -272,10 +268,7 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
     month: "long",
     day: "numeric",
   });
-  const availH = stageHeight > 0 ? Math.max(168, stageHeight - 128) : 240;
-  const bookW = Math.round(Math.min(availH * COVER_RATIO, 300));
-  const bookH = Math.round(bookW / COVER_RATIO);
-  const dialW = 210;
+  const stamp = `${MONTHS_SHORT[month]} ${String(clampedDay).padStart(2, "0")} · ${year}`;
 
   const triggerCinematicPageTurn = () => {
     clearAutoTimer();
@@ -539,12 +532,20 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   }
 
   return (
-    <View style={styles.stage} onLayout={(event) => setStageHeight(event.nativeEvent.layout.height)}>
-      <Pressable style={[styles.journal, { width: bookW, height: bookH }]} onPress={triggerCinematicPageTurn}>
-        <Image source={journalCover} style={styles.journalPhoto} resizeMode="cover" />
+    <View style={styles.stage}>
+      <Pressable style={styles.journal} onPress={triggerCinematicPageTurn}>
+        <View style={styles.pageEdge} />
+        <View style={styles.cover}>
+          <View style={styles.spine} />
+          <View style={styles.face}>
+            <Text style={styles.kicker}>PERSONAL ARCHIVE</Text>
+            <Text style={styles.coverTitle}>Memory Book</Text>
+            <Text style={styles.stamp} numberOfLines={1}>{stamp}</Text>
+          </View>
+        </View>
       </Pressable>
 
-      <View style={[styles.lockerPlate, { width: dialW }]}>
+      <View style={styles.lockerPlate}>
         <View style={styles.wheelsRow}>
           <SlidingWheel
             label="DAY"
@@ -578,25 +579,80 @@ const styles = StyleSheet.create({
   stage: {
     flex: 1,
     alignItems: "center",
-    justifyContent: "flex-end",
-    paddingBottom: 6,
-    gap: 12,
+    justifyContent: "center",
+    paddingHorizontal: 22,
+    paddingBottom: 8,
+    gap: 16,
   },
   journal: {
-    borderRadius: 3,
-    overflow: "hidden",
-    backgroundColor: "#5A3822",
-    shadowColor: "#3A2416",
-    shadowOpacity: 0.34,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 12 },
+    width: "100%",
+    height: 128,
+    position: "relative",
   },
-  journalPhoto: { width: "100%", height: "100%" },
+  pageEdge: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 10,
+    right: 0,
+    backgroundColor: "#E6E1D4",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#D5CDBB",
+  },
+  cover: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 8,
+    bottom: 0,
+    flexDirection: "row",
+    backgroundColor: "#1C1D1B",
+    borderRadius: 14,
+    overflow: "hidden",
+    shadowColor: "#14120E",
+    shadowOpacity: 0.24,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 10 },
+  },
+  spine: {
+    width: 14,
+    backgroundColor: "#121311",
+    borderRightWidth: 1,
+    borderRightColor: "#2E302C",
+  },
+  face: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    paddingHorizontal: 16,
+  },
+  kicker: {
+    fontSize: 10,
+    fontWeight: "700",
+    letterSpacing: 2,
+    color: "#9A9C96",
+  },
+  coverTitle: {
+    fontSize: 22,
+    lineHeight: 26,
+    fontFamily: theme.fonts.serif,
+    fontWeight: "600",
+    color: "#F4F1EA",
+  },
+  stamp: {
+    fontSize: 12,
+    fontWeight: "600",
+    letterSpacing: 1.1,
+    color: "#C8C6BE",
+  },
   lockerPlate: {
+    width: "100%",
     ...theme.glassCard,
-    borderRadius: 18,
-    paddingVertical: 6,
-    paddingHorizontal: 8,
+    borderRadius: 22,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
   },
   wheelsRow: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
   wheelCol: { flex: 1, alignItems: "center", gap: 6 },
@@ -627,7 +683,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   wheelGhostText: {
-    fontSize: 13,
+    fontSize: 15,
     color: theme.colors.textMuted,
     fontVariant: ["tabular-nums"],
   },
@@ -644,7 +700,7 @@ const styles = StyleSheet.create({
     borderColor: "rgba(22, 23, 21, 0.08)",
   },
   wheelActiveText: {
-    fontSize: 16,
+    fontSize: 22,
     fontWeight: "600",
     fontFamily: theme.fonts.serif,
     color: theme.colors.textPrimary,
