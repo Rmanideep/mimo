@@ -33,25 +33,6 @@ interface Props {
   onOpenSourceId: (sourceId: string) => void;
 }
 
-interface SpeechRecEvent {
-  resultIndex: number;
-  results: ArrayLike<{
-    isFinal: boolean;
-    0: { transcript: string };
-  }>;
-}
-
-interface SpeechRecLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: SpeechRecEvent) => void) | null;
-  onend: (() => void) | null;
-  onerror: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
 function wantsTheRecord(question?: string): boolean {
   return /\b(when|what day|which day|what date|show me|the notes)\b/i.test(question || "");
 }
@@ -99,12 +80,8 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
-  const [wakeActive, setWakeActive] = useState(false);
   const scrollRef = useRef<ScrollView | null>(null);
   const inputRef = useRef<TextInput | null>(null);
-  const wakeRecRef = useRef<SpeechRecLike | null>(null);
-  const wakeActiveRef = useRef(false);
-  wakeActiveRef.current = wakeActive;
 
   useEffect(() => {
     const timer = setTimeout(() => inputRef.current?.focus(), 120);
@@ -114,79 +91,6 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
   useEffect(() => {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages, loading]);
-
-  useEffect(() => {
-    return () => {
-      wakeActiveRef.current = false;
-      try {
-        wakeRecRef.current?.stop();
-      } catch {
-        // Ignore
-      }
-    };
-  }, []);
-
-  const toggleWakeListener = () => {
-    if (Platform.OS !== "web") {
-      Alert.alert("Hey Mimo", "Use the mic button to speak your question.");
-      return;
-    }
-    if (wakeActive) {
-      setWakeActive(false);
-      try {
-        wakeRecRef.current?.stop();
-      } catch {
-        // Ignore
-      }
-      wakeRecRef.current = null;
-      return;
-    }
-
-    const win = globalThis as unknown as {
-      SpeechRecognition?: new () => SpeechRecLike;
-      webkitSpeechRecognition?: new () => SpeechRecLike;
-    };
-    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      appendError(new Error("Wake-word listening is supported in Chrome/Edge. Use the mic button instead."));
-      return;
-    }
-
-    const startListening = () => {
-      try {
-        const rec = new SpeechRec();
-        rec.continuous = true;
-        rec.interimResults = false;
-        rec.lang = "en-US";
-        rec.onresult = (event: SpeechRecEvent) => {
-          for (let i = event.resultIndex; i < event.results.length; i += 1) {
-            if (!event.results[i].isFinal) continue;
-            const spoken = event.results[i][0].transcript.trim();
-            const match = spoken.match(/\b(?:hey\s+mimo|ok\s+mimo|mimo)\b[,:\s]*(.*)$/i);
-            if (match) {
-              const query = (match[1] || "hey mimo").trim();
-              void handleAskText(query);
-            }
-          }
-        };
-        rec.onerror = () => {};
-        rec.onend = () => {
-          if (wakeActiveRef.current) {
-            setTimeout(() => {
-              if (wakeActiveRef.current) startListening();
-            }, 300);
-          }
-        };
-        rec.start();
-        wakeRecRef.current = rec;
-      } catch {
-        setWakeActive(false);
-      }
-    };
-
-    setWakeActive(true);
-    startListening();
-  };
 
   const appendError = (err: unknown) => {
     const msg = err instanceof Error ? err.message : "Could not reach Mimo backend.";
@@ -409,7 +313,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
           value={question}
           onChangeText={setQuestion}
           onSubmitEditing={() => handleAskText()}
-          blurOnSubmit={false}
+          submitBehavior="submit"
           autoFocus
           returnKeyType="send"
         />

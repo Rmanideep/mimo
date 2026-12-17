@@ -4,30 +4,10 @@ import { Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View } from 
 import { RealisticGlobe } from "../components/RealisticGlobe";
 import { GlobeMarker } from "../components/RealisticGlobe.types";
 import { getServerUrl, listLocalMemories } from "../db/localQueue";
-import { fetchEntities, fetchEntityDetail, fetchRemoteMemories } from "../services/api";
+import { fetchEntityDetail, fetchRemoteMemories } from "../services/api";
 import { theme } from "../theme";
 import { feel } from "../utils/feel";
-import { EntityItem, LocalMemoryItem, RemoteMemory } from "../types";
-
-const KNOWN_PLACE_COORDS: Record<string, { lat: number; lon: number }> = {
-  hyderabad: { lat: 17.385, lon: 78.4867 },
-  goa: { lat: 15.2993, lon: 74.124 },
-  bangalore: { lat: 12.9716, lon: 77.5946 },
-  bengaluru: { lat: 12.9716, lon: 77.5946 },
-  mumbai: { lat: 19.076, lon: 72.8777 },
-  delhi: { lat: 28.6139, lon: 77.209 },
-  chennai: { lat: 13.0827, lon: 80.2707 },
-  kolkata: { lat: 22.5726, lon: 88.3639 },
-  pune: { lat: 18.5204, lon: 73.8567 },
-  jaipur: { lat: 26.9124, lon: 75.7873 },
-  london: { lat: 51.5074, lon: -0.1278 },
-  "new york": { lat: 40.7128, lon: -74.006 },
-  "san francisco": { lat: 37.7749, lon: -122.4194 },
-  tokyo: { lat: 35.6762, lon: 139.6503 },
-  paris: { lat: 48.8566, lon: 2.3522 },
-  singapore: { lat: 1.3521, lon: 103.8198 },
-  dubai: { lat: 25.2048, lon: 55.2708 },
-};
+import { LocalMemoryItem, RemoteMemory } from "../types";
 
 interface PlaceCluster {
   id: string;
@@ -43,7 +23,6 @@ interface Props {
 }
 
 export function GlobeScreen({ onOpenSourceId }: Props) {
-  const [places, setPlaces] = useState<EntityItem[]>([]);
   const [remoteMemories, setRemoteMemories] = useState<RemoteMemory[]>([]);
   const [localMemories, setLocalMemories] = useState<LocalMemoryItem[]>([]);
   const [selectedPlace, setSelectedPlace] = useState<PlaceCluster | null>(null);
@@ -58,11 +37,7 @@ export function GlobeScreen({ onOpenSourceId }: Props) {
       setLocalMemories(await listLocalMemories());
       try {
         const serverUrl = await getServerUrl();
-        const [entList, memRes] = await Promise.all([
-          fetchEntities(serverUrl, "place"),
-          fetchRemoteMemories(serverUrl),
-        ]);
-        setPlaces(entList);
+        const memRes = await fetchRemoteMemories(serverUrl);
         setRemoteMemories(memRes.items);
       } catch {
         // Offline — localMemories still render

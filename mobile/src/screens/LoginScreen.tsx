@@ -21,6 +21,7 @@ import { AuthSession, getServerUrl, saveAuthSession } from "../db/localQueue";
 import { requestOtp, updateUserBasics, verifyOtp } from "../services/api";
 import { theme } from "../theme";
 import { feel } from "../utils/feel";
+import mimoPenguin from "../../assets/mimo-penguin.png";
 
 const GENDERS = ["Male", "Female", "Non-binary", "Prefer not to say"] as const;
 
@@ -34,9 +35,6 @@ function computeAgeFromDob(dobStr: string): number | null {
   if (m < 0 || (m === 0 && now.getDate() < dob.getDate())) age -= 1;
   return age >= 0 && age < 130 ? age : null;
 }
-
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const mimoPenguin = require("../../assets/mimo-penguin.png");
 
 interface Props {
   onAuthenticated: (session: AuthSession) => void;

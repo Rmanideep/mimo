@@ -20,10 +20,8 @@ import Svg, {
   Circle,
   Defs,
   Ellipse,
-  LinearGradient,
   Path,
   RadialGradient,
-  Rect,
   Stop,
 } from "react-native-svg";
 
