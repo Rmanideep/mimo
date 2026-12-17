@@ -22,7 +22,16 @@ interface Props {
 
 const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 const WHEEL_ITEM_H = 46;
-const PAGE_LINES = ["Turning the pages", "Looking through this day", "The notes you kept"];
+const FAN_PAGES = [
+  { angle: -72, rise: 8 },
+  { angle: -50, rise: 26 },
+  { angle: -30, rise: 44 },
+  { angle: -12, rise: 58 },
+  { angle: 10, rise: 58 },
+  { angle: 30, rise: 44 },
+  { angle: 52, rise: 26 },
+  { angle: 74, rise: 8 },
+];
 
 function daysInMonth(year: number, monthZeroBased: number): number {
   return new Date(year, monthZeroBased + 1, 0).getDate();
@@ -199,16 +208,12 @@ function SlidingWheel({ label, items, selectedIndex, onCommit, onActiveChange }:
   );
 }
 
-function PaperFace({ kicker, title }: { kicker: string; title?: string }) {
+function FanSheet() {
   return (
-    <View style={styles.paperFace}>
-      <Text style={styles.paperKicker}>{kicker}</Text>
-      {title ? <Text style={styles.paperTitle}>{title}</Text> : null}
-      <View style={styles.paperRules}>
-        <View style={styles.paperRule} />
-        <View style={styles.paperRule} />
-        <View style={[styles.paperRule, { width: "62%" }]} />
-      </View>
+    <View style={styles.fanSheet}>
+      {Array.from({ length: 8 }, (_, index) => (
+        <View key={index} style={[styles.fanRule, index === 7 && { width: "58%" }]} />
+      ))}
     </View>
   );
 }
@@ -224,19 +229,10 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   const [selectedDay, setSelectedDay] = useState(todayDay);
   const [viewPhase, setViewPhase] = useState<"dial" | "opening" | "open">("dial");
   const [wheelActive, setWheelActive] = useState(false);
-  const [searchLine, setSearchLine] = useState("The book opens");
-
   const lift = useRef(new Animated.Value(0)).current;
-  const coverSwing = useRef(new Animated.Value(0)).current;
-  const pageLeaves = useRef([
-    new Animated.Value(0),
-    new Animated.Value(0),
-    new Animated.Value(0),
-  ]).current;
   const openReveal = useRef(new Animated.Value(1)).current;
   const slip = useRef(new Animated.Value(0)).current;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const searchTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   const maxAllowedMonth = year === todayYear ? todayMonth : 11;
   const maxAllowedDay = year === todayYear && month === todayMonth ? todayDay : daysInMonth(year, month);
@@ -264,16 +260,8 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
     }
   };
 
-  const clearSearchTimers = () => {
-    searchTimers.current.forEach(clearTimeout);
-    searchTimers.current = [];
-  };
-
   useEffect(() => {
-    return () => {
-      clearAutoTimer();
-      clearSearchTimers();
-    };
+    return () => clearAutoTimer();
   }, []);
 
   const dateLabel = new Date(year, month, clampedDay).toLocaleDateString(undefined, {
@@ -285,43 +273,28 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
 
   const triggerCinematicPageTurn = () => {
     clearAutoTimer();
-    clearSearchTimers();
     playLockerTick("unlock");
-    setSearchLine("The book opens");
     setViewPhase("opening");
     lift.setValue(0);
-    coverSwing.setValue(0);
-    pageLeaves.forEach((leaf) => leaf.setValue(0));
+    const flutter = setTimeout(() => playLockerTick("flip"), 420);
 
-    Animated.parallel([
+    Animated.sequence([
       Animated.timing(lift, {
         toValue: 1,
-        duration: 780,
+        duration: 1100,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
-      Animated.timing(coverSwing, {
-        toValue: 1,
-        duration: 640,
-        easing: Easing.inOut(Easing.cubic),
+      Animated.delay(1100),
+      Animated.timing(lift, {
+        toValue: 2,
+        duration: 460,
+        easing: Easing.in(Easing.cubic),
         useNativeDriver: true,
       }),
-    ]).start();
-
-    Animated.sequence([
-      Animated.delay(260),
-      Animated.stagger(
-        210,
-        pageLeaves.map((leaf) =>
-          Animated.timing(leaf, {
-            toValue: 1,
-            duration: 620,
-            easing: Easing.inOut(Easing.cubic),
-            useNativeDriver: true,
-          })
-        )
-      ),
-    ]).start(() => {
+    ]).start(({ finished }) => {
+      clearTimeout(flutter);
+      if (!finished) return;
       setViewPhase("open");
       openReveal.setValue(0);
       Animated.spring(openReveal, {
@@ -330,14 +303,6 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
         tension: 54,
         useNativeDriver: true,
       }).start();
-    });
-
-    PAGE_LINES.forEach((line, index) => {
-      const timer = setTimeout(() => {
-        setSearchLine(line);
-        playLockerTick("flip");
-      }, 320 + index * 220);
-      searchTimers.current.push(timer);
     });
   };
 
@@ -409,84 +374,62 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   };
 
   if (viewPhase === "opening") {
-    const scale = lift.interpolate({ inputRange: [0, 1], outputRange: [0.62, 1.05] });
-    const rise = lift.interpolate({ inputRange: [0, 1], outputRange: [28, -6] });
-    const slant = lift.interpolate({ inputRange: [0, 1], outputRange: ["-1deg", "-13deg"] });
-    const tilt = lift.interpolate({ inputRange: [0, 1], outputRange: ["28deg", "14deg"] });
-    const shadowScale = lift.interpolate({ inputRange: [0, 1], outputRange: [0.45, 1.2] });
-    const coverRotate = coverSwing.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "-158deg"] });
-    const coverOpacity = coverSwing.interpolate({
-      inputRange: [0, 0.4, 0.75],
-      outputRange: [1, 0.35, 0],
-      extrapolate: "clamp",
+    const veil = lift.interpolate({
+      inputRange: [0, 0.35, 1, 1.65, 2],
+      outputRange: [0, 0.94, 0.94, 0.4, 0],
     });
-    const coverShift = coverSwing.interpolate({ inputRange: [0, 1], outputRange: [0, -36] });
+    const titleOpacity = lift.interpolate({
+      inputRange: [0, 0.45, 1, 1.5, 2],
+      outputRange: [0, 1, 1, 1, 0],
+    });
+    const titleRise = lift.interpolate({
+      inputRange: [0, 1, 2],
+      outputRange: [16, 0, -12],
+    });
 
     return (
       <View style={styles.cinemaStage}>
-        <Text style={styles.searchLine}>{searchLine}</Text>
-        <Animated.View
-          pointerEvents="none"
-          style={[styles.floorShadow, { opacity: lift, transform: [{ scaleX: shadowScale }] }]}
-        />
-        <Animated.View
-          style={[
-            styles.bookRig,
-            {
-              transform: [
-                { perspective: 1100 },
-                { translateY: rise },
-                { rotateZ: slant },
-                { rotateX: tilt },
-                { scale },
-              ],
-            },
-          ]}
-        >
-          <View style={styles.pageEdgeStack} />
-          <View style={styles.cinemaBasePage}>
-            <PaperFace kicker={`CHAPTER · ${year}`} title={dateLabel} />
-          </View>
-          {pageLeaves.map((anim, index) => {
-            const rotateY = anim.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "-152deg"] });
-            const shift = anim.interpolate({ inputRange: [0, 1], outputRange: [0, -48] });
-            const opacity = anim.interpolate({ inputRange: [0, 0.7, 1], outputRange: [1, 0.9, 0] });
+        <Animated.View pointerEvents="none" style={[styles.cinemaVeil, { opacity: veil }]} />
+        <Animated.View style={[styles.cinemaTitleBlock, { opacity: titleOpacity, transform: [{ translateY: titleRise }] }]}>
+          <Text style={styles.cinemaKicker}>{year}</Text>
+          <Text style={styles.cinemaTitle}>{dateLabel}</Text>
+        </Animated.View>
+        <View style={styles.fanStage}>
+          {FAN_PAGES.map((page, index) => {
+            const turn = lift.interpolate({
+              inputRange: [0, 1, 2],
+              outputRange: ["0deg", `${page.angle}deg`, `${page.angle * 0.2}deg`],
+            });
+            const pageRise = lift.interpolate({
+              inputRange: [0, 1, 2],
+              outputRange: [24, -page.rise, -page.rise - 36],
+            });
+            const pageOpacity = lift.interpolate({
+              inputRange: [0, 0.12, 1, 1.55, 2],
+              outputRange: [0, 1, 1, 0.7, 0],
+            });
             return (
               <Animated.View
-                key={index}
+                key={page.angle}
                 style={[
-                  styles.cinemaLeaf,
+                  styles.fanPage,
                   {
-                    zIndex: 8 - index,
-                    opacity,
-                    transform: [{ perspective: 900 }, { translateX: shift }, { rotateY }],
+                    zIndex: index < 4 ? index : 8 - index,
+                    opacity: pageOpacity,
+                    transform: [
+                      { translateY: pageRise },
+                      { translateY: 74 },
+                      { rotateZ: turn },
+                      { translateY: -74 },
+                    ],
                   },
                 ]}
               >
-                <PaperFace kicker={PAGE_LINES[index] ?? "A page"} title={stamp} />
+                <FanSheet />
               </Animated.View>
             );
           })}
-          <Animated.View
-            style={[
-              styles.cinemaCover,
-              {
-                zIndex: 20,
-                opacity: coverOpacity,
-                transform: [{ perspective: 900 }, { translateX: coverShift }, { rotateY: coverRotate }],
-              },
-            ]}
-          >
-            <View style={styles.hardcoverSpine} />
-            <View style={styles.hardcoverFace}>
-              <Text style={styles.coverMicro}>PERSONAL ARCHIVE</Text>
-              <Text style={styles.coverTitle}>Memory Book</Text>
-              <View style={styles.coverDateBadge}>
-                <Text style={styles.coverDateText}>{stamp}</Text>
-              </View>
-            </View>
-          </Animated.View>
-        </Animated.View>
+        </View>
       </View>
     );
   }
@@ -776,89 +719,65 @@ const styles = StyleSheet.create({
   },
   cinemaStage: {
     flex: 1,
+    marginTop: -72,
+    zIndex: 6,
     alignItems: "center",
-    justifyContent: "flex-start",
-    paddingTop: 4,
-    paddingBottom: 24,
+    justifyContent: "flex-end",
   },
-  floorShadow: {
-    position: "absolute",
-    width: 230,
-    height: 26,
-    borderRadius: 20,
-    backgroundColor: "rgba(22, 23, 21, 0.16)",
-    bottom: 78,
-  },
-  bookRig: {
-    width: 250,
-    height: 300,
-  },
-  pageEdgeStack: {
-    position: "absolute",
-    top: 10,
-    right: -8,
-    bottom: 10,
-    width: 16,
-    backgroundColor: "#E7DFCC",
-    borderTopRightRadius: 12,
-    borderBottomRightRadius: 12,
-    borderWidth: 1,
-    borderColor: "#D5CBB6",
-  },
-  cinemaBasePage: {
+  cinemaVeil: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "#FAF6EC",
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: "#DDD4C1",
-    overflow: "hidden",
+    backgroundColor: "#090909",
   },
-  cinemaLeaf: {
+  cinemaTitleBlock: {
     position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: "#FFFDF8",
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: "#E3DBC8",
-    overflow: "hidden",
+    top: 86,
+    left: 28,
+    right: 28,
+    alignItems: "center",
+    zIndex: 30,
+    gap: 6,
   },
-  cinemaCover: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    flexDirection: "row",
-    backgroundColor: "#1D1E1C",
-    borderRadius: 18,
-    overflow: "hidden",
-  },
-  paperFace: { flex: 1, padding: 22, gap: 10 },
-  paperKicker: {
-    fontSize: 10,
+  cinemaKicker: {
+    fontSize: 11,
     fontWeight: "700",
-    letterSpacing: 1.4,
-    textTransform: "uppercase",
-    color: "#8C8473",
+    letterSpacing: 3,
+    color: "rgba(247,244,238,0.62)",
   },
-  paperTitle: {
-    fontSize: 20,
-    lineHeight: 26,
+  cinemaTitle: {
+    fontSize: 26,
+    lineHeight: 32,
+    textAlign: "center",
     fontFamily: theme.fonts.serif,
-    color: "#2B261E",
+    color: "#F7F4EE",
   },
-  paperRules: { marginTop: 8, gap: 12 },
-  paperRule: { height: 1, width: "100%", backgroundColor: "#E4DCC8" },
-  searchLine: {
-    marginBottom: 16,
-    fontSize: 16,
-    fontFamily: theme.fonts.serif,
-    fontStyle: "italic",
-    color: theme.colors.textSecondary,
-    zIndex: 5,
+  fanStage: {
+    width: "100%",
+    height: 390,
+    alignItems: "center",
+    justifyContent: "flex-end",
+    marginBottom: 8,
+  },
+  fanPage: {
+    position: "absolute",
+    bottom: 18,
+    left: "50%",
+    marginLeft: -52,
+    width: 104,
+    height: 148,
+    backgroundColor: "#F6F3EC",
+    borderRadius: 2,
+    paddingTop: 16,
+    paddingHorizontal: 12,
+    shadowColor: "#000000",
+    shadowOpacity: 0.45,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 10 },
+  },
+  fanSheet: { flex: 1, gap: 8 },
+  fanRule: {
+    height: 1,
+    width: "100%",
+    backgroundColor: "rgba(38, 34, 28, 0.22)",
   },
   openBookWrap: { flex: 1 },
   bookContainer: {
