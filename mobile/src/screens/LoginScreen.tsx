@@ -459,7 +459,6 @@ export function LoginScreen({ onAuthenticated }: Props) {
             ]}
           >
             <Text style={styles.tagline}>Your life, quietly remembered.</Text>
-            <Text style={styles.promise}>Only what you kept.</Text>
           </Animated.View>
         </View>
 
@@ -794,15 +793,6 @@ const styles = StyleSheet.create({
     fontFamily: theme.fonts.serif,
     color: theme.colors.textSecondary,
     letterSpacing: 0.2,
-    textAlign: "center",
-  },
-  promise: {
-    fontSize: 11,
-    lineHeight: 14,
-    fontWeight: "600",
-    letterSpacing: 1.6,
-    textTransform: "uppercase",
-    color: theme.colors.accentSage,
     textAlign: "center",
   },
   ctaWrap: { width: "100%", paddingBottom: 6 },
