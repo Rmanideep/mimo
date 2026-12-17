@@ -436,6 +436,21 @@ def _is_abstention(answer: str) -> bool:
     )
 
 
+def _vault_blocks(blocks: list[str], terms: list[str]) -> list[str]:
+    """The graph is the vault. When it already has the fact, do not also read the note."""
+    graph = [block for block in blocks if "Fact:" in block or "Relationship:" in block]
+    if not graph:
+        return blocks
+    if terms and not any(_text_term_hits(block, terms) > 0 for block in graph):
+        return blocks
+    kept: list[str] = []
+    for block in blocks:
+        if any(mark in block for mark in ("Memory:", "Source:", "Full Memory:")):
+            continue
+        kept.append(block)
+    return kept
+
+
 def _on_topic_blocks(
     blocks: list[str],
     terms: list[str],
@@ -3062,6 +3077,8 @@ def answer_question(
             )
             return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=kept_citations)
         return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=kept_citations)
+
+    evidence_blocks = _vault_blocks(evidence_blocks, terms)
 
     flight_line = _flight_reply(question, evidence_blocks, subject_words)
     if flight_line is not None:

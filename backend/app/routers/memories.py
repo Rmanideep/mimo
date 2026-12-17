@@ -18,7 +18,6 @@ from app.services.ingestion import (
     create_voice_memory,
     purge_source_derived_knowledge,
     reset_source_knowledge_graph,
-    run_extraction_job,
     run_transcription_job,
     to_memory_read,
 )
@@ -43,14 +42,14 @@ def _get_active_source(db: Session, source_id: str, user_id: str) -> Source:
 @router.post("/text", response_model=MemoryRead, status_code=status.HTTP_201_CREATED)
 def capture_text_memory(
     payload: TextMemoryCreate,
-    background_tasks: BackgroundTasks,
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ) -> MemoryRead:
-    """Capture or idempotently sync a text memory."""
+    """Capture a text memory and file it in the knowledge graph before returning."""
     source = create_text_memory(db, user_id, payload)
     if settings.auto_extract and source.processing_status == "transcribed":
-        background_tasks.add_task(run_extraction_job, source.id)
+        extract_source_knowledge(db, source)
+        db.refresh(source)
     return to_memory_read(source)
 
 
@@ -191,18 +190,18 @@ def retry_transcription(
 @router.post("/{source_id}/extract", response_model=MemoryRead)
 def trigger_extraction(
     source_id: str,
-    background_tasks: BackgroundTasks,
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ) -> MemoryRead:
-    """Trigger or re-run structured knowledge extraction on a memory."""
+    """Re-file a memory in the knowledge graph before returning."""
     source = _get_active_source(db, source_id, user_id)
     if not (source.raw_text or source.transcript_text):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Memory has no text or transcript to extract from",
         )
-    background_tasks.add_task(run_extraction_job, source.id)
+    extract_source_knowledge(db, source)
+    db.refresh(source)
     return to_memory_read(source)
 
 

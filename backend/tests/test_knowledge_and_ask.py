@@ -885,6 +885,78 @@ def test_edit_memory_resyncs_knowledge_graph(client: TestClient):
     assert "4 tonics" not in owned
 
 
+def test_the_graph_is_the_vault_for_add_edit_and_delete(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """A memory is filed in the one graph as it is saved, replaced, or removed."""
+    monkeypatch.setattr(settings, "auto_extract", True)
+    bought = {
+        "memory_units": [{
+            "content_text": "Bought a blue kettle.",
+            "knowledge_domain": "objects",
+            "entities": [],
+            "facts": [
+                {"subject": "SELF", "predicate": "owns", "object_value": "blue kettle", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    replaced = {
+        "memory_units": [{
+            "content_text": "Bought a red kettle.",
+            "knowledge_domain": "objects",
+            "entities": [],
+            "facts": [
+                {"subject": "SELF", "predicate": "owns", "object_value": "red kettle", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=[bought, replaced]),
+    ):
+        created = client.post(
+            "/api/v1/memories/text",
+            json={"client_id": "vault-kettle", "raw_text": "I bought a blue kettle."},
+        )
+        assert created.status_code == 201
+        sid = created.json()["id"]
+        owned = [item["item"] for item in client.get("/api/v1/self-profile").json()["possessions"]]
+        assert "blue kettle" in owned
+
+        updated = client.patch(f"/api/v1/memories/{sid}", json={"raw_text": "I bought a red kettle."})
+        assert updated.status_code == 200
+
+    owned = [item["item"] for item in client.get("/api/v1/self-profile").json()["possessions"]]
+    assert "red kettle" in owned
+    assert "blue kettle" not in owned
+
+    removed = client.delete(f"/api/v1/memories/{sid}")
+    assert removed.status_code == 204
+    owned = [item["item"] for item in client.get("/api/v1/self-profile").json()["possessions"]]
+    assert "red kettle" not in owned
+    assert "blue kettle" not in owned
+
+    asked = client.post("/api/v1/ask", json={"question": "what do I own"})
+    assert asked.status_code == 200
+    assert "kettle" not in asked.json()["answer"].lower()
+
+    from app.services.retrieval import _vault_blocks
+
+    mixed = [
+        "[abc] Fact: You owns = red kettle",
+        "[abc] Memory: I bought a blue kettle.",
+    ]
+    kept = _vault_blocks(mixed, ["kettle"])
+    assert kept == ["[abc] Fact: You owns = red kettle"]
+    assert _vault_blocks(["[abc] Memory: I bought a blue kettle."], ["kettle"]) == [
+        "[abc] Memory: I bought a blue kettle."
+    ]
+
+
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):
     m1 = client.post(
         "/api/v1/memories/text",
