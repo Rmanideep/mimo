@@ -1701,3 +1701,55 @@ def test_a_new_note_uses_the_same_rules(client: TestClient):
     assert "photographer" in wish["answer"]
     assert "want to be" in wish["answer"].lower()
     assert "HALLUCINATED" not in got["answer"]
+
+
+def test_someone_elses_job_is_not_spoken_as_yours(client: TestClient):
+    """A graph fact stays on the person it was recorded for."""
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "hemanth-pilot",
+            "raw_text": "Hemanth is a pilot. Jathin has a girlfriend based in Delhi.",
+            "recorded_at": "2026-12-17T10:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Hemanth is a pilot. Jathin has a girlfriend based in Delhi.",
+            "knowledge_domain": "people",
+            "entities": [
+                {"name": "Hemanth", "type": "person", "is_named": True},
+                {"name": "Jathin", "type": "person", "is_named": True},
+            ],
+            "facts": [
+                {"subject": "Hemanth", "predicate": "occupation", "object_value": "pilot", "epistemic_status": "stated", "confidence": 0.95},
+                {"subject": "Jathin", "predicate": "relationship_note", "object_value": "Has a girlfriend based in Delhi.", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch(
+            "app.services.retrieval.synthesize_grounded_answer",
+            return_value="You are a pilot, and your girlfriend is based in Delhi.",
+        ),
+    ):
+        job = client.post("/api/v1/ask", json={"question": "Am I a pilot?"}).json()
+        who = client.post("/api/v1/ask", json={"question": "Who is Hemanth?"}).json()
+
+    assert job["answer"].startswith("No.")
+    assert "Hemanth" in job["answer"]
+    assert "you are a pilot" not in job["answer"].lower()
+    assert "Delhi" not in job["answer"]
+    assert "Hemanth" in who["answer"]
+    assert "pilot" in who["answer"].lower()
+    assert "girlfriend" not in who["answer"].lower()
