@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     # Local AI (Ollama) & optional Gemini configuration
     llm_provider: str = "auto"  # "auto" (Gemini when GEMINI_API_KEY is set, else Ollama) | "gemini" | "ollama"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-3.1-flash-lite"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3.5:9b"
     ollama_extract_model: str = "qwen3.5:4b"
