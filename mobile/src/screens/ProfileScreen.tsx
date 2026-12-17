@@ -184,16 +184,17 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
         </Pressable>
       </View>
 
-      {/* Compact Identity Pill */}
       <View style={styles.identityCard}>
         <View style={styles.avatar}>
           <Text style={styles.avatarText}>{initial}</Text>
         </View>
-        <View style={{ flex: 1, gap: 2 }}>
+        <View style={styles.identityCopy}>
           <Text style={styles.accountId} numberOfLines={1}>
             {displayTitle}
           </Text>
-          <Text style={styles.accountSub}>{subtitleParts.join(" · ")}</Text>
+          {subtitleParts.length > 0 ? (
+            <Text style={styles.accountSub}>{subtitleParts.join(" · ")}</Text>
+          ) : null}
         </View>
         <Pressable style={styles.signOutPill} onPress={onSignOut}>
           <Text style={styles.signOutText}>Sign out</Text>
@@ -289,29 +290,35 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
         </View>
       ) : null}
 
-      {/* Reminders */}
       <View style={styles.card}>
         <Text style={styles.sectionKicker}>
-          REMINDERS{reminders.length > 0 ? ` (${reminders.length})` : ""}
+          Reminders{reminders.length > 0 ? `  ${reminders.length}` : ""}
         </Text>
         {reminders.length === 0 ? (
           <Text style={styles.quietText}>
-            Say "Remind me to..." in any voice note or text and it will appear here.
+            Say "Remind me to..." in a note and it will wait here.
           </Text>
         ) : (
-          reminders.map((r) => (
-            <View key={r.id} style={styles.reminderRow}>
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={styles.growthValue}>{r.title}</Text>
-                {r.raw_time_phrase ? (
-                  <Text style={styles.growthLabel}>{r.raw_time_phrase}</Text>
-                ) : null}
+          reminders.map((reminder, index) => {
+            const when = (reminder.raw_time_phrase || "").trim();
+            const dueNow = /^now$/i.test(when);
+            return (
+              <View
+                key={reminder.id}
+                style={[styles.reminderRow, index === 0 && styles.reminderFirst]}
+              >
+                <View style={styles.reminderCopy}>
+                  <Text style={styles.reminderTitle}>{reminder.title}</Text>
+                  {when ? (
+                    <Text style={[styles.reminderWhen, dueNow && styles.reminderNow]}>{when}</Text>
+                  ) : null}
+                </View>
+                <Pressable style={styles.donePill} onPress={() => handleCompleteReminder(reminder.id)}>
+                  <Text style={styles.donePillText}>Done</Text>
+                </Pressable>
               </View>
-              <Pressable style={styles.donePill} onPress={() => handleCompleteReminder(r.id)}>
-                <Text style={styles.donePillText}>Done</Text>
-              </Pressable>
-            </View>
-          ))
+            );
+          })
         )}
       </View>
     </ScrollView>
@@ -320,7 +327,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: theme.colors.background },
-  content: { paddingHorizontal: 24, paddingTop: 18, paddingBottom: 28, gap: 14 },
+  content: { paddingHorizontal: 24, paddingTop: 18, paddingBottom: 128, gap: 16 },
   topRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   headlineMuted: {
     ...theme.type.h1,
@@ -342,27 +349,36 @@ const styles = StyleSheet.create({
   identityCard: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
+    gap: 14,
     ...theme.glassCard,
-    borderRadius: 22,
-    padding: 14,
+    borderRadius: 28,
+    paddingVertical: 16,
+    paddingHorizontal: 16,
   },
+  identityCopy: { flex: 1, gap: 3 },
   avatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: theme.colors.accentSoft,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: "#F2F7F4",
+    borderWidth: 1,
+    borderColor: "#D8E5DD",
     alignItems: "center",
     justifyContent: "center",
   },
-  avatarText: { fontSize: 18, fontWeight: "700", fontFamily: theme.fonts.serif, color: theme.colors.accentSage },
-  accountId: { fontSize: 14, fontWeight: "600", color: theme.colors.textPrimary },
-  accountSub: { fontSize: 12, color: theme.colors.textMuted },
+  avatarText: { fontSize: 24, fontWeight: "700", fontFamily: theme.fonts.serif, color: theme.colors.accentSage },
+  accountId: {
+    fontSize: 22,
+    lineHeight: 28,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
+  accountSub: { fontSize: 13, lineHeight: 18, color: theme.colors.textSecondary },
   signOutPill: {
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: theme.radius.pill,
-    backgroundColor: theme.colors.surfaceMuted,
+    backgroundColor: "rgba(255,255,255,0.72)",
   },
   signOutText: { fontSize: 12, fontWeight: "600", color: theme.colors.textSecondary },
   exportBtn: {
@@ -375,28 +391,45 @@ const styles = StyleSheet.create({
   reminderRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    borderTopWidth: 1,
-    borderTopColor: theme.colors.border,
-    paddingTop: 8,
+    gap: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: "rgba(22, 23, 21, 0.08)",
+    paddingTop: 12,
   },
+  reminderFirst: { borderTopWidth: 0, paddingTop: 2 },
+  reminderCopy: { flex: 1, gap: 3 },
+  reminderTitle: {
+    fontSize: 17,
+    lineHeight: 23,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
+  reminderWhen: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.7,
+    textTransform: "uppercase",
+    color: theme.colors.textMuted,
+  },
+  reminderNow: { color: theme.colors.accentSage },
   donePill: {
-    backgroundColor: theme.colors.accentSoft,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    backgroundColor: "#F2F7F4",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
     borderRadius: theme.radius.pill,
   },
-  donePillText: { fontSize: 12, fontWeight: "700", color: theme.colors.accentSage },
+  donePillText: { fontSize: 13, fontWeight: "700", color: theme.colors.accentSage },
   card: {
     ...theme.glassCard,
-    borderRadius: 24,
-    padding: 16,
-    gap: 10,
+    borderRadius: 28,
+    padding: 18,
+    gap: 12,
   },
   sectionKicker: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "700",
-    letterSpacing: 1.4,
+    letterSpacing: 1.1,
+    textTransform: "uppercase",
     color: theme.colors.textMuted,
   },
   genderRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
