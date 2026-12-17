@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Animated,
   Easing,
@@ -19,6 +20,7 @@ import Svg, { Circle, Defs, Path, RadialGradient, Rect, Stop } from "react-nativ
 import { AuthSession, getServerUrl, saveAuthSession } from "../db/localQueue";
 import { requestOtp, updateUserBasics, verifyOtp } from "../services/api";
 import { theme } from "../theme";
+import { feel } from "../utils/feel";
 
 const GENDERS = ["Male", "Female", "Non-binary", "Prefer not to say"] as const;
 
@@ -65,97 +67,107 @@ export function LoginScreen({ onAuthenticated }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Opening choreography
-  const penguinScale = useRef(new Animated.Value(0.7)).current;
+  // Opening choreography. One arrival, then a slow breath. No rocking loop.
+  const penguinScale = useRef(new Animated.Value(0.86)).current;
   const penguinOpacity = useRef(new Animated.Value(0)).current;
-  const penguinSway = useRef(new Animated.Value(0)).current;
+  const penguinRise = useRef(new Animated.Value(18)).current;
+  const haloBreath = useRef(new Animated.Value(1)).current;
   const cursiveStroke = useRef(new Animated.Value(760)).current;
   const iDotScale = useRef(new Animated.Value(0)).current;
   const fullStopScale = useRef(new Animated.Value(0)).current;
+  const taglineFade = useRef(new Animated.Value(0)).current;
+  const taglineRise = useRef(new Animated.Value(10)).current;
   const ctaFade = useRef(new Animated.Value(0)).current;
-  const ctaSlide = useRef(new Animated.Value(18)).current;
+  const ctaSlide = useRef(new Animated.Value(16)).current;
+  const buttonScale = useRef(new Animated.Value(1)).current;
 
   // Bottom sheet pop-up animation
   const sheetAnim = useRef(new Animated.Value(340)).current;
   const backdropFade = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    const swayLoop = Animated.loop(
+    let breath: Animated.CompositeAnimation | null = null;
+    let cancelled = false;
+
+    const rest = () => {
+      penguinScale.setValue(1);
+      penguinOpacity.setValue(1);
+      penguinRise.setValue(0);
+      cursiveStroke.setValue(0);
+      iDotScale.setValue(1);
+      fullStopScale.setValue(1);
+      taglineFade.setValue(1);
+      taglineRise.setValue(0);
+      ctaFade.setValue(1);
+      ctaSlide.setValue(0);
+      if (!cancelled) setIntroDone(true);
+    };
+
+    const arrive = () => {
       Animated.sequence([
-        Animated.timing(penguinSway, {
-          toValue: 1,
-          duration: 1600,
-          easing: Easing.inOut(Easing.sin),
-          useNativeDriver: true,
-        }),
-        Animated.timing(penguinSway, {
-          toValue: -1,
-          duration: 1600,
-          easing: Easing.inOut(Easing.sin),
-          useNativeDriver: true,
-        }),
-      ])
-    );
-    swayLoop.start();
+        Animated.parallel([
+          Animated.spring(penguinScale, { toValue: 1, friction: 8, tension: 70, useNativeDriver: true }),
+          Animated.timing(penguinOpacity, { toValue: 1, duration: 420, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+          Animated.timing(penguinRise, { toValue: 0, duration: 520, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+        ]),
+        Animated.parallel([
+          Animated.timing(cursiveStroke, { toValue: 0, duration: 1400, easing: Easing.inOut(Easing.cubic), useNativeDriver: false }),
+          Animated.sequence([
+            Animated.delay(620),
+            Animated.parallel([
+              Animated.timing(taglineFade, { toValue: 1, duration: 480, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+              Animated.timing(taglineRise, { toValue: 0, duration: 480, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+              Animated.timing(ctaFade, { toValue: 1, duration: 480, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+              Animated.spring(ctaSlide, { toValue: 0, friction: 8, tension: 60, useNativeDriver: true }),
+            ]),
+          ]),
+        ]),
+        Animated.parallel([
+          Animated.spring(iDotScale, { toValue: 1, friction: 6, tension: 120, useNativeDriver: false }),
+          Animated.spring(fullStopScale, { toValue: 1, friction: 6, tension: 120, useNativeDriver: false }),
+        ]),
+      ]).start(() => {
+        if (cancelled) return;
+        setIntroDone(true);
+        breath = Animated.loop(
+          Animated.sequence([
+            Animated.timing(haloBreath, { toValue: 1.045, duration: 2800, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+            Animated.timing(haloBreath, { toValue: 1, duration: 2800, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+          ])
+        );
+        breath.start();
+      });
+    };
 
-    Animated.sequence([
-      Animated.parallel([
-        Animated.spring(penguinScale, {
-          toValue: 1,
-          friction: 6,
-          tension: 120,
-          useNativeDriver: true,
-        }),
-        Animated.timing(penguinOpacity, {
-          toValue: 1,
-          duration: 450,
-          useNativeDriver: true,
-        }),
-      ]),
-      Animated.timing(cursiveStroke, {
-        toValue: 0,
-        duration: 2000,
-        easing: Easing.inOut(Easing.cubic),
-        useNativeDriver: false,
-      }),
-      Animated.spring(iDotScale, {
-        toValue: 1,
-        friction: 5,
-        tension: 160,
-        useNativeDriver: false,
-      }),
-      Animated.spring(fullStopScale, {
-        toValue: 1,
-        friction: 5,
-        tension: 160,
-        useNativeDriver: false,
-      }),
-    ]).start(() => {
-      setIntroDone(true);
-      Animated.parallel([
-        Animated.timing(ctaFade, {
-          toValue: 1,
-          duration: 420,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.timing(ctaSlide, {
-          toValue: 0,
-          duration: 420,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-      ]).start();
-    });
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((reduce) => {
+        if (cancelled) return;
+        if (reduce) rest();
+        else arrive();
+      })
+      .catch(() => {
+        if (!cancelled) arrive();
+      });
 
-    return () => swayLoop.stop();
+    const ready = setTimeout(() => {
+      if (!cancelled) setIntroDone(true);
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(ready);
+      breath?.stop();
+    };
   }, [
     penguinScale,
     penguinOpacity,
-    penguinSway,
+    penguinRise,
+    haloBreath,
     cursiveStroke,
     iDotScale,
     fullStopScale,
+    taglineFade,
+    taglineRise,
     ctaFade,
     ctaSlide,
   ]);
@@ -395,14 +407,7 @@ export function LoginScreen({ onAuthenticated }: Props) {
                 styles.mascotHalo,
                 {
                   opacity: penguinOpacity,
-                  transform: [
-                    {
-                      scale: penguinSway.interpolate({
-                        inputRange: [-1, 1],
-                        outputRange: [0.95, 1.05],
-                      }),
-                    },
-                  ],
+                  transform: [{ scale: haloBreath }],
                 },
               ]}
             />
@@ -411,15 +416,7 @@ export function LoginScreen({ onAuthenticated }: Props) {
                 styles.penguinWrap,
                 {
                   opacity: penguinOpacity,
-                  transform: [
-                    { scale: penguinScale },
-                    {
-                      rotate: penguinSway.interpolate({
-                        inputRange: [-1, 1],
-                        outputRange: ["-5deg", "5deg"],
-                      }),
-                    },
-                  ],
+                  transform: [{ translateY: penguinRise }, { scale: penguinScale }],
                 },
               ]}
             >
@@ -454,25 +451,39 @@ export function LoginScreen({ onAuthenticated }: Props) {
             />
           </Svg>
 
-          <Animated.Text style={[styles.tagline, { opacity: ctaFade }]}>
+          <Animated.Text
+            style={[
+              styles.tagline,
+              { opacity: taglineFade, transform: [{ translateY: taglineRise }] },
+            ]}
+          >
             Your life, quietly remembered.
           </Animated.Text>
         </View>
 
-        {introDone ? (
-          <Animated.View
-            style={[
-              styles.ctaWrap,
-              { opacity: ctaFade, transform: [{ translateY: ctaSlide }] },
-            ]}
+        <Animated.View
+          style={[
+            styles.ctaWrap,
+            { opacity: ctaFade, transform: [{ translateY: ctaSlide }, { scale: buttonScale }] },
+          ]}
+          pointerEvents={introDone ? "auto" : "none"}
+        >
+          <Pressable
+            style={styles.getStartedBtn}
+            onPressIn={() => {
+              Animated.spring(buttonScale, { toValue: 0.975, friction: 7, tension: 180, useNativeDriver: true }).start();
+            }}
+            onPressOut={() => {
+              Animated.spring(buttonScale, { toValue: 1, friction: 6, tension: 140, useNativeDriver: true }).start();
+            }}
+            onPress={() => {
+              feel("open");
+              openLoginSheet();
+            }}
           >
-            <Pressable style={styles.getStartedBtn} onPress={openLoginSheet}>
-              <Text style={styles.getStartedText}>Get Started</Text>
-            </Pressable>
-          </Animated.View>
-        ) : (
-          <View style={{ height: 54 }} />
-        )}
+            <Text style={styles.getStartedText}>Get Started</Text>
+          </Pressable>
+        </Animated.View>
       </View>
 
       {/* Bottom Pop-Up Login Sheet */}
@@ -721,14 +732,14 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     paddingHorizontal: 24,
     paddingTop: 12,
-    paddingBottom: 28,
+    paddingBottom: 22,
   },
   logoStage: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    gap: 14,
-    paddingBottom: 24,
+    gap: 16,
+    paddingBottom: 36,
   },
   mascotBox: {
     width: 124,
@@ -762,14 +773,15 @@ const styles = StyleSheet.create({
   ctaWrap: { width: "100%" },
   getStartedBtn: {
     backgroundColor: theme.colors.textPrimary,
+    minHeight: 54,
     paddingVertical: 16,
     borderRadius: theme.radius.pill,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: "#000",
-    shadowOpacity: 0.14,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 6 },
+    shadowColor: "#161715",
+    shadowOpacity: 0.16,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
   },
   getStartedText: { color: "#FFFFFF", fontSize: 16, fontWeight: "600", letterSpacing: 0.3 },
   // Bottom Sheet
