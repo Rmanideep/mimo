@@ -21,7 +21,7 @@ interface Props {
 }
 
 const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-const WHEEL_ITEM_H = 32;
+const WHEEL_ITEM_H = 36;
 const FAN_PAGES = [
   { angle: -72, rise: 8 },
   { angle: -50, rise: 26 },
@@ -269,10 +269,6 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
     day: "numeric",
   });
   const stamp = `${MONTHS_SHORT[month]} ${String(clampedDay).padStart(2, "0")} · ${year}`;
-  const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
-  const bookH = stageBox.h > 0 ? Math.max(140, Math.round(stageBox.h * 0.34)) : 168;
-  const bookW = stageBox.w > 0 ? Math.round(stageBox.w * 0.86) : 280;
-  const dialW = Math.round(bookW * 0.9);
 
   const triggerCinematicPageTurn = () => {
     clearAutoTimer();
@@ -536,14 +532,8 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
   }
 
   return (
-    <View
-      style={styles.stage}
-      onLayout={(event) => {
-        const { width, height } = event.nativeEvent.layout;
-        setStageBox({ w: width, h: height });
-      }}
-    >
-      <Pressable style={[styles.journal, { width: bookW, height: bookH }]} onPress={triggerCinematicPageTurn}>
+    <View style={styles.stage}>
+      <Pressable style={styles.journal} onPress={triggerCinematicPageTurn}>
         <View style={styles.cover}>
           <View style={styles.spine} />
           <View style={styles.face}>
@@ -555,7 +545,7 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
         </View>
       </Pressable>
 
-      <View style={[styles.lockerPlate, { width: dialW }]}>
+      <View style={styles.lockerPlate}>
         <View style={styles.wheelsRow}>
           <SlidingWheel
             label="DAY"
@@ -588,12 +578,17 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
 const styles = StyleSheet.create({
   stage: {
     flex: 1,
-    alignItems: "center",
+    alignItems: "stretch",
     justifyContent: "flex-start",
-    paddingTop: 6,
-    gap: 16,
+    paddingHorizontal: 22,
+    paddingTop: 4,
+    gap: 14,
   },
-  journal: {},
+  journal: {
+    alignSelf: "center",
+    width: "92%",
+    height: 120,
+  },
   cover: {
     flex: 1,
     flexDirection: "row",

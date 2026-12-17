@@ -123,23 +123,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    getAuthSession().then(async (s) => {
-      if (s) {
-        setSession(s);
-      } else {
-        // Personal single-user mode: enter directly as local founder without login friction
-        const personalSession: AuthSession = {
-          accessToken: "offline-local-session",
-          identifier: "founder@memorypalace.local",
-          channel: "gmail",
-          userId: "00000000-0000-0000-0000-000000000001",
-          isOffline: true,
-        };
-        await saveAuthSession(personalSession);
-        setSession(personalSession);
-      }
-      setAuthLoaded(true);
-    });
+    getAuthSession()
+      .then((saved) => {
+        setSession(saved);
+      })
+      .catch(() => {
+        setSession(null);
+      })
+      .finally(() => setAuthLoaded(true));
   }, []);
 
   useEffect(() => {

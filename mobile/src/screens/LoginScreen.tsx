@@ -422,6 +422,7 @@ export function LoginScreen({ onAuthenticated }: Props) {
             >
               <Image source={mimoPenguin} style={styles.penguinImg} resizeMode="contain" />
             </Animated.View>
+            <Animated.View style={[styles.ground, { opacity: penguinOpacity }]} />
           </View>
 
           <Svg width={236} height={78} viewBox="0 8 246 78">
@@ -451,14 +452,15 @@ export function LoginScreen({ onAuthenticated }: Props) {
             />
           </Svg>
 
-          <Animated.Text
+          <Animated.View
             style={[
-              styles.tagline,
+              styles.copyLockup,
               { opacity: taglineFade, transform: [{ translateY: taglineRise }] },
             ]}
           >
-            Your life, quietly remembered.
-          </Animated.Text>
+            <Text style={styles.tagline}>Your life, quietly remembered.</Text>
+            <Text style={styles.promise}>Only what you kept.</Text>
+          </Animated.View>
         </View>
 
         <Animated.View
@@ -730,47 +732,68 @@ const styles = StyleSheet.create({
   openingContent: {
     flex: 1,
     justifyContent: "space-between",
-    paddingHorizontal: 24,
-    paddingTop: 12,
-    paddingBottom: 22,
+    paddingHorizontal: 28,
+    paddingTop: 18,
+    paddingBottom: 28,
   },
   logoStage: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    gap: 16,
-    paddingBottom: 36,
+    gap: 18,
+    paddingBottom: 28,
   },
   mascotBox: {
-    width: 124,
-    height: 124,
+    width: 148,
+    height: 148,
     alignItems: "center",
     justifyContent: "center",
   },
   mascotHalo: {
     position: "absolute",
-    width: 112,
-    height: 112,
-    borderRadius: 56,
-    backgroundColor: theme.colors.accentSoft,
+    width: 128,
+    height: 128,
+    borderRadius: 64,
+    backgroundColor: "rgba(47, 94, 78, 0.10)",
   },
   penguinWrap: {
-    width: 108,
-    height: 108,
+    width: 118,
+    height: 118,
     alignItems: "center",
     justifyContent: "center",
   },
-  penguinImg: { width: 104, height: 104 },
+  penguinImg: { width: 112, height: 112 },
+  ground: {
+    position: "absolute",
+    bottom: 10,
+    width: 72,
+    height: 10,
+    borderRadius: 36,
+    backgroundColor: "rgba(22, 23, 21, 0.08)",
+  },
+  copyLockup: {
+    alignItems: "center",
+    gap: 8,
+  },
   tagline: {
-    fontSize: 15,
+    fontSize: 16,
+    lineHeight: 22,
     fontStyle: "italic",
     fontFamily: theme.fonts.serif,
     color: theme.colors.textSecondary,
-    letterSpacing: 0.4,
-    marginTop: 4,
+    letterSpacing: 0.2,
     textAlign: "center",
   },
-  ctaWrap: { width: "100%" },
+  promise: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: "600",
+    letterSpacing: 1.6,
+    textTransform: "uppercase",
+    color: theme.colors.accentSage,
+    textAlign: "center",
+  },
+  ctaWrap: { width: "100%", paddingBottom: 6 },
   getStartedBtn: {
     backgroundColor: theme.colors.textPrimary,
     minHeight: 54,
@@ -778,10 +801,6 @@ const styles = StyleSheet.create({
     borderRadius: theme.radius.pill,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: "#161715",
-    shadowOpacity: 0.16,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
   },
   getStartedText: { color: "#FFFFFF", fontSize: 16, fontWeight: "600", letterSpacing: 0.3 },
   // Bottom Sheet
