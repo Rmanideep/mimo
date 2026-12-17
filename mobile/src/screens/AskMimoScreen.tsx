@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator,
   Alert,
+  Animated,
   Platform,
   Pressable,
   ScrollView,
@@ -14,8 +14,10 @@ import { Audio } from "expo-av";
 
 import { getServerUrl } from "../db/localQueue";
 import { askMimoText, askMimoVoice } from "../services/api";
+import { Rise } from "../components/Rise";
 import { theme } from "../theme";
 import { AskResponse, EvidenceCitation } from "../types";
+import { feel } from "../utils/feel";
 
 export interface ChatMessage {
   id: string;
@@ -62,6 +64,35 @@ function uniqueDays(citations: EvidenceCitation[]): EvidenceCitation[] {
     seen.add(day);
     return true;
   });
+}
+
+function Thinking() {
+  const a = useRef(new Animated.Value(0.35)).current;
+  const b = useRef(new Animated.Value(0.35)).current;
+  const c = useRef(new Animated.Value(0.35)).current;
+
+  useEffect(() => {
+    const loops = [a, b, c].map((dot, index) => {
+      const loop = Animated.loop(
+        Animated.sequence([
+          Animated.delay(index * 140),
+          Animated.timing(dot, { toValue: 1, duration: 280, useNativeDriver: true }),
+          Animated.timing(dot, { toValue: 0.35, duration: 280, useNativeDriver: true }),
+        ])
+      );
+      loop.start();
+      return loop;
+    });
+    return () => loops.forEach((loop) => loop.stop());
+  }, [a, b, c]);
+
+  return (
+    <View style={styles.thinkRow}>
+      {[a, b, c].map((dot, index) => (
+        <Animated.View key={index} style={[styles.thinkDot, { opacity: dot, transform: [{ scale: dot }] }]} />
+      ))}
+    </View>
+  );
 }
 
 export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) {
@@ -171,6 +202,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
 
     if (!overrideQuestion) {
       setQuestion("");
+      feel("tap");
       requestAnimationFrame(() => inputRef.current?.focus());
     }
     if (!clarifyEntityId) {
@@ -197,6 +229,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
           originalQuestion: trimmed,
         },
       ]);
+      feel("success");
     } catch (err) {
       appendError(err);
     } finally {
@@ -229,6 +262,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
             originalQuestion: spoken,
           },
         ]);
+        feel("success");
       } catch (err) {
         appendError(err);
       } finally {
@@ -250,6 +284,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
         Audio.RecordingOptionsPresets.HIGH_QUALITY
       );
       setRecording(rec);
+      feel("open");
     } catch (err) {
       appendError(err);
     }
@@ -280,7 +315,14 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                 "Who do I know?",
                 "Where have I been?",
               ].map((prompt) => (
-                <Pressable key={prompt} style={styles.promptChip} onPress={() => handleAskText(prompt)}>
+                <Pressable
+                  key={prompt}
+                  style={styles.promptChip}
+                  onPress={() => {
+                    feel("tap");
+                    handleAskText(prompt);
+                  }}
+                >
                   <Text style={styles.promptText}>{prompt}</Text>
                 </Pressable>
               ))}
@@ -289,11 +331,14 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
         ) : (
           messages.map((m) =>
             m.role === "user" ? (
-              <View key={m.id} style={styles.userBubble}>
+              <Rise key={m.id} play={m.id === messages[messages.length - 1]?.id}>
+              <View style={styles.userBubble}>
                 <Text style={styles.userText}>{m.text}</Text>
               </View>
+              </Rise>
             ) : (
-              <View key={m.id} style={styles.mimoBubble}>
+              <Rise key={m.id} play={m.id === messages[messages.length - 1]?.id}>
+              <View style={styles.mimoBubble}>
                 <Text style={styles.mimoText}>{m.text}</Text>
 
                 {m.response && m.response.clarification_options.length > 0 ? (
@@ -333,13 +378,14 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                   </View>
                 ) : null}
               </View>
+              </Rise>
             )
           )
         )}
 
         {loading ? (
           <View style={styles.mimoBubble}>
-            <ActivityIndicator size="small" color={theme.colors.accent} />
+            <Thinking />
           </View>
         ) : null}
       </ScrollView>
@@ -451,6 +497,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   mimoText: { fontSize: 15, lineHeight: 21, fontFamily: theme.fonts.serif, color: theme.colors.textPrimary },
+  thinkRow: { flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 4, paddingHorizontal: 2 },
+  thinkDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: theme.colors.accentSage },
   sectionLabel: {
     fontSize: 10,
     fontWeight: "700",

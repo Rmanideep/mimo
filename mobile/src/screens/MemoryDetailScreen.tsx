@@ -23,6 +23,7 @@ import {
   uploadMemoryPhoto,
 } from "../services/api";
 import { theme } from "../theme";
+import { feel } from "../utils/feel";
 import { FactItem, LocalMemoryItem, SourceKnowledge } from "../types";
 
 interface Props {
@@ -189,7 +190,12 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <View style={styles.topBar}>
-        <Pressable onPress={onBack}>
+        <Pressable
+          onPress={() => {
+            feel("tap");
+            onBack();
+          }}
+        >
           <Text style={styles.backText}>← Back</Text>
         </Pressable>
         <View style={styles.row}>

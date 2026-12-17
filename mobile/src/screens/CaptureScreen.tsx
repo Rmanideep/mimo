@@ -31,7 +31,7 @@ import { saveLocalCapture } from "../db/localQueue";
 import { syncWithServer } from "../services/sync";
 import { theme } from "../theme";
 import { LocalMemoryItem } from "../types";
-import { triggerHaptic } from "../utils/haptics";
+import { feel } from "../utils/feel";
 
 interface Props {
   onSaved: () => void;
@@ -198,7 +198,7 @@ export function CaptureScreen({ onSaved }: Props) {
       setIsPaused(false);
       setElapsedSeconds(0);
       setStatusMessage(null);
-      triggerHaptic("impact");
+      feel("open");
       startTimer();
     } catch (err) {
       Alert.alert("Recording Error", err instanceof Error ? err.message : "Could not start recording.");
@@ -276,7 +276,7 @@ export function CaptureScreen({ onSaved }: Props) {
       };
       await saveLocalCapture(item);
       setAttachedPhotoUri(null);
-      triggerHaptic("success");
+      feel("success");
       setStatusMessage("Saved · Whisper transcribing");
       onSaved();
 
@@ -337,6 +337,7 @@ export function CaptureScreen({ onSaved }: Props) {
       setNoteText("");
       setAttachedPhotoUri(null);
       setMode("voice");
+      feel("success");
       onSaved();
       const report = await syncWithServer();
       setStatusMessage(report.failed > 0 ? "Saved offline" : "Saved & synced");
@@ -355,7 +356,13 @@ export function CaptureScreen({ onSaved }: Props) {
     return (
       <View style={styles.noteContainer}>
         <View style={styles.noteTopBar}>
-          <Pressable style={styles.pillBtn} onPress={() => setMode("voice")}>
+          <Pressable
+            style={styles.pillBtn}
+            onPress={() => {
+              feel("tap");
+              setMode("voice");
+            }}
+          >
             <Text style={styles.pillText}>Voice</Text>
           </Pressable>
         </View>
@@ -425,7 +432,13 @@ export function CaptureScreen({ onSaved }: Props) {
           <Pressable style={[styles.pillBtn, styles.pillBtnActive]} onPress={() => setMode("voice")}>
             <Text style={[styles.pillText, styles.pillTextActive]}>Voice</Text>
           </Pressable>
-          <Pressable style={styles.pillBtn} onPress={() => setMode("text")}>
+          <Pressable
+            style={styles.pillBtn}
+            onPress={() => {
+              feel("tap");
+              setMode("text");
+            }}
+          >
             <Text style={styles.pillText}>Note</Text>
           </Pressable>
         </View>

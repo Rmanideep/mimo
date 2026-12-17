@@ -6,6 +6,7 @@ import { GlobeMarker } from "../components/RealisticGlobe.types";
 import { getServerUrl, listLocalMemories } from "../db/localQueue";
 import { fetchEntities, fetchEntityDetail, fetchRemoteMemories } from "../services/api";
 import { theme } from "../theme";
+import { feel } from "../utils/feel";
 import { EntityItem, LocalMemoryItem, RemoteMemory } from "../types";
 
 const KNOWN_PLACE_COORDS: Record<string, { lat: number; lon: number }> = {
@@ -71,17 +72,19 @@ export function GlobeScreen({ onOpenSourceId }: Props) {
 
   useEffect(() => {
     if (selectedPlace) {
+      feel("open");
       sheetAnim.setValue(380);
-      Animated.timing(sheetAnim, {
+      Animated.spring(sheetAnim, {
         toValue: 0,
-        duration: 280,
-        easing: Easing.out(Easing.cubic),
+        friction: 8,
+        tension: 68,
         useNativeDriver: true,
       }).start();
     }
   }, [selectedPlace, sheetAnim]);
 
   const closeSheet = () => {
+    feel("tap");
     Animated.timing(sheetAnim, {
       toValue: 380,
       duration: 220,

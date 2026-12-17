@@ -3,7 +3,6 @@ import {
   Animated,
   Easing,
   PanResponder,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,7 +12,7 @@ import {
 
 import { theme } from "../theme";
 import { LocalMemoryItem } from "../types";
-import { triggerHaptic } from "../utils/haptics";
+import { feel } from "../utils/feel";
 
 interface Props {
   memories: LocalMemoryItem[];
@@ -27,31 +26,7 @@ function daysInMonth(year: number, monthZeroBased: number): number {
 }
 
 function playLockerTick(mode: "tick" | "flip" | "unlock") {
-  triggerHaptic(mode === "unlock" ? "success" : "tick");
-  if (Platform.OS !== "web") return;
-  try {
-    const AudioCtx =
-      (globalThis as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext ||
-      (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = mode === "unlock" ? "sine" : "triangle";
-    const startFreq = mode === "unlock" ? 480 : mode === "flip" ? 260 : 190;
-    const endFreq = mode === "unlock" ? 720 : mode === "flip" ? 120 : 65;
-    const dur = mode === "unlock" ? 0.16 : 0.04;
-    osc.frequency.setValueAtTime(startFreq, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(endFreq, ctx.currentTime + dur);
-    gain.gain.setValueAtTime(mode === "unlock" ? 0.1 : 0.07, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur + 0.01);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + dur + 0.015);
-  } catch {
-    // Ignore audio context restrictions
-  }
+  feel(mode === "unlock" ? "success" : mode === "flip" ? "open" : "tap");
 }
 
 interface WheelProps {

@@ -23,8 +23,45 @@ import { ExperienceKind, LiquidGlassBackdrop } from "./src/components/LiquidGlas
 import { TabIcon, TabKey } from "./src/components/TabIcon";
 import { theme } from "./src/theme";
 import { LocalMemoryItem } from "./src/types";
+import { feel, loadSoundsPreference } from "./src/utils/feel";
 
 type Tab = TabKey;
+
+function DockTab({
+  tab,
+  label,
+  active,
+  onPress,
+}: {
+  tab: Tab;
+  label: string;
+  active: boolean;
+  onPress: () => void;
+}) {
+  const scale = useRef(new Animated.Value(active ? 1 : 0.94)).current;
+
+  useEffect(() => {
+    Animated.spring(scale, {
+      toValue: active ? 1 : 0.94,
+      friction: 6,
+      tension: 160,
+      useNativeDriver: true,
+    }).start();
+  }, [active, scale]);
+
+  return (
+    <Pressable style={[styles.tabItem, active && styles.tabItemActive]} onPress={onPress}>
+      <Animated.View style={{ transform: [{ scale }] }}>
+        <TabIcon
+          tab={tab}
+          color={active ? theme.colors.accentSage : theme.colors.textMuted}
+          active={active}
+        />
+      </Animated.View>
+      <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
+    </Pressable>
+  );
+}
 
 const TABS: { key: Tab; label: string }[] = [
   { key: "capture", label: "Capture" },
@@ -79,6 +116,11 @@ export default function App() {
 
   const screenFade = useRef(new Animated.Value(1)).current;
   const screenSlide = useRef(new Animated.Value(0)).current;
+  const screenScale = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    loadSoundsPreference().catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     getAuthSession().then(async (s) => {
@@ -101,23 +143,30 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    screenFade.setValue(0.35);
-    screenSlide.setValue(8);
+    screenFade.setValue(0.45);
+    screenSlide.setValue(14);
+    screenScale.setValue(0.985);
     Animated.parallel([
       Animated.timing(screenFade, {
         toValue: 1,
-        duration: 240,
-        easing: Easing.out(Easing.quad),
+        duration: 280,
+        easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
-      Animated.timing(screenSlide, {
+      Animated.spring(screenSlide, {
         toValue: 0,
-        duration: 240,
-        easing: Easing.out(Easing.quad),
+        friction: 8,
+        tension: 80,
+        useNativeDriver: true,
+      }),
+      Animated.spring(screenScale, {
+        toValue: 1,
+        friction: 8,
+        tension: 80,
         useNativeDriver: true,
       }),
     ]).start();
-  }, [activeTab, selectedMemory, screenFade, screenSlide]);
+  }, [activeTab, selectedMemory, screenFade, screenScale, screenSlide]);
 
   const bumpRefresh = () => setRefreshKey((k) => k + 1);
 
@@ -128,6 +177,7 @@ export default function App() {
   };
 
   const openMemoryBySourceId = async (sourceId: string) => {
+    feel("open");
     const locals = await listLocalMemories();
     const localMatch = locals.find((m) => m.serverId === sourceId);
     if (localMatch) {
@@ -175,7 +225,10 @@ export default function App() {
       <Animated.View
         style={[
           styles.body,
-          { opacity: screenFade, transform: [{ translateY: screenSlide }] },
+          {
+            opacity: screenFade,
+            transform: [{ translateY: screenSlide }, { scale: screenScale }],
+          },
         ]}
       >
         {selectedMemory ? (
@@ -189,7 +242,10 @@ export default function App() {
         ) : activeTab === "timeline" ? (
           <TimelineScreen
             refreshKey={refreshKey}
-            onSelectMemory={(item) => setSelectedMemory(item)}
+            onSelectMemory={(item) => {
+              feel("open");
+              setSelectedMemory(item);
+            }}
           />
         ) : activeTab === "people" ? (
           <PeopleScreen userName={session.displayName || "Manideep"} userGender={session.gender} />
@@ -213,25 +269,19 @@ export default function App() {
 
       {!selectedMemory ? (
         <View style={styles.tabBar}>
-          {TABS.map((tab) => {
-            const active = activeTab === tab.key;
-            return (
-              <Pressable
-                key={tab.key}
-                style={[styles.tabItem, active && styles.tabItemActive]}
-                onPress={() => setActiveTab(tab.key)}
-              >
-                <TabIcon
-                  tab={tab.key}
-                  color={active ? theme.colors.accentSage : theme.colors.textMuted}
-                  active={active}
-                />
-                <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>
-                  {tab.label}
-                </Text>
-              </Pressable>
-            );
-          })}
+          {TABS.map((tab) => (
+            <DockTab
+              key={tab.key}
+              tab={tab.key}
+              label={tab.label}
+              active={activeTab === tab.key}
+              onPress={() => {
+                if (activeTab === tab.key) return;
+                feel("tap");
+                setActiveTab(tab.key);
+              }}
+            />
+          ))}
         </View>
       ) : null}
     </>
