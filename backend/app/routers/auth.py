@@ -152,7 +152,9 @@ def get_user_basics(
     db: Session = Depends(get_db),
 ) -> dict:
     """Return basic user profile details including auto-calculated age."""
-    user = db.get(User, user_id or auth_user_id)
+    if user_id and user_id != auth_user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only open your own profile")
+    user = db.get(User, auth_user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     return _serialize_user(user)
@@ -166,7 +168,9 @@ def update_user_basics(
     db: Session = Depends(get_db),
 ) -> dict:
     """Update basic profile fields (name, gender, DOB) with automatic age calculation."""
-    user = db.get(User, user_id or auth_user_id)
+    if user_id and user_id != auth_user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only open your own profile")
+    user = db.get(User, auth_user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if payload.display_name is not None:

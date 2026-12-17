@@ -78,6 +78,9 @@ async function getDb(): Promise<SQLiteTypes.SQLiteDatabase> {
       `);
       await db.execAsync("ALTER TABLE memories ADD COLUMN local_photo_uri TEXT;").catch(() => undefined);
       await db.execAsync("ALTER TABLE memories ADD COLUMN remote_photo_url TEXT;").catch(() => undefined);
+      await db.execAsync("ALTER TABLE memories ADD COLUMN captured_place_name TEXT;").catch(() => undefined);
+      await db.execAsync("ALTER TABLE memories ADD COLUMN captured_latitude REAL;").catch(() => undefined);
+      await db.execAsync("ALTER TABLE memories ADD COLUMN captured_longitude REAL;").catch(() => undefined);
       return db;
     })();
   }
@@ -99,6 +102,9 @@ function rowToMemory(row: Record<string, unknown>): LocalMemoryItem {
     durationSeconds: typeof row.duration_seconds === "number" ? row.duration_seconds : null,
     recordedAt: String(row.recorded_at),
     capturedTimezone: String(row.captured_timezone),
+    capturedPlaceName: row.captured_place_name ? String(row.captured_place_name) : null,
+    capturedLatitude: typeof row.captured_latitude === "number" ? row.captured_latitude : null,
+    capturedLongitude: typeof row.captured_longitude === "number" ? row.captured_longitude : null,
     syncStatus: (row.sync_status as SyncStatus) ?? "pending_upload",
     processingStatus: (row.processing_status as LocalMemoryItem["processingStatus"]) ?? "pending",
     lastError: row.last_error ? String(row.last_error) : null,
@@ -218,12 +224,16 @@ export async function saveLocalCapture(item: LocalMemoryItem): Promise<void> {
     `INSERT INTO memories (
       client_id, server_id, source_type, title, raw_text, transcript_text,
       local_audio_uri, remote_audio_url, local_photo_uri, remote_photo_url,
-      duration_seconds, recorded_at, captured_timezone, sync_status, processing_status, last_error
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      duration_seconds, recorded_at, captured_timezone, captured_place_name,
+      captured_latitude, captured_longitude, sync_status, processing_status, last_error
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(client_id) DO UPDATE SET
       title = excluded.title,
       raw_text = excluded.raw_text,
       local_photo_uri = COALESCE(excluded.local_photo_uri, memories.local_photo_uri),
+      captured_place_name = COALESCE(excluded.captured_place_name, memories.captured_place_name),
+      captured_latitude = COALESCE(excluded.captured_latitude, memories.captured_latitude),
+      captured_longitude = COALESCE(excluded.captured_longitude, memories.captured_longitude),
       sync_status = excluded.sync_status`,
     item.clientId,
     item.serverId,
@@ -238,6 +248,9 @@ export async function saveLocalCapture(item: LocalMemoryItem): Promise<void> {
     item.durationSeconds,
     item.recordedAt,
     item.capturedTimezone,
+    item.capturedPlaceName ?? null,
+    item.capturedLatitude ?? null,
+    item.capturedLongitude ?? null,
     item.syncStatus,
     item.processingStatus,
     item.lastError
@@ -357,6 +370,9 @@ export async function upsertRemoteMemories(remotes: RemoteMemory[]): Promise<voi
         durationSeconds: r.duration_seconds,
         recordedAt: r.recorded_at,
         capturedTimezone: r.captured_timezone ?? "UTC",
+        capturedPlaceName: r.captured_place_name ?? prev?.capturedPlaceName ?? null,
+        capturedLatitude: r.captured_latitude ?? prev?.capturedLatitude ?? null,
+        capturedLongitude: r.captured_longitude ?? prev?.capturedLongitude ?? null,
         syncStatus: "synced",
         processingStatus: r.processing_status,
         lastError: null,
@@ -371,8 +387,9 @@ export async function upsertRemoteMemories(remotes: RemoteMemory[]): Promise<voi
       `INSERT INTO memories (
         client_id, server_id, source_type, title, raw_text, transcript_text,
         local_audio_uri, remote_audio_url, remote_photo_url, duration_seconds, recorded_at,
-        captured_timezone, sync_status, processing_status, last_error
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'synced', ?, NULL)
+        captured_timezone, captured_place_name, captured_latitude, captured_longitude,
+        sync_status, processing_status, last_error
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, NULL)
       ON CONFLICT(client_id) DO UPDATE SET
         server_id = excluded.server_id,
         title = COALESCE(excluded.title, memories.title),
@@ -380,6 +397,9 @@ export async function upsertRemoteMemories(remotes: RemoteMemory[]): Promise<voi
         transcript_text = COALESCE(excluded.transcript_text, memories.transcript_text),
         remote_audio_url = COALESCE(excluded.remote_audio_url, memories.remote_audio_url),
         remote_photo_url = COALESCE(excluded.remote_photo_url, memories.remote_photo_url),
+        captured_place_name = COALESCE(excluded.captured_place_name, memories.captured_place_name),
+        captured_latitude = COALESCE(excluded.captured_latitude, memories.captured_latitude),
+        captured_longitude = COALESCE(excluded.captured_longitude, memories.captured_longitude),
         processing_status = excluded.processing_status,
         sync_status = 'synced',
         last_error = NULL`,
@@ -394,6 +414,9 @@ export async function upsertRemoteMemories(remotes: RemoteMemory[]): Promise<voi
       r.duration_seconds,
       r.recorded_at,
       r.captured_timezone ?? "UTC",
+      r.captured_place_name ?? null,
+      r.captured_latitude ?? null,
+      r.captured_longitude ?? null,
       r.processing_status
     );
   }
