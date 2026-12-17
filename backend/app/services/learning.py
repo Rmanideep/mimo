@@ -407,8 +407,9 @@ def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[
             person = find_person(db, user_id, item["person"]) or _ensure_person(db, user_id, item["person"])
             _add_fact(db, user_id, person, item["predicate"], item["value"], source_id)
     file_works(db, user_id, text, source_id)
-    if statements:
-        db.flush()
+    from app.services.graph_index import refresh_graph_links
+
+    refresh_graph_links(db, user_id)
     return statements
 
 
@@ -488,14 +489,20 @@ def note_user_edit(
         if other is not None and other.id != person.id and other.canonical_name.lower() == value.strip().lower():
             fold_person_into(db, user_id, other, person)
         _add_alias(person, value.strip())
-    db.flush()
+    from app.services.graph_index import refresh_graph_links
+
+    refresh_graph_links(db, user_id)
     return fact
 
 
-def retract_fact(fact: Fact) -> None:
+def retract_fact(fact: Fact, db: Session | None = None) -> None:
     fact.epistemic_status = "retracted"
     if fact.valid_until is None:
         fact.valid_until = datetime.now(timezone.utc)
+    if db is not None:
+        from app.services.graph_index import refresh_graph_links
+
+        refresh_graph_links(db, fact.user_id)
 
 
 def ensure_self_person(db: Session, user_id: str) -> Entity:

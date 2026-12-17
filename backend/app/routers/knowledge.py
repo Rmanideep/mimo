@@ -513,6 +513,9 @@ def delete_fact(
     fact.epistemic_status = "retracted"
     if fact.valid_until is None:
         fact.valid_until = datetime.now(timezone.utc)
+    from app.services.graph_index import refresh_graph_links
+
+    refresh_graph_links(db, user_id)
     db.add(
         Correction(
             id=str(uuid4()),

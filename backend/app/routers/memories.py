@@ -18,6 +18,7 @@ from app.services.ingestion import (
     create_voice_memory,
     purge_source_derived_knowledge,
     reset_source_knowledge_graph,
+    run_extraction_job,
     run_transcription_job,
     to_memory_read,
 )
@@ -42,14 +43,14 @@ def _get_active_source(db: Session, source_id: str, user_id: str) -> Source:
 @router.post("/text", response_model=MemoryRead, status_code=status.HTTP_201_CREATED)
 def capture_text_memory(
     payload: TextMemoryCreate,
+    background_tasks: BackgroundTasks,
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ) -> MemoryRead:
-    """Capture a text memory and file it in the knowledge graph before returning."""
+    """Capture a text memory. Plain facts are linked at once; the model extract follows."""
     source = create_text_memory(db, user_id, payload)
     if settings.auto_extract and source.processing_status == "transcribed":
-        extract_source_knowledge(db, source)
-        db.refresh(source)
+        background_tasks.add_task(run_extraction_job, source.id)
     return to_memory_read(source)
 
 

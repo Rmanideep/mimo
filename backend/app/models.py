@@ -347,6 +347,28 @@ class MemoryLink(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
+class GraphLink(Base):
+    """A keyword on a fact, linked to the memory it was taken from."""
+
+    __tablename__ = "graph_links"
+    __table_args__ = (
+        UniqueConstraint("fact_id", "keyword", name="uq_graph_link_fact_keyword"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    keyword: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
+    fact_id: Mapped[str] = mapped_column(String(36), ForeignKey("facts.id", ondelete="CASCADE"), index=True)
+    entity_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("entities.id", ondelete="SET NULL"), nullable=True
+    )
+    source_id: Mapped[str] = mapped_column(String(36), ForeignKey("sources.id", ondelete="CASCADE"), index=True)
+    memory_unit_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("memory_units.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
 class OtpChallenge(Base):
     """Persistent OTP verification challenge so login codes survive server restarts."""
 

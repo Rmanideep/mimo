@@ -31,6 +31,7 @@ from app.services.profile_canon import fully_supported, self_portrait_lines
 from app.models import (
     Entity,
     Fact,
+    GraphLink,
     Interpretation,
     MemoryLink,
     MemoryUnit,
@@ -39,6 +40,7 @@ from app.models import (
     Source,
     User,
 )
+from app.services.graph_index import ensure_graph_links
 from app.schemas import AskResponse, ChatTurn, EntityRead, EvidenceCitation, PalaceStep
 from app.services.llm import (
     call_accepting,
@@ -2323,113 +2325,172 @@ def _cast_word_fits(asked: str, cast_word: str) -> bool:
     return SequenceMatcher(None, asked, cast_word).ratio() >= 0.55
 
 
-def _movie_about_reply(db: Session, user_id: str, question: str) -> AskResponse | None:
-    """A question about who is in a movie, read from the cast filed on that movie."""
+def _keyword_hit(term: str, keyword: str) -> bool:
+    if " " in keyword:
+        return any(_words_align(term, word) for word in keyword.split())
+    return _words_align(term, keyword)
+
+
+def _recorded_clock(source: Source) -> str:
+    local = _ensure_utc(source.recorded_at).astimezone()
+    day = f"{local.strftime('%B')} {local.day}, {local.year}"
+    clock = local.strftime("%I:%M %p").lstrip("0")
+    return f"{day} at {clock}"
+
+
+def _join_names(names: list[str]) -> str:
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
+def _phrase_from_links(question: str, pack: list[str], required: list[str]) -> str:
+    """Use the model's sentence when it stays inside the linked notes."""
+    phrased = ""
+    try:
+        phrased = call_accepting(synthesize_grounded_answer, question, pack) or ""
+    except Exception:
+        phrased = ""
+    lowered = phrased.lower()
+    if (
+        phrased
+        and not phrased.startswith("Based on your recorded memories")
+        and not _is_abstention(phrased)
+        and all(name.lower() in lowered for name in required)
+    ):
+        return phrased.strip()
+    return ""
+
+
+def _answer_from_keyword_links(db: Session, user_id: str, question: str) -> AskResponse | None:
+    """Follow keyword links to the memories they name, then phrase that bundle."""
     q = question.lower()
-    if not re.search(r"\b(?:starring|starred|cast|actor|actress)\b", q):
+    about_cast = bool(re.search(r"\b(?:starring|starred|cast|actor|actress)\b", q))
+    catalog = bool(
+        re.search(r"\b(?:movies?|films?)\b", q)
+        and re.search(r"\b(?:how many|what|which|list)\b", q)
+        and not about_cast
+    )
+    if not catalog and not about_cast:
         return None
-    skip = _STOPWORDS | {
-        "movie", "movies", "film", "films", "watch", "watched", "watching",
-        "starring", "starred", "star", "cast", "actor", "actress", "yes", "if",
-    }
-    asked = [word for word in re.findall(r"[a-z']+", q) if len(word) >= 3 and word not in skip]
-    if not asked:
-        return None
+    ensure_graph_links(db, user_id)
+    terms = _extract_query_terms(question)
+    links = db.scalars(select(GraphLink).where(GraphLink.user_id == user_id)).all()
+    if not links or not terms:
+        if catalog:
+            return AskResponse(answer="There's no movie recorded.", status="not_found", citations=[])
+        return AskResponse(answer="There's no movie recorded with that cast.", status="not_found", citations=[])
+
+    hits: dict[str, set[str]] = {}
+    link_by_fact: dict[str, list[GraphLink]] = {}
+    for link in links:
+        link_by_fact.setdefault(link.fact_id, []).append(link)
+        for term in terms:
+            if _keyword_hit(term, link.keyword):
+                hits.setdefault(link.fact_id, set()).add(term)
+    for term in terms:
+        if any(term in matched for matched in hits.values()):
+            continue
+        for fact_id, matched in list(hits.items()):
+            if not matched:
+                continue
+            for link in link_by_fact.get(fact_id, []):
+                if " " in link.keyword:
+                    continue
+                if _cast_word_fits(term, link.keyword):
+                    matched.add(term)
+                    break
+
+    by_source: dict[str, set[str]] = {}
+    links_by_source: dict[str, list[GraphLink]] = {}
+    for fact_id, matched in hits.items():
+        for link in link_by_fact.get(fact_id, []):
+            source = db.get(Source, link.source_id)
+            if source is None or source.deleted_at is not None:
+                continue
+            by_source.setdefault(source.id, set()).update(matched)
+            links_by_source.setdefault(source.id, []).append(link)
+    if not by_source:
+        if catalog:
+            return AskResponse(answer="There's no movie recorded.", status="not_found", citations=[])
+        return AskResponse(answer="There's no movie recorded with that cast.", status="not_found", citations=[])
+
+    best = max(len(matched) for matched in by_source.values())
+    chosen_ids = [source_id for source_id, matched in by_source.items() if len(matched) == best]
+    chosen_links = [link for source_id in chosen_ids for link in links_by_source[source_id]]
+
+    if catalog:
+        movies: list[tuple[datetime, str, Source]] = []
+        seen: set[str] = set()
+        for link in chosen_links:
+            if link.keyword not in {"movie", "film"} or not link.entity_id or link.entity_id in seen:
+                continue
+            work = db.get(Entity, link.entity_id)
+            source = db.get(Source, link.source_id)
+            if work is None or work.entity_type != "movie" or source is None:
+                continue
+            seen.add(work.id)
+            movies.append((source.recorded_at, work.canonical_name, source))
+        if not movies:
+            return AskResponse(answer="There's no movie recorded.", status="not_found", citations=[])
+        movies.sort(key=lambda item: item[0] or datetime.min.replace(tzinfo=timezone.utc))
+        names = [title for _when, title, _source in movies]
+        citations = [_citation_for(source) for _when, _title, source in movies]
+        listed = _join_names(names)
+        word = "movie" if len(names) == 1 else "movies"
+        fallback = f"You watched {len(names)} {word}: {listed}."
+        pack = [f"Watched {word}: {listed}."] + [
+            f"[{source.id}] Recorded {_recorded_clock(source)}. {title}."
+            for _when, title, source in movies
+        ]
+        phrased = _phrase_from_links(question, pack, names)
+        return AskResponse(answer=phrased or fallback, status="answered", citations=citations)
+
     credits = db.scalars(
         select(Fact).where(
             Fact.user_id == user_id,
             Fact.predicate == "starring",
             Fact.valid_until.is_(None),
             Fact.epistemic_status.in_(("stated", "extracted")),
+            Fact.source_id.in_(chosen_ids),
         )
     ).all()
-    best: tuple[int, Fact, Entity, Source] | None = None
+    asked = [
+        word
+        for word in terms
+        if word not in {"movie", "movies", "film", "films", "watch", "watched", "watching", "starring"}
+    ]
+    best_credit: tuple[int, Fact, Entity, Source] | None = None
     for credit in credits:
         work = db.get(Entity, credit.subject_entity_id)
         source = db.get(Source, credit.source_id)
-        if work is None or work.entity_type != "movie" or work.merged_into_id is not None:
-            continue
-        if source is None or source.deleted_at is not None:
+        if work is None or source is None or work.entity_type != "movie":
             continue
         cast_words = re.findall(r"[a-z']+", credit.object_value.lower())
-        hits = sum(1 for word in asked if any(_cast_word_fits(word, cast) for cast in cast_words))
-        if hits == 0:
+        score = sum(1 for word in asked if any(_cast_word_fits(word, cast) for cast in cast_words))
+        if score == 0:
             continue
-        if best is None or hits > best[0]:
-            best = (hits, credit, work, source)
-    if best is None:
-        return AskResponse(
-            answer="There's no movie recorded with that cast.",
-            status="not_found",
-            citations=[],
-        )
-    _hits, credit, work, source = best
-    answer = f"Yes. You were watching {work.canonical_name}, starring {credit.object_value}"
-    if re.search(r"\b(?:when|time)\b", q) and source.recorded_at is not None:
-        local = _ensure_utc(source.recorded_at).astimezone()
-        day = f"{local.strftime('%B')} {local.day}, {local.year}"
-        clock = local.strftime("%I:%M %p").lstrip("0")
-        answer += f", on {day} at {clock}"
+        if best_credit is None or score > best_credit[0]:
+            best_credit = (score, credit, work, source)
+    if best_credit is None:
+        return AskResponse(answer="There's no movie recorded with that cast.", status="not_found", citations=[])
+    _score, credit, work, source = best_credit
+    clock = f", on {_recorded_clock(source)}" if re.search(r"\b(?:when|time)\b", q) and source.recorded_at else ""
+    fallback = f"Yes. You were watching {work.canonical_name}, starring {credit.object_value}{clock}."
+    body = (source.raw_text or source.transcript_text or "").strip()
+    pack = [
+        f"[{source.id}] {work.canonical_name} starring {credit.object_value}.",
+        f"Recorded {_recorded_clock(source)}." if source.recorded_at else "",
+        body,
+    ]
+    pack = [line for line in pack if line]
+    phrased = _phrase_from_links(question, pack, [work.canonical_name, credit.object_value])
     return AskResponse(
-        answer=answer + ".",
+        answer=phrased or fallback,
         status="answered",
         citations=[_citation_for(source)],
-    )
-
-
-def _movies_reply(db: Session, user_id: str, question: str) -> AskResponse | None:
-    """Count movie nodes. A film was stored as a movie when the note was filed."""
-    q = question.lower()
-    if re.search(r"\b(?:he|she|they|his|her|their|him)\b", q):
-        return None
-    if not re.search(r"\b(?:movies?|films?)\b", q):
-        return None
-    if not re.search(r"\bhow many\b|\b(?:what|which)\s+(?:movies?|films?)\b|\b(?:list|name)\s+(?:the\s+)?(?:movies?|films?)\b", q):
-        return None
-    if re.search(r"\b(?:starring|starred|cast|actor|actress)\b", q):
-        return None
-    works = db.scalars(
-        select(Entity).where(
-            Entity.user_id == user_id,
-            Entity.entity_type == "movie",
-            Entity.merged_into_id.is_(None),
-        )
-    ).all()
-    watched: list[tuple[datetime, str, Source]] = []
-    seen: set[str] = set()
-    for work in works:
-        fact = db.scalar(
-            select(Fact).where(
-                Fact.user_id == user_id,
-                Fact.object_entity_id == work.id,
-                Fact.valid_until.is_(None),
-                Fact.epistemic_status.in_(("stated", "extracted")),
-                Fact.predicate.in_(("watching", "watched", "rewatching", "rewatched")),
-            )
-        )
-        if fact is None or work.canonical_name.lower() in seen:
-            continue
-        source = db.get(Source, fact.source_id)
-        if source is None or source.deleted_at is not None:
-            continue
-        seen.add(work.canonical_name.lower())
-        watched.append((source.recorded_at, work.canonical_name, source))
-    if not watched:
-        return AskResponse(answer="There's no movie recorded.", status="not_found", citations=[])
-    watched.sort(key=lambda item: item[0] or datetime.min.replace(tzinfo=timezone.utc))
-    names = [title for _when, title, _source in watched]
-    citations = [_citation_for(source) for _when, _title, source in watched]
-    if len(names) == 1:
-        listed = names[0]
-    elif len(names) == 2:
-        listed = f"{names[0]} and {names[1]}"
-    else:
-        listed = ", ".join(names[:-1]) + f", and {names[-1]}"
-    word = "movie" if len(names) == 1 else "movies"
-    return AskResponse(
-        answer=f"You watched {len(names)} {word}: {listed}.",
-        status="answered",
-        citations=citations,
     )
 
 
@@ -2453,13 +2514,9 @@ def answer_question(
             history=history,
         )
 
-    about_a_movie = _movie_about_reply(db, user_id, question)
-    if about_a_movie is not None:
-        return about_a_movie
-
-    movies = _movies_reply(db, user_id, question)
-    if movies is not None:
-        return movies
+    linked = _answer_from_keyword_links(db, user_id, question)
+    if linked is not None:
+        return linked
 
     focused = _focus_reply(db, user_id, question, history)
     if focused is not None:

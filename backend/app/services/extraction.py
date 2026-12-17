@@ -1192,6 +1192,9 @@ def extract_source_knowledge(
 
     absorb_record(db, source.user_id, text, source.id)
     repair_person_profiles(db, source.user_id)
+    from app.services.graph_index import refresh_graph_links
+
+    refresh_graph_links(db, source.user_id)
 
     source.processing_status = "extracted"
     source.processing_error = None

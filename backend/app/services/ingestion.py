@@ -12,6 +12,7 @@ from app.models import (
     Entity,
     Event,
     Fact,
+    GraphLink,
     IdentityCandidate,
     Interpretation,
     MemoryLink,
@@ -330,7 +331,7 @@ def reset_source_knowledge_graph(db: Session, user_id: str, source_id: str) -> N
         ).all():
             db.delete(mue)
 
-    for model_cls in (Fact, Relationship, Event, Reminder, IdentityCandidate, MemoryUnit):
+    for model_cls in (GraphLink, Fact, Relationship, Event, Reminder, IdentityCandidate, MemoryUnit):
         for row in db.scalars(
             select(model_cls).where(model_cls.user_id == user_id, model_cls.source_id == source_id)
         ).all():

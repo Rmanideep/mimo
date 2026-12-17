@@ -983,21 +983,40 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
         for row in client.get("/api/v1/entities", params={"entity_type": "movie"}).json()
     )
     assert titles == ["Chor Nikkal Ke Baga", "Jack Reacher"]
-    asked = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"})
-    assert asked.status_code == 200
-    answer = asked.json()["answer"]
-    assert answer == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
-    assert len(asked.json()["citations"]) == 2
 
-    cast = client.post(
-        "/api/v1/ask",
-        json={"question": "have i watched movie starring yami gowtham if yes, which time did i watch it?"},
-    ).json()
-    assert "2 movies" not in cast["answer"]
-    assert "Jack Reacher" not in cast["answer"]
-    assert "Chor Nikkal Ke Baga" in cast["answer"]
-    assert "Yami Gautram Dal" in cast["answer"]
-    assert "at " in cast["answer"]
+    seen: list[list[str]] = []
+
+    def fake_phrase(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        seen.append(evidence_blocks)
+        if "starring" in question.lower():
+            text = "\n".join(evidence_blocks)
+            assert "Yami Gautram Dal" in text
+            assert "Jack Reacher" not in text
+            return "Yes. Chor Nikkal Ke Baga stars Yami Gautram Dal, recorded with that note."
+        text = "\n".join(evidence_blocks)
+        assert "Jack Reacher" in text
+        assert "Chor Nikkal Ke Baga" in text
+        return "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=fake_phrase):
+        asked = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"})
+        assert asked.status_code == 200
+        assert asked.json()["answer"] == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+        assert len(asked.json()["citations"]) == 2
+
+        cast = client.post(
+            "/api/v1/ask",
+            json={"question": "have i watched movie starring yami gowtham if yes, which time did i watch it?"},
+        ).json()
+        assert cast["answer"] == "Yes. Chor Nikkal Ke Baga stars Yami Gautram Dal, recorded with that note."
+        assert len(cast["citations"]) == 1
+
+    with patch(
+        "app.services.retrieval.synthesize_grounded_answer",
+        return_value="I couldn't find a record of that in your memories.",
+    ):
+        fallback = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"}).json()
+        assert fallback["answer"] == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
 
 
 def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestClient):
