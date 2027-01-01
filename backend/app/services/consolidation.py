@@ -513,6 +513,9 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
         vec = embed_text(unit.content_text)
         if vec is not None:
             unit.embedding = vec
+            from app.database import vec_upsert_unit
+
+            vec_upsert_unit(db, unit.id, vec)
             stats["backfilled_embeddings"] += 1
 
     db.commit()

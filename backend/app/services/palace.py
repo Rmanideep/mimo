@@ -8,7 +8,13 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.database import fts_search_entity_ids, fts_search_source_ids, fts_search_unit_ids
+from app.database import (
+    fts_search_entity_ids,
+    fts_search_source_ids,
+    fts_search_unit_ids,
+    keyword_search_unit_ids,
+    vec_search_unit_ids,
+)
 from app.models import Entity, Fact, MemoryLink, MemoryUnit, MemoryUnitEntity, Relationship, Source
 from app.services.lifecycle import visible_source_ids
 from app.services.llm import cosine_similarity
@@ -44,6 +50,7 @@ def locate_and_walk(
     terms: list[str],
     *,
     include_historical: bool = False,
+    include_cold: bool = True,
     hops: int = 3,
     limit: int = 12,
 ) -> PalaceResult:
@@ -54,10 +61,44 @@ def locate_and_walk(
     entity_ids = fts_search_entity_ids(db, user_id, terms, limit=20)
 
     q_embed = _embed(question)
-    units = db.scalars(select(MemoryUnit).where(MemoryUnit.user_id == user_id)).all()
+    if not unit_ids and terms:
+        unit_ids = keyword_search_unit_ids(db, user_id, terms, limit=40)
+    vector_ids = vec_search_unit_ids(db, user_id, q_embed, limit=24)
+    recent_ids = list(
+        db.scalars(
+            select(MemoryUnit.id)
+            .where(MemoryUnit.user_id == user_id)
+            .order_by(MemoryUnit.created_at.desc())
+            .limit(80)
+        ).all()
+    )
+    candidate_ids = set(unit_ids) | set(vector_ids) | set(recent_ids)
+    units = (
+        db.scalars(
+            select(MemoryUnit).where(
+                MemoryUnit.user_id == user_id,
+                MemoryUnit.id.in_(candidate_ids),
+            )
+        ).all()
+        if candidate_ids
+        else []
+    )
     scored_units: list[tuple[float, MemoryUnit]] = []
+    cold_source_ids: set[str] = set()
+    if not include_cold:
+        cold_source_ids.update(
+            db.scalars(
+                select(MemoryUnit.source_id).where(
+                    MemoryUnit.user_id == user_id,
+                    MemoryUnit.memory_tier == "cold_archive",
+                )
+            ).all()
+        )
     for unit in units:
         if unit.source_id not in visible:
+            continue
+        if not include_cold and unit.memory_tier == "cold_archive":
+            cold_source_ids.add(unit.source_id)
             continue
         vec = cosine_similarity(q_embed, unit.embedding) if (q_embed and unit.embedding) else 0.0
         lexical = 0.15 if unit.id in unit_ids else 0.0
@@ -73,6 +114,28 @@ def locate_and_walk(
             seed_entities.add(eid)
         source_ids.append(unit.source_id)
 
+    # A person or place opens every memory attached to it, including last year's note.
+    if seed_entities:
+        linked_units = db.scalars(
+            select(MemoryUnit).where(
+                MemoryUnit.user_id == user_id,
+                MemoryUnit.id.in_(
+                    select(MemoryUnitEntity.memory_unit_id).where(
+                        MemoryUnitEntity.entity_id.in_(seed_entities)
+                    )
+                ),
+            )
+        ).all()
+        for unit in linked_units:
+            if unit.source_id not in visible:
+                continue
+            if not include_cold and unit.memory_tier == "cold_archive":
+                continue
+            source_ids.append(unit.source_id)
+            if all(existing.id != unit.id for _score, existing in scored_units):
+                scored_units.append((0.45, unit))
+        scored_units.sort(key=lambda item: item[0], reverse=True)
+
     walked_entities, walked_facts, walked_rels = _walk(
         db, user_id, list(seed_entities), hops=hops, include_historical=include_historical, visible=visible
     )
@@ -83,6 +146,8 @@ def locate_and_walk(
 
     def add_source(sid: str, excerpt: str, score: float, kind: str, reason: str | None = None) -> None:
         if sid not in visible:
+            return
+        if not include_cold and sid in cold_source_ids:
             return
         if sid not in seen_sources:
             seen_sources.append(sid)
@@ -101,6 +166,8 @@ def locate_and_walk(
             blocks.append(line)
 
     for sid in source_ids:
+        if not include_cold and sid in cold_source_ids:
+            continue
         src = db.get(Source, sid)
         if src is None:
             continue
@@ -135,7 +202,7 @@ def locate_and_walk(
 
     for unit_id in unit_ids:
         unit = db.get(MemoryUnit, unit_id)
-        if unit:
+        if unit and (include_cold or unit.memory_tier != "cold_archive"):
             add_source(unit.source_id, unit.content_text[:280], 0.65, "Memory")
 
     return PalaceResult(

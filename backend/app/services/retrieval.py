@@ -27,10 +27,11 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import fts_search_unit_ids
+from app.database import fts_search_unit_ids, keyword_search_unit_ids, vec_search_unit_ids
 from app.services.profile_canon import fully_supported, self_portrait_lines
 from app.models import (
     Entity,
+    Event,
     Fact,
     GraphLink,
     Interpretation,
@@ -472,16 +473,21 @@ def _on_topic_blocks(
     *,
     year_walk: bool,
     target_date: date | None = None,
+    semantic_source_ids: set[str] | None = None,
 ) -> list[str]:
     """Keep evidence that can actually answer this question."""
     names = [entity.canonical_name.strip() for entity in matched_entities if len(entity.canonical_name.strip()) >= 3]
     day_stamp = target_date.isoformat() if target_date is not None else ""
+    semantic_ids = semantic_source_ids or set()
     kept: list[str] = []
     for block in blocks:
         if block.startswith(("[corridor:", "[directory:", "[profile:")):
             kept.append(block)
             continue
         if year_walk or (day_stamp and day_stamp in block):
+            kept.append(block)
+            continue
+        if semantic_ids and any(source_id in block for source_id in semantic_ids):
             kept.append(block)
             continue
         if terms and _text_term_hits(block, terms) > 0:
@@ -589,6 +595,24 @@ def _portrait(db: Session, user_id: str) -> list[tuple[str, str]]:
             )
         )
     return self_portrait_lines(dated, fact_rows)
+
+
+def _standing_profile_block(db: Session, user_id: str) -> str | None:
+    """Compact always-on context: stable self facts plus recent activity."""
+    user_obj = db.get(User, user_id)
+    bits: list[str] = []
+    if user_obj:
+        if user_obj.display_name:
+            bits.append(f"name is {user_obj.display_name}")
+        if user_obj.gender:
+            bits.append(f"gender is {user_obj.gender}")
+        if user_obj.date_of_birth:
+            bits.append(f"date of birth is {user_obj.date_of_birth}")
+    for label, line in _portrait(db, user_id):
+        bits.append(f"{label}: {line}")
+    if not bits:
+        return None
+    return "[profile:standing] Standing context: " + "; ".join(bits)
 
 
 def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
@@ -1740,9 +1764,107 @@ def _palace_route(
     return steps
 
 
-def _fact_matches_temporal_intent(fact: Fact, intent: TemporalIntent) -> bool:
-    """Apply Zep-style bi-temporal validity filtering."""
+_PRESENT_STATE_RE = re.compile(
+    r"\b(where do i|where am i|where do i live|what is my|what's my|whats my|"
+    r"who is my|what do i do|what am i doing|what is my job|where do i work)\b"
+)
+_UPCOMING_PLAN_RE = re.compile(
+    r"\b(coming up|upcoming|plan(?:s|ned)?|going to|will i|next week|tomorrow)\b"
+)
+_RECENT_UNIT_LIMIT = 250
+_VECTOR_UNIT_LIMIT = 40
+
+
+def _wants_current_facts(question: str, intent: TemporalIntent) -> bool:
+    """Everyday present-tense questions should use the live fact, not a closed one."""
     if intent.mode == "current":
+        return True
+    if intent.mode in {"year_scoped", "evolution"}:
+        return False
+    q_lower = question.lower()
+    if any(marker in q_lower for marker in _HISTORICAL_MARKERS):
+        return False
+    return bool(_PRESENT_STATE_RE.search(q_lower))
+
+
+def _vector_candidate_ids(
+    db: Session, user_id: str, query_embedding: list[float] | None, limit: int = _VECTOR_UNIT_LIMIT
+) -> list[str]:
+    """Nearest units from the vector index, with a bounded cosine fallback."""
+    indexed = vec_search_unit_ids(db, user_id, query_embedding, limit=limit)
+    if indexed:
+        return indexed
+    if not query_embedding:
+        return []
+    scored: list[tuple[float, str]] = []
+    rows = db.execute(
+        select(MemoryUnit.id, MemoryUnit.embedding).where(
+            MemoryUnit.user_id == user_id,
+            MemoryUnit.embedding.is_not(None),
+        )
+    ).all()
+    for unit_id, embedding in rows:
+        score = cosine_similarity(query_embedding, embedding) if embedding else 0.0
+        if score >= 0.35:
+            scored.append((score, unit_id))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [unit_id for _score, unit_id in scored[:limit]]
+
+
+def _load_candidate_units(
+    db: Session,
+    user_id: str,
+    terms: list[str],
+    seed_entity_ids: list[str],
+    query_embedding: list[float] | None,
+) -> tuple[list[MemoryUnit], list[str], dict[str, float]]:
+    """Load a bounded candidate set: FTS, keywords, entities, vectors, and recent units."""
+    fts_ranked_ids = fts_search_unit_ids(db, user_id, terms, limit=60)
+    if not fts_ranked_ids and terms:
+        fts_ranked_ids = keyword_search_unit_ids(db, user_id, terms, limit=60)
+    fts_rank_map = {
+        uid: (len(fts_ranked_ids) - idx) / max(len(fts_ranked_ids), 1)
+        for idx, uid in enumerate(fts_ranked_ids)
+    }
+    linked_unit_ids = (
+        list(
+            db.scalars(
+                select(MemoryUnitEntity.memory_unit_id).where(
+                    MemoryUnitEntity.entity_id.in_(seed_entity_ids)
+                )
+            ).all()
+        )
+        if seed_entity_ids
+        else []
+    )
+    vector_ids = _vector_candidate_ids(db, user_id, query_embedding)
+    recent_ids = list(
+        db.scalars(
+            select(MemoryUnit.id)
+            .where(MemoryUnit.user_id == user_id)
+            .order_by(MemoryUnit.created_at.desc())
+            .limit(_RECENT_UNIT_LIMIT)
+        ).all()
+    )
+    candidate_ids = set(fts_ranked_ids) | set(linked_unit_ids) | set(vector_ids) | set(recent_ids)
+    if not candidate_ids:
+        return [], fts_ranked_ids, fts_rank_map
+    units = list(
+        db.scalars(
+            select(MemoryUnit).where(
+                MemoryUnit.user_id == user_id,
+                MemoryUnit.id.in_(candidate_ids),
+            )
+        ).all()
+    )
+    return units, fts_ranked_ids, fts_rank_map
+
+
+def _fact_matches_temporal_intent(
+    fact: Fact, intent: TemporalIntent, *, prefer_current: bool = False
+) -> bool:
+    """Apply Zep-style bi-temporal validity filtering."""
+    if intent.mode == "current" or prefer_current:
         return fact.valid_until is None
     if intent.mode == "year_scoped" and intent.target_year is not None:
         year_start = datetime(intent.target_year, 1, 1, tzinfo=timezone.utc)
@@ -2644,6 +2766,7 @@ def _records_from_graph(
     matched_entities: list[Entity],
     locked_source_ids: set[str],
     temporal_intent: TemporalIntent | None = None,
+    prefer_current: bool = False,
 ) -> list[str] | None:
     """Match question words to facts, then open the capture each fact came from.
 
@@ -2731,7 +2854,15 @@ def _records_from_graph(
 
     fact_rows = db.scalars(select(Fact).where(Fact.id.in_(chosen_ids))).all() if chosen_ids else []
     if temporal_intent is not None:
-        fact_rows = [fact for fact in fact_rows if _fact_matches_temporal_intent(fact, temporal_intent)]
+        fact_rows = [
+            fact
+            for fact in fact_rows
+            if _fact_matches_temporal_intent(
+                fact,
+                temporal_intent,
+                prefer_current=prefer_current or temporal_intent.mode == "current",
+            )
+        ]
         chosen_ids = [fact_id for fact_id in chosen_ids if fact_id in {fact.id for fact in fact_rows}]
     fact_by_id = {fact.id: fact for fact in fact_rows}
     entity_ids = {fact.subject_entity_id for fact in fact_rows}
@@ -3187,39 +3318,13 @@ def answer_question(
         if temporal_intent.mode == "evolution" and self_entity.id not in seed_entity_ids:
             seed_entity_ids.append(self_entity.id)
 
-    # Bound candidate MemoryUnits via FTS5 BM25 + matched entity links + recent 250 units
+    # Bound candidate MemoryUnits via FTS, keywords, entity links, vectors, and recent units
     # so retrieval stays fast even at 50,000+ memories over decades.
-    fts_ranked_ids = fts_search_unit_ids(db, user_id, terms, limit=60)
-    fts_rank_map = {uid: (len(fts_ranked_ids) - idx) / max(len(fts_ranked_ids), 1) for idx, uid in enumerate(fts_ranked_ids)}
-
-    linked_unit_ids = (
-        list(
-            db.scalars(
-                select(MemoryUnitEntity.memory_unit_id).where(
-                    MemoryUnitEntity.entity_id.in_(seed_entity_ids)
-                )
-            ).all()
-        )
-        if seed_entity_ids
-        else []
-    )
-    candidate_ids = set(fts_ranked_ids) | set(linked_unit_ids)
-
-    recent_units = db.scalars(
-        select(MemoryUnit)
-        .where(MemoryUnit.user_id == user_id)
-        .order_by(MemoryUnit.created_at.desc())
-    ).all()
-    units_by_id = {u.id: u for u in recent_units}
-    missing_ids = [uid for uid in candidate_ids if uid not in units_by_id]
-    if missing_ids:
-        extra_units = db.scalars(
-            select(MemoryUnit).where(MemoryUnit.user_id == user_id, MemoryUnit.id.in_(missing_ids))
-        ).all()
-        for u in extra_units:
-            units_by_id[u.id] = u
-    all_units = list(units_by_id.values())
     q_embed = embed_text(question)
+    prefer_current = _wants_current_facts(question, temporal_intent)
+    all_units, fts_ranked_ids, fts_rank_map = _load_candidate_units(
+        db, user_id, terms, seed_entity_ids, q_embed
+    )
 
     unit_kw_scores: dict[str, float] = {}
     unit_vec_scores: dict[str, float] = {}
@@ -3393,7 +3498,7 @@ def answer_question(
         )
 
         for f in facts:
-            if not _fact_matches_temporal_intent(f, temporal_intent):
+            if not _fact_matches_temporal_intent(f, temporal_intent, prefer_current=prefer_current):
                 continue
             # Prevent dumping unrelated SELF facts on weak predicate-only overlap (e.g. "favorite spacecraft" vs "favorite_coffee"),
             # while always matching if a query term hits the fact's object_value (e.g. "maggi" in "cheese maggie")
@@ -3440,10 +3545,48 @@ def answer_question(
             if subj_name is None:
                 continue
             validity = f"from {f.valid_from.date()}" + (f" until {f.valid_until.date()}" if f.valid_until else " (current)")
+            fact_label = "Past Fact" if f.valid_until else "Fact"
             evidence_blocks.append(
-                f"[{src.id}] ({f.epistemic_status}, {validity}) Fact: {subj_name} {f.predicate} = {f.object_value}"
+                f"[{src.id}] ({f.epistemic_status}, {validity}) {fact_label}: {subj_name} {f.predicate} = {f.object_value}"
             )
             add_source_citation(src, src.raw_text or src.transcript_text or "", f.epistemic_status)
+
+    now_utc = datetime.now(timezone.utc)
+    events = db.scalars(
+        select(Event).where(Event.user_id == user_id).order_by(Event.occurred_start.asc())
+    ).all()
+    wants_upcoming = bool(_UPCOMING_PLAN_RE.search(question.lower()))
+    matched_ids = {entity.id for entity in matched_entities}
+    for event in events:
+        src = db.get(Source, event.source_id)
+        if not src or src.deleted_at is not None:
+            continue
+        loc_match = bool(event.location_entity_id and event.location_entity_id in matched_ids)
+        term_match = bool(terms) and (
+            _text_term_hits(f"{event.title} {event.event_type}", terms) > 0
+            or _text_term_hits(src.raw_text or src.transcript_text or "", terms) > 0
+        )
+        if not loc_match and not term_match:
+            continue
+        when = event.occurred_end or event.occurred_start
+        expired_plan = (
+            event.status == "planned"
+            and when is not None
+            and _ensure_utc(when) < now_utc
+        )
+        if wants_upcoming and expired_plan:
+            continue
+        if event.status == "planned" and expired_plan:
+            label = "Past plan"
+        elif event.status == "planned":
+            label = "Plan"
+        else:
+            label = "Event"
+        stamp = _ensure_utc(when).date().isoformat() if when is not None else "undated"
+        evidence_blocks.append(
+            f"[{src.id}] ({event.status}, {stamp}) {label}: {event.title}"
+        )
+        add_source_citation(src, src.raw_text or src.transcript_text or event.title, "stated")
 
     # A people question selects person nodes. The model writes the reply from that pack.
     # "name" and "met" are not a search for whichever note happens to contain those words.
@@ -3637,10 +3780,12 @@ def answer_question(
         add_source_citation(src, memory_text or source_body, "stated")
 
     chosen_unit_ids = [unit.id for _score, unit in candidate_units[:6]]
+    neighbor_limit = 8 if matched_entities else 3
     for block, src, excerpt in _linked_neighbor_blocks(
         db,
         user_id,
         chosen_unit_ids,
+        limit=neighbor_limit,
         skip_state_updates=temporal_intent.mode == "current",
     ):
         evidence_blocks.append(block)
@@ -3678,7 +3823,13 @@ def answer_question(
             )
             add_source_citation(src, body, "stated")
 
-        for unit in all_units:
+        day_units = db.scalars(
+            select(MemoryUnit).where(
+                MemoryUnit.user_id == user_id,
+                MemoryUnit.event_time_start.is_not(None),
+            )
+        ).all()
+        for unit in day_units:
             if unit.event_time_start is None or unit.source_id in seen_day_src_ids:
                 continue
             if _ensure_utc(unit.event_time_start).astimezone().date() == target_date:
@@ -3752,8 +3903,18 @@ def answer_question(
     )
 
     year_walk = _is_life_year_walk(question, temporal_intent)
+    semantic_source_ids = {
+        unit.source_id
+        for unit in all_units
+        if unit_vec_scores.get(unit.id, 0.0) >= 0.55
+    }
     on_topic = _on_topic_blocks(
-        evidence_blocks, terms, matched_entities, year_walk=year_walk, target_date=target_date
+        evidence_blocks,
+        terms,
+        matched_entities,
+        year_walk=year_walk,
+        target_date=target_date,
+        semantic_source_ids=semantic_source_ids,
     )
     asked_people = [
         entity for entity in matched_entities if entity.entity_type == "person" and not entity.is_self
@@ -3769,6 +3930,7 @@ def answer_question(
         matched_entities,
         {source.id for source in cited_sources} if _lock_to_cited(question, cited_sources) else set(),
         temporal_intent,
+        prefer_current=prefer_current,
     )
     from app.services.palace import locate_and_walk, merge_evidence
 
@@ -3791,6 +3953,7 @@ def answer_question(
             question,
             terms,
             include_historical=temporal_intent.mode != "current",
+            include_cold=temporal_intent.mode in {"year_scoped", "evolution"} or bool(matched_entities),
             hops=3,
         )
         palace_blocks = [
@@ -3816,7 +3979,7 @@ def answer_question(
         evidence_blocks = [
             block
             for block in evidence_blocks
-            if "Past fact:" not in block
+            if "Past Fact:" not in block and "Past plan:" not in block
         ]
 
     if not roster_question and not place_question and linked is None and subject_words and (has_pronoun or asks_name or is_followup):
@@ -3867,6 +4030,10 @@ def answer_question(
                 citations=[],
             )
         return AskResponse(answer=_CLARIFY, status="not_found", citations=[])
+
+    profile_block = _standing_profile_block(db, user_id)
+    if profile_block:
+        evidence_blocks = [profile_block] + evidence_blocks
 
     evidence_text = "\n".join(evidence_blocks)
     birthday = _birthday_reply(question, evidence_blocks, _alias_groups(db, user_id))
