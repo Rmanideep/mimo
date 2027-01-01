@@ -10,7 +10,8 @@ import {
   listLocalMemories,
   saveAuthSession,
 } from "./src/db/localQueue";
-import { fetchEntities, fetchMemoryById } from "./src/services/api";
+import { fetchEmotionTally, fetchMemoryById } from "./src/services/api";
+import { syncWithServer } from "./src/services/sync";
 import { AskMimoScreen, ChatMessage } from "./src/screens/AskMimoScreen";
 import { CaptureScreen } from "./src/screens/CaptureScreen";
 import { GlobeScreen } from "./src/screens/GlobeScreen";
@@ -22,13 +23,9 @@ import { TimelineScreen } from "./src/screens/TimelineScreen";
 import { LiquidGlassBackdrop } from "./src/components/LiquidGlassBackdrop";
 import { TabIcon, TabKey } from "./src/components/TabIcon";
 import { theme } from "./src/theme";
-import { LocalMemoryItem } from "./src/types";
+import { EmotionTally, LocalMemoryItem } from "./src/types";
 import { feel, loadSoundsPreference } from "./src/utils/feel";
-import {
-  inferExperienceEmotion,
-  memoryEmotionText,
-  PlutchikEmotion,
-} from "./src/utils/plutchik";
+import { PlutchikEmotion, tallyEmotionTags } from "./src/utils/plutchik";
 
 type Tab = TabKey;
 
@@ -84,49 +81,59 @@ export default function App() {
   const [selectedMemory, setSelectedMemory] = useState<LocalMemoryItem | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
-  const [activityLevel, setActivityLevel] = useState(0);
   const [experienceCounts, setExperienceCounts] = useState<Partial<Record<PlutchikEmotion, number>>>({});
-  const [memorySignatures, setMemorySignatures] = useState<string[]>([]);
+  const [emotionTally, setEmotionTally] = useState<EmotionTally | null>(null);
 
   useEffect(() => {
-    Promise.all([
-      getServerUrl().then((serverUrl) => fetchEntities(serverUrl)),
-      listLocalMemories().catch(() => [] as LocalMemoryItem[]),
-    ])
-      .then(([entities, memories]) => {
-        const graph = entities.filter((entity) => !entity.is_self);
-        setActivityLevel(Math.max(graph.length, memories.length));
-        const memoryTexts = memories
-          .slice(0, 12)
-          .map((item) => memoryEmotionText(item))
-          .filter(Boolean);
-        const entityTexts = graph
-          .slice(0, 12)
-          .map((entity) => `${entity.entity_type}:${entity.canonical_name} ${entity.description || ""}`);
-        setMemorySignatures(memoryTexts.length > 0 ? memoryTexts : entityTexts);
+    let cancelled = false;
 
-        const counts: Partial<Record<PlutchikEmotion, number>> = {};
-        if (memories.length > 0) {
-          for (const item of memories) {
-            const emotion = inferExperienceEmotion(memoryEmotionText(item));
-            counts[emotion] = (counts[emotion] ?? 0) + 1;
-          }
-        } else {
-          for (const entity of graph) {
-            const emotion = inferExperienceEmotion(
-              `${entity.canonical_name} ${entity.description || ""}`,
-              entity.entity_type
-            );
-            counts[emotion] = (counts[emotion] ?? 0) + 1;
-          }
-        }
-        setExperienceCounts(counts);
-      })
-      .catch(() => {
-        setActivityLevel(0);
-        setMemorySignatures([]);
-        setExperienceCounts({});
+    const applyCounts = (counts: Partial<Record<PlutchikEmotion, number>>) => {
+      const next: Partial<Record<PlutchikEmotion, number>> = {};
+      for (const [emotion, value] of Object.entries(counts)) {
+        if ((value ?? 0) > 0) next[emotion as PlutchikEmotion] = value;
+      }
+      setExperienceCounts(next);
+    };
+
+    (async () => {
+      const local = await listLocalMemories().catch(() => [] as LocalMemoryItem[]);
+      if (cancelled) return;
+      const localCounts = tallyEmotionTags(local);
+      applyCounts(localCounts);
+      const localTotal = Object.values(localCounts).reduce((sum, value) => sum + (value ?? 0), 0);
+      setEmotionTally({
+        counts: localCounts,
+        total: localTotal,
+        distinct: Object.keys(localCounts).length,
+        tagged_memories: local.filter((item) => (item.emotionTags ?? []).length > 0).length,
+        pending_memories: 0,
       });
+
+      try {
+        await syncWithServer();
+        const serverUrl = await getServerUrl();
+        const synced = await listLocalMemories().catch(() => local);
+        if (cancelled) return;
+        applyCounts(tallyEmotionTags(synced));
+
+        let tally = await fetchEmotionTally(serverUrl);
+        for (let attempt = 0; attempt < 6 && tally.pending_memories > 0; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          if (cancelled) return;
+          tally = await fetchEmotionTally(serverUrl);
+        }
+        if (cancelled) return;
+        setEmotionTally(tally);
+        applyCounts(tally.counts);
+        await syncWithServer();
+      } catch {
+        // Keep the local tally if the server cannot be reached.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [refreshKey, session?.userId]);
 
   const screenFade = useRef(new Animated.Value(1)).current;
@@ -270,6 +277,7 @@ export default function App() {
         ) : (
           <ProfileScreen
             session={session}
+            emotionTally={emotionTally}
             onSessionUpdated={(next) => setSession(next)}
             onSynced={bumpRefresh}
             onSignOut={handleSignOut}
@@ -303,9 +311,7 @@ export default function App() {
         <View style={styles.phoneFrame}>
           <LiquidGlassBackdrop
             userSeed={session?.userId || session?.identifier || "mimo"}
-            activityLevel={activityLevel}
             experienceCounts={experienceCounts}
-            memorySignatures={memorySignatures}
           />
           <View style={styles.phoneNotch} />
           <View style={styles.phoneScreen}>{mainContent}</View>
@@ -319,9 +325,7 @@ export default function App() {
       <SafeAreaView style={styles.root} edges={["top", "bottom"]}>
         <LiquidGlassBackdrop
           userSeed={session?.userId || session?.identifier || "mimo"}
-          activityLevel={activityLevel}
           experienceCounts={experienceCounts}
-          memorySignatures={memorySignatures}
         />
         {mainContent}
       </SafeAreaView>

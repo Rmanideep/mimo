@@ -29,6 +29,7 @@ from app.models import (
 from app.services.learning import find_person, fold_aliases, fold_person_into, note_user_edit
 from app.services.profile_canon import family_lines, fully_supported, self_portrait_lines
 from app.schemas import (
+    EmotionTallyResponse,
     DisambiguationRead,
     DisambiguationResolveRequest,
     EntityDetailRead,
@@ -722,6 +723,25 @@ def get_related_memories(
             )
 
     return list(related_by_source.values())
+
+
+@router.get("/emotions/tally", response_model=EmotionTallyResponse)
+def get_emotion_tally(
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> EmotionTallyResponse:
+    """Return the archive tally of Plutchik emotions, tagging any memory that still has none."""
+    from app.services.emotions import backfill_emotion_tags, tally_emotion_tags
+
+    backfill_emotion_tags(db, user_id)
+    sources = db.scalars(
+        select(Source).where(
+            Source.user_id == user_id,
+            Source.deleted_at.is_(None),
+            Source.superseded_by_id.is_(None),
+        )
+    ).all()
+    return EmotionTallyResponse(**tally_emotion_tags(list(sources)))
 
 
 @router.get("/self-profile")

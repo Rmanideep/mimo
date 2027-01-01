@@ -177,3 +177,21 @@ export function memoryEmotionText(item: {
 }): string {
   return `${item.title || ""} ${item.rawText || ""} ${item.transcriptText || ""}`.trim();
 }
+
+export function isPlutchikEmotion(value: string): value is PlutchikEmotion {
+  return value in PLUTCHIK_WHEEL;
+}
+
+export function tallyEmotionTags(
+  memories: { emotionTags?: { emotion?: string }[] }[]
+): Partial<Record<PlutchikEmotion, number>> {
+  const counts: Partial<Record<PlutchikEmotion, number>> = {};
+  for (const memory of memories) {
+    for (const tag of memory.emotionTags ?? []) {
+      const emotion = String(tag?.emotion || "");
+      if (!isPlutchikEmotion(emotion)) continue;
+      counts[emotion] = (counts[emotion] ?? 0) + 1;
+    }
+  }
+  return counts;
+}

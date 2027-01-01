@@ -16,11 +16,13 @@ import {
 import { syncWithServer } from "../services/sync";
 import { Rise } from "../components/Rise";
 import { theme } from "../theme";
-import { ReminderItem } from "../types";
+import { EmotionTally, ReminderItem } from "../types";
 import { feel, loadSoundsPreference, setSoundsEnabled, soundsAreOn } from "../utils/feel";
+import { PLUTCHIK_WHEEL, PlutchikEmotion } from "../utils/plutchik";
 
 interface Props {
   session: AuthSession;
+  emotionTally?: EmotionTally | null;
   onSessionUpdated: (next: AuthSession) => void;
   onSynced: () => void;
   onSignOut: () => void;
@@ -87,7 +89,7 @@ function ReminderLine({
   );
 }
 
-export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }: Props) {
+export function ProfileScreen({ session, emotionTally, onSessionUpdated, onSynced, onSignOut }: Props) {
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [showPrefs, setShowPrefs] = useState(false);
 
@@ -215,6 +217,16 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
   const initial = displayTitle.slice(0, 1).toUpperCase();
   const providerLabel =
     session.channel === "apple" ? "Apple ID" : session.channel === "gmail" ? "Google" : "Mobile";
+  const rankedEmotions = (Object.keys(PLUTCHIK_WHEEL) as PlutchikEmotion[])
+    .map((emotion) => ({
+      emotion,
+      count: emotionTally?.counts?.[emotion] ?? 0,
+      swatch: PLUTCHIK_WHEEL[emotion],
+    }))
+    .filter((row) => row.count > 0)
+    .sort((a, b) => b.count - a.count);
+  const tallyMax = rankedEmotions[0]?.count ?? 0;
+
   const liveAge = computeAge(editDob) ?? session.age ?? null;
   const subtitleParts = [
     providerLabel,
@@ -368,6 +380,36 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
 
       <View style={styles.card}>
         <Text style={styles.sectionKicker}>
+          Feelings{emotionTally?.total ? `  ${emotionTally.total}` : ""}
+        </Text>
+        {rankedEmotions.length === 0 ? (
+          <Text style={styles.quietText}>
+            Feelings appear here after a note is tagged. Nothing is added until then.
+          </Text>
+        ) : (
+          rankedEmotions.map((row) => (
+            <View key={row.emotion} style={styles.tallyRow}>
+              <View style={[styles.tallyDot, { backgroundColor: row.swatch.color }]} />
+              <Text style={[styles.tallyLabel, { color: row.swatch.ink }]}>{row.swatch.label}</Text>
+              <View style={styles.tallyTrack}>
+                <View
+                  style={[
+                    styles.tallyFill,
+                    {
+                      width: `${Math.max(12, Math.round((row.count / tallyMax) * 100))}%`,
+                      backgroundColor: row.swatch.color,
+                    },
+                  ]}
+                />
+              </View>
+              <Text style={styles.tallyCount}>{row.count}</Text>
+            </View>
+          ))
+        )}
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.sectionKicker}>
           Reminders{reminders.length > 0 ? `  ${reminders.length}` : ""}
         </Text>
         {reminders.length === 0 ? (
@@ -452,6 +494,28 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   exportBtnText: { color: theme.colors.textPrimary, fontSize: 13, fontWeight: "600" },
+  tallyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  tallyDot: { width: 8, height: 8, borderRadius: 4 },
+  tallyLabel: { width: 96, fontSize: 13, fontWeight: "700" },
+  tallyTrack: {
+    flex: 1,
+    height: 8,
+    borderRadius: 999,
+    backgroundColor: "rgba(22, 23, 21, 0.06)",
+    overflow: "hidden",
+  },
+  tallyFill: { height: 8, borderRadius: 999 },
+  tallyCount: {
+    width: 24,
+    textAlign: "right",
+    fontSize: 12,
+    fontWeight: "700",
+    color: theme.colors.textSecondary,
+  },
   reminderRow: {
     flexDirection: "row",
     alignItems: "center",

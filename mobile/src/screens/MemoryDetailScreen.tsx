@@ -16,6 +16,7 @@ import * as ImagePicker from "expo-image-picker";
 import { deleteLocalMemory, getServerUrl, saveLocalCapture } from "../db/localQueue";
 import {
   deleteRemoteMemory,
+  fetchMemoryById,
   fetchRelatedMemories,
   fetchSourceKnowledge,
   RelatedMemory,
@@ -45,6 +46,7 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
   const [knowledge, setKnowledge] = useState<SourceKnowledge | null>(null);
   const [related, setRelated] = useState<RelatedMemory[]>([]);
   const [photoUri, setPhotoUri] = useState<string | null>(memory.localPhotoUri ?? null);
+  const [emotionTags, setEmotionTags] = useState(memory.emotionTags);
 
   useEffect(() => {
     if (memory.localPhotoUri) {
@@ -64,6 +66,8 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
       const url = await getServerUrl();
       setKnowledge(await fetchSourceKnowledge(url, memory.serverId));
       setRelated(await fetchRelatedMemories(url, memory.serverId));
+      const remote = await fetchMemoryById(url, memory.serverId);
+      if (remote.emotion_tags) setEmotionTags(remote.emotion_tags);
     } catch {
       // Offline or not yet extracted
     }
@@ -212,7 +216,7 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
       <Text style={styles.metaText}>
         {new Date(memory.recordedAt).toLocaleString()} · {memory.sourceType.toUpperCase()}
       </Text>
-      <ExperienceTag memory={memory} />
+      <ExperienceTag memory={{ emotionTags }} />
 
       {photoUri ? (
         <View style={styles.photoCard}>

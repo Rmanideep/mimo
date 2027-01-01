@@ -2,7 +2,37 @@ export type SourceType = "voice" | "text";
 
 export type SyncStatus = "pending_upload" | "synced" | "failed";
 
-export type ProcessingStatus = "pending" | "transcribing" | "transcribed" | "failed";
+export type ProcessingStatus =
+  | "pending"
+  | "transcribing"
+  | "transcribed"
+  | "extracting"
+  | "extracted"
+  | "failed";
+
+export type PlutchikEmotion =
+  | "joy"
+  | "trust"
+  | "fear"
+  | "surprise"
+  | "sadness"
+  | "disgust"
+  | "anger"
+  | "anticipation";
+
+export interface EmotionTagItem {
+  emotion: PlutchikEmotion | string;
+  excerpt: string;
+  experience?: string;
+}
+
+export interface EmotionTally {
+  counts: Partial<Record<PlutchikEmotion, number>>;
+  total: number;
+  distinct: number;
+  tagged_memories: number;
+  pending_memories: number;
+}
 
 export interface LocalMemoryItem {
   clientId: string;
@@ -11,6 +41,7 @@ export interface LocalMemoryItem {
   title: string | null;
   rawText: string | null;
   transcriptText: string | null;
+  emotionTags?: EmotionTagItem[];
   localAudioUri: string | null;
   remoteAudioUrl: string | null;
   localPhotoUri?: string | null;
@@ -47,6 +78,7 @@ export interface RemoteMemory {
   captured_longitude?: number | null;
   processing_status: ProcessingStatus;
   processing_error: string | null;
+  emotion_tags?: EmotionTagItem[];
   created_at: string;
 }
 
