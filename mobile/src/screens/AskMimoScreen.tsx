@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator,
   Alert,
+  Animated,
   Platform,
   Pressable,
   ScrollView,
@@ -14,8 +14,10 @@ import { Audio } from "expo-av";
 
 import { getServerUrl } from "../db/localQueue";
 import { askMimoText, askMimoVoice } from "../services/api";
+import { Rise } from "../components/Rise";
 import { theme } from "../theme";
-import { AskResponse } from "../types";
+import { AskResponse, EvidenceCitation } from "../types";
+import { feel } from "../utils/feel";
 
 export interface ChatMessage {
   id: string;
@@ -31,35 +33,63 @@ interface Props {
   onOpenSourceId: (sourceId: string) => void;
 }
 
-interface SpeechRecEvent {
-  resultIndex: number;
-  results: ArrayLike<{
-    isFinal: boolean;
-    0: { transcript: string };
-  }>;
+function recentHistory(messages: ChatMessage[]) {
+  return messages.slice(-6).map((message) => ({
+    role: message.role,
+    text: message.text,
+    source_ids: (message.response?.citations ?? []).slice(0, 3).map((citation) => citation.source_id),
+  }));
 }
 
-interface SpeechRecLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: SpeechRecEvent) => void) | null;
-  onend: (() => void) | null;
-  onerror: (() => void) | null;
-  start: () => void;
-  stop: () => void;
+function wantsTheRecord(question?: string): boolean {
+  return /\b(when|what day|which day|what date|show me|the notes)\b/i.test(question || "");
+}
+
+function uniqueDays(citations: EvidenceCitation[]): EvidenceCitation[] {
+  const seen = new Set<string>();
+  return citations.filter((citation) => {
+    const day = new Date(citation.recorded_at).toDateString();
+    if (seen.has(day)) return false;
+    seen.add(day);
+    return true;
+  });
+}
+
+function Thinking() {
+  const a = useRef(new Animated.Value(0.35)).current;
+  const b = useRef(new Animated.Value(0.35)).current;
+  const c = useRef(new Animated.Value(0.35)).current;
+
+  useEffect(() => {
+    const loops = [a, b, c].map((dot, index) => {
+      const loop = Animated.loop(
+        Animated.sequence([
+          Animated.delay(index * 140),
+          Animated.timing(dot, { toValue: 1, duration: 280, useNativeDriver: true }),
+          Animated.timing(dot, { toValue: 0.35, duration: 280, useNativeDriver: true }),
+        ])
+      );
+      loop.start();
+      return loop;
+    });
+    return () => loops.forEach((loop) => loop.stop());
+  }, [a, b, c]);
+
+  return (
+    <View style={styles.thinkRow}>
+      {[a, b, c].map((dot, index) => (
+        <Animated.View key={index} style={[styles.thinkDot, { opacity: dot, transform: [{ scale: dot }] }]} />
+      ))}
+    </View>
+  );
 }
 
 export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
-  const [wakeActive, setWakeActive] = useState(false);
   const scrollRef = useRef<ScrollView | null>(null);
   const inputRef = useRef<TextInput | null>(null);
-  const wakeRecRef = useRef<SpeechRecLike | null>(null);
-  const wakeActiveRef = useRef(false);
-  wakeActiveRef.current = wakeActive;
 
   useEffect(() => {
     const timer = setTimeout(() => inputRef.current?.focus(), 120);
@@ -69,79 +99,6 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
   useEffect(() => {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages, loading]);
-
-  useEffect(() => {
-    return () => {
-      wakeActiveRef.current = false;
-      try {
-        wakeRecRef.current?.stop();
-      } catch {
-        // Ignore
-      }
-    };
-  }, []);
-
-  const toggleWakeListener = () => {
-    if (Platform.OS !== "web") {
-      Alert.alert("Hey Mimo", "Use the mic button to speak your question.");
-      return;
-    }
-    if (wakeActive) {
-      setWakeActive(false);
-      try {
-        wakeRecRef.current?.stop();
-      } catch {
-        // Ignore
-      }
-      wakeRecRef.current = null;
-      return;
-    }
-
-    const win = globalThis as unknown as {
-      SpeechRecognition?: new () => SpeechRecLike;
-      webkitSpeechRecognition?: new () => SpeechRecLike;
-    };
-    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      appendError(new Error("Wake-word listening is supported in Chrome/Edge. Use the mic button instead."));
-      return;
-    }
-
-    const startListening = () => {
-      try {
-        const rec = new SpeechRec();
-        rec.continuous = true;
-        rec.interimResults = false;
-        rec.lang = "en-US";
-        rec.onresult = (event: SpeechRecEvent) => {
-          for (let i = event.resultIndex; i < event.results.length; i += 1) {
-            if (!event.results[i].isFinal) continue;
-            const spoken = event.results[i][0].transcript.trim();
-            const match = spoken.match(/\b(?:hey\s+mimo|ok\s+mimo|mimo)\b[,:\s]*(.*)$/i);
-            if (match) {
-              const query = (match[1] || "hey mimo").trim();
-              void handleAskText(query);
-            }
-          }
-        };
-        rec.onerror = () => {};
-        rec.onend = () => {
-          if (wakeActiveRef.current) {
-            setTimeout(() => {
-              if (wakeActiveRef.current) startListening();
-            }, 300);
-          }
-        };
-        rec.start();
-        wakeRecRef.current = rec;
-      } catch {
-        setWakeActive(false);
-      }
-    };
-
-    setWakeActive(true);
-    startListening();
-  };
 
   const appendError = (err: unknown) => {
     const msg = err instanceof Error ? err.message : "Could not reach Mimo backend.";
@@ -157,6 +114,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
 
     if (!overrideQuestion) {
       setQuestion("");
+      feel("tap");
       requestAnimationFrame(() => inputRef.current?.focus());
     }
     if (!clarifyEntityId) {
@@ -169,10 +127,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
     setLoading(true);
     try {
       const serverUrl = await getServerUrl();
-      const recentHistory = messages
-        .slice(-6)
-        .map((m) => ({ role: m.role, text: m.text }));
-      const res = await askMimoText(serverUrl, trimmed, clarifyEntityId, recentHistory);
+      const res = await askMimoText(serverUrl, trimmed, clarifyEntityId, recentHistory(messages));
       setMessages((prev) => [
         ...prev,
         {
@@ -183,6 +138,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
           originalQuestion: trimmed,
         },
       ]);
+      feel("success");
     } catch (err) {
       appendError(err);
     } finally {
@@ -199,10 +155,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
         setRecording(null);
         if (!uri) return;
         const serverUrl = await getServerUrl();
-        const recentHistory = messages
-          .slice(-6)
-          .map((m) => ({ role: m.role, text: m.text }));
-        const res = await askMimoVoice(serverUrl, uri, recentHistory);
+        const res = await askMimoVoice(serverUrl, uri, recentHistory(messages));
         const spoken = res.transcribed_question || "Hey Mimo (voice)";
         setMessages((prev) => [
           ...prev,
@@ -215,6 +168,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
             originalQuestion: spoken,
           },
         ]);
+        feel("success");
       } catch (err) {
         appendError(err);
       } finally {
@@ -236,6 +190,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
         Audio.RecordingOptionsPresets.HIGH_QUALITY
       );
       setRecording(rec);
+      feel("open");
     } catch (err) {
       appendError(err);
     }
@@ -266,7 +221,14 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                 "Who do I know?",
                 "Where have I been?",
               ].map((prompt) => (
-                <Pressable key={prompt} style={styles.promptChip} onPress={() => handleAskText(prompt)}>
+                <Pressable
+                  key={prompt}
+                  style={styles.promptChip}
+                  onPress={() => {
+                    feel("tap");
+                    handleAskText(prompt);
+                  }}
+                >
                   <Text style={styles.promptText}>{prompt}</Text>
                 </Pressable>
               ))}
@@ -275,11 +237,14 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
         ) : (
           messages.map((m) =>
             m.role === "user" ? (
-              <View key={m.id} style={styles.userBubble}>
+              <Rise key={m.id} play={m.id === messages[messages.length - 1]?.id}>
+              <View style={styles.userBubble}>
                 <Text style={styles.userText}>{m.text}</Text>
               </View>
+              </Rise>
             ) : (
-              <View key={m.id} style={styles.mimoBubble}>
+              <Rise key={m.id} play={m.id === messages[messages.length - 1]?.id}>
+              <View style={styles.mimoBubble}>
                 <Text style={styles.mimoText}>{m.text}</Text>
 
                 {m.response && m.response.clarification_options.length > 0 ? (
@@ -299,9 +264,9 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                   </View>
                 ) : null}
 
-                {m.response && m.response.citations.length > 0 ? (
+                {m.response && m.response.citations.length > 0 && wantsTheRecord(m.originalQuestion) ? (
                   <View style={styles.chipRow}>
-                    {m.response.citations.slice(0, 3).map((cit) => (
+                    {uniqueDays(m.response.citations).slice(0, 3).map((cit) => (
                       <Pressable
                         key={cit.source_id}
                         style={styles.chip}
@@ -319,13 +284,14 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                   </View>
                 ) : null}
               </View>
+              </Rise>
             )
           )
         )}
 
         {loading ? (
           <View style={styles.mimoBubble}>
-            <ActivityIndicator size="small" color={theme.colors.accent} />
+            <Thinking />
           </View>
         ) : null}
       </ScrollView>
@@ -349,7 +315,7 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
           value={question}
           onChangeText={setQuestion}
           onSubmitEditing={() => handleAskText()}
-          blurOnSubmit={false}
+          submitBehavior="submit"
           autoFocus
           returnKeyType="send"
         />
@@ -399,7 +365,7 @@ const styles = StyleSheet.create({
   },
   headlineBold: { fontWeight: "700", color: theme.colors.textPrimary },
   chatScroll: { flex: 1 },
-  chatContent: { flexGrow: 1, paddingHorizontal: 18, paddingBottom: 16, gap: 10 },
+  chatContent: { flexGrow: 1, paddingHorizontal: 16, paddingTop: 8, paddingBottom: 16, gap: 12 },
   emptyBox: { flex: 1, justifyContent: "center", alignItems: "center", paddingHorizontal: 24, gap: 8 },
   emptyTitle: {
     fontSize: 16,
@@ -418,25 +384,29 @@ const styles = StyleSheet.create({
   promptText: { fontSize: 13, color: theme.colors.textPrimary, fontWeight: "600" },
   userBubble: {
     alignSelf: "flex-end",
-    maxWidth: "82%",
+    maxWidth: "78%",
     backgroundColor: theme.colors.textPrimary,
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderRadius: 18,
-    borderBottomRightRadius: 6,
+    borderBottomRightRadius: 5,
   },
-  userText: { color: "#FFFFFF", fontSize: 15, lineHeight: 20 },
+  userText: { color: "#FFFFFF", fontSize: 15, lineHeight: 21 },
   mimoBubble: {
     alignSelf: "flex-start",
-    maxWidth: "88%",
-    ...theme.glassCard,
-    paddingHorizontal: 15,
-    paddingVertical: 12,
-    borderRadius: 20,
-    borderBottomLeftRadius: 6,
+    maxWidth: "84%",
+    backgroundColor: theme.colors.surfaceSolid,
+    borderWidth: 1,
+    borderColor: "rgba(22, 23, 21, 0.08)",
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 18,
+    borderBottomLeftRadius: 5,
     gap: 8,
   },
-  mimoText: { fontSize: 15, lineHeight: 21, fontFamily: theme.fonts.serif, color: theme.colors.textPrimary },
+  mimoText: { fontSize: 15, lineHeight: 22, color: theme.colors.textPrimary },
+  thinkRow: { flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 4, paddingHorizontal: 2 },
+  thinkDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: theme.colors.accentSage },
   sectionLabel: {
     fontSize: 10,
     fontWeight: "700",

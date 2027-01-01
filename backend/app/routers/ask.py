@@ -10,11 +10,14 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import get_db, fts_upsert_source
 from app.deps import get_current_user_id
+from app.models import Source
 from app.schemas import AskRequest, AskResponse, ChatTurn, TextMemoryCreate
 from app.services.extraction import extract_source_knowledge
-from app.services.ingestion import create_text_memory
+from app.services.ingestion import create_text_memory, ensure_default_user
+from app.services.storage import compute_sha256
+from app.services.learning import absorb_record, parse_statements, statement_reply
 from app.services.llm import LLMUnavailableError
 from app.services.retrieval import answer_question
 from app.services.transcription import WhisperUnavailableError, transcribe_audio_file
@@ -22,6 +25,29 @@ from app.services.transcription import WhisperUnavailableError, transcribe_audio
 router = APIRouter(prefix="/api/v1/ask", tags=["ask"])
 
 _WAKE_PHRASE_RE = re.compile(r"^\s*(?:hey\s+mimo|ok\s+mimo|mimo)[,:\s]+", re.IGNORECASE)
+
+
+def _store_chat_turn(db: Session, user_id: str, text: str) -> None:
+    """Append the user question as a chat episode without Cognify extraction."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 2:
+        return
+    ensure_default_user(db, user_id)
+    source = Source(
+        id=str(uuid4()),
+        user_id=user_id,
+        client_id=f"ask-chat-{uuid4()}",
+        source_type="chat",
+        original_text=cleaned,
+        raw_text=cleaned,
+        content_hash=compute_sha256(cleaned.encode("utf-8")),
+        recorded_at=datetime.now(timezone.utc),
+        processing_status="extracted",
+    )
+    db.add(source)
+    db.commit()
+    fts_upsert_source(db, source.id, user_id, source.title, source.original_text, source.transcript_text)
+    db.commit()
 
 
 def _strip_wake_phrase(text: str) -> str:
@@ -56,6 +82,27 @@ def _resolve_capture_subject_hint(history: list[ChatTurn] | None) -> str | None:
         if names:
             return names[-1]
     return None
+
+
+def _remember_statement(db: Session, user_id: str, text: str) -> AskResponse | None:
+    """A plain fact, such as a nickname, is saved and written onto that person."""
+    if not parse_statements(text):
+        return None
+    source = create_text_memory(
+        db,
+        user_id,
+        TextMemoryCreate(
+            client_id=f"ask-statement-{uuid4()}",
+            raw_text=text.strip().rstrip("?").strip(),
+            recorded_at=datetime.now(timezone.utc),
+        ),
+    )
+    statements = absorb_record(db, user_id, source.raw_text or "", source.id)
+    db.commit()
+    reply = statement_reply(statements)
+    if not reply:
+        return None
+    return AskResponse(answer=reply, status="answered", citations=[])
 
 
 def _maybe_capture_from_ask(
@@ -144,6 +191,10 @@ def ask_memory_palace(
     captured = _maybe_capture_from_ask(db, user_id, cleaned_question, history=payload.history)
     if captured is not None:
         return captured
+    remembered = _remember_statement(db, user_id, cleaned_question)
+    if remembered is not None:
+        return remembered
+    _store_chat_turn(db, user_id, cleaned_question)
     return answer_question(
         db=db,
         user_id=user_id,
@@ -200,6 +251,10 @@ async def ask_memory_palace_by_voice(
     if captured is not None:
         captured.transcribed_question = cleaned_question
         return captured
+    remembered = _remember_statement(db, user_id, cleaned_question)
+    if remembered is not None:
+        remembered.transcribed_question = cleaned_question
+        return remembered
 
     response = answer_question(
         db=db,

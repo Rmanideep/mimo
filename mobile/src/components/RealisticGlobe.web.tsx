@@ -4,11 +4,8 @@ import * as THREE from "three";
 
 import { theme } from "../theme";
 import { GlobeMarker, RealisticGlobeProps } from "./RealisticGlobe.types";
-
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const earthDayMod = require("../../assets/earth-day.jpg");
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const earthBumpMod = require("../../assets/earth-bump.png");
+import earthBumpMod from "../../assets/earth-bump.png";
+import earthDayMod from "../../assets/earth-day.jpg";
 
 function resolveAssetUri(mod: unknown): string {
   if (typeof mod === "string") return mod;

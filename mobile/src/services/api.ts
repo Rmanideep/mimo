@@ -257,7 +257,7 @@ export async function askMimoText(
   serverUrl: string,
   question: string,
   clarifyEntityId?: string,
-  history: { role: string; text: string }[] = []
+  history: { role: string; text: string; source_ids?: string[] }[] = []
 ): Promise<AskResponse> {
   const res = await fetch(`${serverUrl}/api/v1/ask`, {
     method: "POST",
@@ -275,7 +275,7 @@ export async function askMimoText(
 export async function askMimoVoice(
   serverUrl: string,
   audioUri: string,
-  history?: Array<{ role: "user" | "mimo"; text: string }>
+  history?: Array<{ role: "user" | "mimo"; text: string; source_ids?: string[] }>
 ): Promise<AskResponse> {
   const formData = new FormData();
   if (Platform.OS === "web") {
@@ -430,6 +430,26 @@ export async function ephemeralTranslate(
   if (!res.ok) throw new Error("Translation unavailable");
   const data = (await res.json()) as { translated_text: string };
   return data.translated_text;
+}
+
+export interface RelatedMemory {
+  source: RemoteMemory;
+  link_type: string;
+  weight: number;
+  reason: string | null;
+  connection_reason?: string | null;
+  hop_path?: string[];
+}
+
+export async function fetchRelatedMemories(
+  serverUrl: string,
+  sourceId: string
+): Promise<RelatedMemory[]> {
+  const res = await fetch(`${serverUrl}/api/v1/memories/${sourceId}/related`, {
+    headers: await authHeaders(),
+  });
+  if (!res.ok) throw new Error("Failed to fetch related memories");
+  return (await res.json()) as RelatedMemory[];
 }
 
 export async function fetchSourceKnowledge(

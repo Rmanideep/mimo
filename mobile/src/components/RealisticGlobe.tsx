@@ -11,7 +11,6 @@ import Svg, {
   Text as SvgText,
 } from "react-native-svg";
 
-import { theme } from "../theme";
 import { RealisticGlobeProps } from "./RealisticGlobe.types";
 
 const GLOBE_SIZE = 328;

@@ -10,7 +10,7 @@ import {
   listLocalMemories,
   saveAuthSession,
 } from "./src/db/localQueue";
-import { fetchMemoryById } from "./src/services/api";
+import { fetchEntities, fetchMemoryById } from "./src/services/api";
 import { AskMimoScreen, ChatMessage } from "./src/screens/AskMimoScreen";
 import { CaptureScreen } from "./src/screens/CaptureScreen";
 import { GlobeScreen } from "./src/screens/GlobeScreen";
@@ -23,8 +23,45 @@ import { ExperienceKind, LiquidGlassBackdrop } from "./src/components/LiquidGlas
 import { TabIcon, TabKey } from "./src/components/TabIcon";
 import { theme } from "./src/theme";
 import { LocalMemoryItem } from "./src/types";
+import { feel, loadSoundsPreference } from "./src/utils/feel";
 
 type Tab = TabKey;
+
+function DockTab({
+  tab,
+  label,
+  active,
+  onPress,
+}: {
+  tab: Tab;
+  label: string;
+  active: boolean;
+  onPress: () => void;
+}) {
+  const scale = useRef(new Animated.Value(active ? 1 : 0.94)).current;
+
+  useEffect(() => {
+    Animated.spring(scale, {
+      toValue: active ? 1 : 0.94,
+      friction: 6,
+      tension: 160,
+      useNativeDriver: true,
+    }).start();
+  }, [active, scale]);
+
+  return (
+    <Pressable style={[styles.tabItem, active && styles.tabItemActive]} onPress={onPress}>
+      <Animated.View style={{ transform: [{ scale }] }}>
+        <TabIcon
+          tab={tab}
+          color={active ? theme.colors.accentSage : theme.colors.textMuted}
+          active={active}
+        />
+      </Animated.View>
+      <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
+    </Pressable>
+  );
+}
 
 const TABS: { key: Tab; label: string }[] = [
   { key: "capture", label: "Capture" },
@@ -47,77 +84,79 @@ export default function App() {
   const [memorySignatures, setMemorySignatures] = useState<string[]>([]);
 
   useEffect(() => {
-    listLocalMemories()
-      .then((items) => {
-        setActivityLevel(items.length);
-        setMemorySignatures(
-          items.slice(0, 12).map((item) => `${item.clientId}:${(item.rawText || item.transcriptText || item.title || "").slice(0, 48)}`)
-        );
+    getServerUrl()
+      .then((serverUrl) => fetchEntities(serverUrl))
+      .then((entities) => {
+        const graph = entities.filter((entity) => !entity.is_self);
+        setActivityLevel(graph.length);
+        setMemorySignatures(graph.slice(0, 12).map((entity) => `${entity.entity_type}:${entity.canonical_name}`));
         const counts: Partial<Record<ExperienceKind, number>> = {};
-        for (const item of items) {
-          const text = `${item.title || ""} ${item.rawText || ""} ${item.transcriptText || ""}`.toLowerCase();
-          if (/\b(friend|met|brother|sister|girlfriend|birthday|family|rahul|jatin|manendra|hemanth|hemant|jagdish|chanikya)\b/.test(text)) {
-            counts.social = (counts.social ?? 0) + 1;
-          }
-          if (/\b(trip|visit|visited|travel|bike|ride|royal enfield|fly|flying|aircraft|sulur|delhi|vijayanagaram|yelamanchili)\b/.test(text)) {
-            counts.travel = (counts.travel ?? 0) + 1;
-          }
-          if (/\b(app|company|startup|gate|exam|study|ssb|bhel|linkedin|job|work|engineer|microsoft|deloitte)\b/.test(text)) {
-            counts.growth = (counts.growth ?? 0) + 1;
-          }
-          if (/\b(maggie|food|ate|book|read|macbook|ipad|earphones|mouse|mobile|coffee|badminton)\b/.test(text)) {
-            counts.cozy = (counts.cozy ?? 0) + 1;
-          }
-          if (/\b(fever|unwell|tired|lazy|injury|fracture|accident|rest|feel|feeling)\b/.test(text)) {
-            counts.reflection = (counts.reflection ?? 0) + 1;
-          }
+        for (const entity of graph) {
+          const kind: ExperienceKind =
+            entity.entity_type === "person"
+              ? "social"
+              : entity.entity_type === "place"
+                ? "travel"
+                : entity.entity_type === "goal" || entity.entity_type === "skill"
+                  ? "growth"
+                  : entity.entity_type === "object" || entity.entity_type === "book"
+                    ? "cozy"
+                    : "reflection";
+          counts[kind] = (counts[kind] ?? 0) + 1;
         }
         setExperienceCounts(counts);
       })
-      .catch(() => {});
+      .catch(() => {
+        setActivityLevel(0);
+        setMemorySignatures([]);
+        setExperienceCounts({});
+      });
   }, [refreshKey, session?.userId]);
 
   const screenFade = useRef(new Animated.Value(1)).current;
   const screenSlide = useRef(new Animated.Value(0)).current;
+  const screenScale = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    getAuthSession().then(async (s) => {
-      if (s) {
-        setSession(s);
-      } else {
-        // Personal single-user mode: enter directly as local founder without login friction
-        const personalSession: AuthSession = {
-          accessToken: "offline-local-session",
-          identifier: "founder@memorypalace.local",
-          channel: "gmail",
-          userId: "00000000-0000-0000-0000-000000000001",
-          isOffline: true,
-        };
-        await saveAuthSession(personalSession);
-        setSession(personalSession);
-      }
-      setAuthLoaded(true);
-    });
+    loadSoundsPreference().catch(() => undefined);
   }, []);
 
   useEffect(() => {
-    screenFade.setValue(0.35);
-    screenSlide.setValue(8);
+    getAuthSession()
+      .then((saved) => {
+        setSession(saved);
+      })
+      .catch(() => {
+        setSession(null);
+      })
+      .finally(() => setAuthLoaded(true));
+  }, []);
+
+  useEffect(() => {
+    screenFade.setValue(0.45);
+    screenSlide.setValue(14);
+    screenScale.setValue(0.985);
     Animated.parallel([
       Animated.timing(screenFade, {
         toValue: 1,
-        duration: 240,
-        easing: Easing.out(Easing.quad),
+        duration: 280,
+        easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
-      Animated.timing(screenSlide, {
+      Animated.spring(screenSlide, {
         toValue: 0,
-        duration: 240,
-        easing: Easing.out(Easing.quad),
+        friction: 8,
+        tension: 80,
+        useNativeDriver: true,
+      }),
+      Animated.spring(screenScale, {
+        toValue: 1,
+        friction: 8,
+        tension: 80,
         useNativeDriver: true,
       }),
     ]).start();
-  }, [activeTab, selectedMemory, screenFade, screenSlide]);
+  }, [activeTab, selectedMemory, screenFade, screenScale, screenSlide]);
 
   const bumpRefresh = () => setRefreshKey((k) => k + 1);
 
@@ -128,6 +167,7 @@ export default function App() {
   };
 
   const openMemoryBySourceId = async (sourceId: string) => {
+    feel("open");
     const locals = await listLocalMemories();
     const localMatch = locals.find((m) => m.serverId === sourceId);
     if (localMatch) {
@@ -175,7 +215,10 @@ export default function App() {
       <Animated.View
         style={[
           styles.body,
-          { opacity: screenFade, transform: [{ translateY: screenSlide }] },
+          {
+            opacity: screenFade,
+            transform: [{ translateY: screenSlide }, { scale: screenScale }],
+          },
         ]}
       >
         {selectedMemory ? (
@@ -189,10 +232,13 @@ export default function App() {
         ) : activeTab === "timeline" ? (
           <TimelineScreen
             refreshKey={refreshKey}
-            onSelectMemory={(item) => setSelectedMemory(item)}
+            onSelectMemory={(item) => {
+              feel("open");
+              setSelectedMemory(item);
+            }}
           />
         ) : activeTab === "people" ? (
-          <PeopleScreen userName={session.displayName || "Manideep"} />
+          <PeopleScreen userName={session.displayName || "Manideep"} userGender={session.gender} />
         ) : activeTab === "globe" ? (
           <GlobeScreen onOpenSourceId={openMemoryBySourceId} />
         ) : activeTab === "ask" ? (
@@ -213,25 +259,19 @@ export default function App() {
 
       {!selectedMemory ? (
         <View style={styles.tabBar}>
-          {TABS.map((tab) => {
-            const active = activeTab === tab.key;
-            return (
-              <Pressable
-                key={tab.key}
-                style={[styles.tabItem, active && styles.tabItemActive]}
-                onPress={() => setActiveTab(tab.key)}
-              >
-                <TabIcon
-                  tab={tab.key}
-                  color={active ? theme.colors.accentSage : theme.colors.textMuted}
-                  active={active}
-                />
-                <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>
-                  {tab.label}
-                </Text>
-              </Pressable>
-            );
-          })}
+          {TABS.map((tab) => (
+            <DockTab
+              key={tab.key}
+              tab={tab.key}
+              label={tab.label}
+              active={activeTab === tab.key}
+              onPress={() => {
+                if (activeTab === tab.key) return;
+                feel("tap");
+                setActiveTab(tab.key);
+              }}
+            />
+          ))}
         </View>
       ) : null}
     </>
@@ -248,7 +288,7 @@ export default function App() {
             memorySignatures={memorySignatures}
           />
           <View style={styles.phoneNotch} />
-          {mainContent}
+          <View style={styles.phoneScreen}>{mainContent}</View>
         </View>
       </View>
     );
@@ -288,19 +328,22 @@ const styles = StyleSheet.create({
     borderWidth: 8,
     borderColor: "#1E1F1C",
     overflow: "hidden",
+    position: "relative",
     shadowColor: "#000000",
     shadowOpacity: 0.18,
     shadowRadius: 30,
     shadowOffset: { width: 0, height: 14 },
   },
+  phoneScreen: { flex: 1, paddingTop: 46, zIndex: 1 },
   phoneNotch: {
+    position: "absolute",
+    top: 12,
     alignSelf: "center",
     width: 110,
-    height: 22,
-    borderRadius: 12,
-    backgroundColor: "#262623",
-    marginTop: 10,
-    marginBottom: 4,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: "#1E1F1C",
+    zIndex: 40,
   },
   loadingBox: { flex: 1, alignItems: "center", justifyContent: "center" },
   loadingText: { fontSize: 15, color: theme.colors.textSecondary },

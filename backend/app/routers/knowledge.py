@@ -26,6 +26,8 @@ from app.models import (
     Reminder,
     Source,
 )
+from app.services.learning import find_person, fold_aliases, fold_person_into, note_user_edit
+from app.services.profile_canon import family_lines, fully_supported, self_portrait_lines
 from app.schemas import (
     DisambiguationRead,
     DisambiguationResolveRequest,
@@ -43,6 +45,10 @@ from app.schemas import (
     RelationshipRead,
     ReminderRead,
     ReminderUpdateRequest,
+    NeighborhoodRead,
+    NeighborhoodNode,
+    NeighborhoodEdge,
+    EdgeInspectRead,
 )
 from app.services.consolidation import consolidate_user_memories
 from app.services.ingestion import to_memory_read
@@ -75,7 +81,12 @@ def list_entities(
         filters.append(Entity.is_self.is_(False))
 
     rows = db.scalars(select(Entity).where(*filters).order_by(Entity.canonical_name.asc())).all()
-    return [EntityRead.model_validate(r) for r in rows]
+    from app.services.lifecycle import entity_has_visible_support
+
+    visible_rows = [
+        row for row in rows if row.is_self or entity_has_visible_support(db, user_id, row.id)
+    ]
+    return [EntityRead.model_validate(r) for r in visible_rows]
 
 
 @router.patch("/entities/{entity_id}", response_model=EntityRead)
@@ -116,8 +127,27 @@ def update_entity(
     if payload.aliases is not None:
         cleaned_aliases = [a.strip() for a in payload.aliases if a.strip() and a.strip().lower() != entity.canonical_name.lower()]
         entity.aliases = list(dict.fromkeys(cleaned_aliases))
+        fold_aliases(db, user_id, entity)
     if payload.description is not None:
         entity.description = payload.description
+        text = payload.description.strip()
+        current = db.scalars(
+            select(Fact).where(
+                Fact.user_id == user_id,
+                Fact.subject_entity_id == entity.id,
+                Fact.predicate == "background",
+                Fact.valid_until.is_(None),
+            )
+        ).all()
+        if text:
+            note_user_edit(db, user_id, entity, "background", text, fact=current[0] if current else None)
+            for extra in current[1:]:
+                extra.epistemic_status = "retracted"
+                extra.valid_until = datetime.now(timezone.utc)
+        else:
+            for fact in current:
+                fact.epistemic_status = "retracted"
+                fact.valid_until = datetime.now(timezone.utc)
     if payload.avatar_url is not None:
         entity.avatar_url = payload.avatar_url
     if payload.latitude is not None:
@@ -165,6 +195,9 @@ def add_entity_fact(
         if val and val.lower() not in {a.lower() for a in aliases} and val.lower() != entity.canonical_name.lower():
             aliases.append(val)
             entity.aliases = aliases
+            other = find_person(db, user_id, val)
+            if other is not None and other.id != entity.id and other.canonical_name.lower() == val.lower():
+                fold_person_into(db, user_id, other, entity)
 
     fact = Fact(
         id=str(uuid4()),
@@ -177,6 +210,7 @@ def add_entity_fact(
         source_id=manual_source.id,
     )
     db.add(fact)
+    note_user_edit(db, user_id, entity, pred, val, fact=fact)
     db.commit()
     db.refresh(fact)
     return FactRead.model_validate(fact)
@@ -204,68 +238,7 @@ def merge_entities(
     ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entity not found")
 
-    # Merge aliases
-    merged_aliases = list(dict.fromkeys([*(target_ent.aliases or []), source_ent.canonical_name, *(source_ent.aliases or [])]))
-    target_ent.aliases = [a for a in merged_aliases if a != target_ent.canonical_name]
-    if not target_ent.avatar_url and source_ent.avatar_url:
-        target_ent.avatar_url = source_ent.avatar_url
-    if not target_ent.description and source_ent.description:
-        target_ent.description = source_ent.description
-
-    # Reassign facts, relationships, events, and memory-unit links
-    for f in db.scalars(select(Fact).where(Fact.user_id == user_id, Fact.subject_entity_id == source_ent.id)).all():
-        f.subject_entity_id = target_ent.id
-    for f in db.scalars(select(Fact).where(Fact.user_id == user_id, Fact.object_entity_id == source_ent.id)).all():
-        f.object_entity_id = target_ent.id
-    for ev in db.scalars(select(Event).where(Event.user_id == user_id, Event.location_entity_id == source_ent.id)).all():
-        ev.location_entity_id = target_ent.id
-    for r in db.scalars(select(Relationship).where(Relationship.user_id == user_id, Relationship.from_entity_id == source_ent.id)).all():
-        r.from_entity_id = target_ent.id
-    for r in db.scalars(select(Relationship).where(Relationship.user_id == user_id, Relationship.to_entity_id == source_ent.id)).all():
-        r.to_entity_id = target_ent.id
-    for link in db.scalars(select(MemoryUnitEntity).where(MemoryUnitEntity.entity_id == source_ent.id)).all():
-        exists = db.scalar(
-            select(MemoryUnitEntity).where(
-                MemoryUnitEntity.memory_unit_id == link.memory_unit_id,
-                MemoryUnitEntity.entity_id == target_ent.id,
-            )
-        )
-        if exists:
-            db.delete(link)
-        else:
-            link.entity_id = target_ent.id
-
-    source_ent.merged_into_id = target_ent.id
-    db.flush()
-
-    # Immediately deduplicate active Facts and Relationships on target_ent
-    seen_merged_facts: set[tuple[str, str]] = set()
-    for f in db.scalars(
-        select(Fact)
-        .where(Fact.user_id == user_id, Fact.subject_entity_id == target_ent.id, Fact.valid_until.is_(None))
-        .order_by(Fact.confidence.desc(), Fact.valid_from.desc())
-    ).all():
-        key = (f.predicate.lower(), f.object_value.strip().lower())
-        if key in seen_merged_facts:
-            db.delete(f)
-        else:
-            seen_merged_facts.add(key)
-
-    seen_merged_rels: set[tuple[str, str, str]] = set()
-    for r in db.scalars(
-        select(Relationship)
-        .where(
-            Relationship.user_id == user_id,
-            Relationship.valid_until.is_(None),
-            or_(Relationship.from_entity_id == target_ent.id, Relationship.to_entity_id == target_ent.id),
-        )
-        .order_by(Relationship.confidence.desc(), Relationship.valid_from.desc())
-    ).all():
-        rkey = (r.from_entity_id, r.to_entity_id, r.relation_type.lower())
-        if rkey in seen_merged_rels:
-            db.delete(r)
-        else:
-            seen_merged_rels.add(rkey)
+    fold_person_into(db, user_id, source_ent, target_ent)
 
     db.add(
         Correction(
@@ -299,10 +272,17 @@ def get_entity_detail(
         .where(
             Fact.user_id == user_id,
             Fact.epistemic_status.in_(("stated", "extracted")),
-            or_(Fact.subject_entity_id == entity_id, Fact.object_entity_id == entity_id),
+            Fact.subject_entity_id == entity_id,
         )
         .order_by(Fact.valid_from.asc())
     ).all()
+    facts = [
+        f
+        for f in facts
+        if (src := db.get(Source, f.source_id)) is not None
+        and src.deleted_at is None
+        and src.superseded_by_id is None
+    ]
 
     rels = db.scalars(
         select(Relationship).where(
@@ -503,6 +483,10 @@ def correct_fact(
     if payload.valid_until is not None:
         fact.valid_until = payload.valid_until
 
+    person = db.get(Entity, fact.subject_entity_id)
+    if person is not None and fact.object_value.strip():
+        note_user_edit(db, user_id, person, fact.predicate, fact.object_value, fact=fact)
+
     new_val = {
         "predicate": fact.predicate,
         "object_value": fact.object_value,
@@ -545,6 +529,10 @@ def delete_fact(
     fact.epistemic_status = "retracted"
     if fact.valid_until is None:
         fact.valid_until = datetime.now(timezone.utc)
+    fact.invalid_at = fact.valid_until
+    from app.services.graph_index import refresh_graph_links
+
+    refresh_graph_links(db, user_id)
     db.add(
         Correction(
             id=str(uuid4()),
@@ -573,6 +561,7 @@ def delete_relationship(
     rel.epistemic_status = "retracted"
     if rel.valid_until is None:
         rel.valid_until = datetime.now(timezone.utc)
+    rel.invalid_at = rel.valid_until
     db.add(
         Correction(
             id=str(uuid4()),
@@ -728,6 +717,8 @@ def get_related_memories(
                 link_type=link.link_type,
                 weight=link.weight,
                 reason=link.reason,
+                connection_reason=link.connection_reason or link.reason,
+                hop_path=[source_id, other_src.id],
             )
 
     return list(related_by_source.values())
@@ -761,7 +752,17 @@ def get_self_profile(
         ).all()
 
         for f in self_facts:
+            if f.valid_until is not None:
+                continue
+            proof = db.get(Source, f.source_id)
+            if proof is None or proof.deleted_at is not None or proof.superseded_by_id is not None:
+                continue
             pred = f.predicate.lower()
+            if pred in {"like", "likes", "dislike", "dislikes"} or pred.startswith(("dislikes_", "likes_")):
+                proof = db.get(Source, f.source_id)
+                record = (proof.raw_text or proof.transcript_text or "") if proof else ""
+                if not fully_supported(f.object_value, record):
+                    continue
             if pred in {"personality_trait", "has_trait", "trait", "personality", "character"}:
                 val = f.object_value.strip()
                 if val and val.lower() not in {p.lower() for p in personality}:
@@ -782,9 +783,7 @@ def get_self_profile(
                     likes.append(f.object_value)
             elif pred in {"dislike", "dislikes"} or pred.startswith("dislikes_"):
                 val_low = f.object_value.strip().lower()
-                is_abstract = any(
-                    kw in val_low for kw in ("advice", "career", "motivation", "feeling", "attitude")
-                )
+                is_abstract = any(kw in val_low for kw in ("motivation", "feeling", "attitude"))
                 if not is_abstract and f.object_value not in dislikes:
                     dislikes.append(f.object_value)
             elif pred in {"habit", "routine"}:
@@ -838,6 +837,8 @@ def get_self_profile(
             select(Relationship).where(
                 Relationship.user_id == uid,
                 Relationship.from_entity_id == self_ent.id,
+                Relationship.valid_until.is_(None),
+                Relationship.epistemic_status.in_(("stated", "extracted")),
                 Relationship.relation_type.in_(["owns", "lent", "lent_to", "has", "bought"]),
             )
         ).all()
@@ -870,6 +871,72 @@ def get_self_profile(
         elif interp.category == "recurring_habit" and interp.title not in habits:
             habits.append(interp.title.replace("Recurring habit: ", ""))
 
+    family: list[dict] = []
+    portrait: list[dict] = []
+    if self_ent is not None:
+        active_self = [
+            fact
+            for fact in self_facts
+            if fact.valid_until is None and fact.epistemic_status in {"stated", "extracted"}
+        ]
+        note_ids = {fact.source_id for fact in active_self}
+        family_rels = db.scalars(
+            select(Relationship).where(
+                Relationship.user_id == uid,
+                Relationship.valid_until.is_(None),
+                Relationship.epistemic_status.in_(("stated", "extracted")),
+                or_(
+                    Relationship.from_entity_id == self_ent.id,
+                    Relationship.to_entity_id == self_ent.id,
+                ),
+            )
+        ).all()
+        link_rows: list[tuple[str, str, str]] = []
+        for rel in family_rels:
+            other_id = rel.to_entity_id if rel.from_entity_id == self_ent.id else rel.from_entity_id
+            other = db.get(Entity, other_id)
+            source = db.get(Source, rel.source_id)
+            if other is None or source is None or source.deleted_at is not None:
+                continue
+            note_ids.add(rel.source_id)
+            link_rows.append(
+                (
+                    rel.relation_type,
+                    other.canonical_name,
+                    source.raw_text or source.transcript_text or "",
+                )
+            )
+        family = [{"role": role, "name": name} for role, name in family_lines(link_rows)]
+        dated_notes: list[tuple[str, str]] = []
+        source_by_id: dict[str, Source] = {}
+        if note_ids:
+            for source in db.scalars(
+                select(Source).where(Source.id.in_(note_ids)).order_by(Source.recorded_at.asc())
+            ).all():
+                text = (source.raw_text or source.transcript_text or "").strip()
+                if not text:
+                    continue
+                source_by_id[source.id] = source
+                dated_notes.append((source.recorded_at.isoformat(), text))
+        fact_rows = []
+        for fact in active_self:
+            source = source_by_id.get(fact.source_id)
+            if source is None:
+                continue
+            fact_rows.append(
+                (
+                    fact.predicate,
+                    fact.object_value,
+                    source.recorded_at.isoformat(),
+                    source.raw_text or source.transcript_text or "",
+                )
+            )
+        portrait = [
+            {"label": label, "value": value}
+            for label, value in self_portrait_lines(dated_notes, fact_rows)
+        ]
+        portrait.sort(key=lambda row: {"Now": 0, "Preparing": 1, "Learning": 2, "Ahead": 3}.get(row["label"], 9))
+
     return {
         "personality": personality[:6],
         "development": development[:6],
@@ -877,6 +944,8 @@ def get_self_profile(
         "dislikes": dislikes[:10],
         "habits": habits[:10],
         "possessions": possessions[:12],
+        "family": family,
+        "portrait": portrait,
     }
 
 
@@ -1074,3 +1143,140 @@ def run_deep_cleanup(
     from app.services.consolidation import deep_cleanup_user_knowledge
 
     return deep_cleanup_user_knowledge(db, user_id)
+
+
+@router.get("/entities/{entity_id}/neighborhood", response_model=NeighborhoodRead)
+def get_entity_neighborhood(
+    entity_id: str,
+    hops: int = Query(default=2, ge=1, le=3),
+    include_historical: bool = Query(default=False),
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> NeighborhoodRead:
+    """Walk 2-3 hops from an entity and return the corridor with link reasons."""
+    from app.services.palace import _walk
+    from app.services.lifecycle import visible_source_ids
+
+    entity = db.get(Entity, entity_id)
+    if not entity or entity.user_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entity not found")
+    visible = visible_source_ids(db, user_id)
+    node_ids, facts, rels = _walk(
+        db,
+        user_id,
+        [entity_id],
+        hops=hops,
+        include_historical=include_historical,
+        visible=visible,
+    )
+    nodes = []
+    for nid in node_ids:
+        node = db.get(Entity, nid)
+        if node is None:
+            continue
+        nodes.append(
+            NeighborhoodNode(
+                id=node.id,
+                canonical_name=node.canonical_name,
+                entity_type=node.entity_type,
+                room=node.room or "Personal",
+                hop=0 if node.id == entity_id else 1,
+            )
+        )
+    edges = [
+        NeighborhoodEdge(
+            id=fact.id,
+            kind="fact",
+            source_id=fact.subject_entity_id,
+            target_id=fact.object_entity_id or fact.subject_entity_id,
+            relation_type=fact.predicate,
+            reason=fact.reason or fact.object_value,
+            strength=float(fact.strength or 1.0),
+            valid_from=fact.valid_from,
+            invalid_at=fact.invalid_at or fact.valid_until,
+            episode_id=fact.source_id,
+        )
+        for fact in facts
+    ]
+    edges.extend(
+        NeighborhoodEdge(
+            id=rel.id,
+            kind="relationship",
+            source_id=rel.from_entity_id,
+            target_id=rel.to_entity_id,
+            relation_type=rel.relation_type,
+            reason=rel.reason,
+            strength=float(rel.strength or 1.0),
+            valid_from=rel.valid_from,
+            invalid_at=rel.invalid_at or rel.valid_until,
+            episode_id=rel.source_id,
+        )
+        for rel in rels
+    )
+    return NeighborhoodRead(entity=EntityRead.model_validate(entity), nodes=nodes, edges=edges)
+
+
+@router.get("/edges/{edge_id}", response_model=EdgeInspectRead)
+def inspect_edge(
+    edge_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> EdgeInspectRead:
+    """Explain why a fact, relationship, or memory link exists."""
+    fact = db.get(Fact, edge_id)
+    if fact and fact.user_id == user_id:
+        subj = db.get(Entity, fact.subject_entity_id)
+        obj = db.get(Entity, fact.object_entity_id) if fact.object_entity_id else None
+        src = db.get(Source, fact.source_id)
+        excerpt = None
+        if src:
+            excerpt = (src.original_text or src.raw_text or src.transcript_text or "")[:280]
+        return EdgeInspectRead(
+            id=fact.id,
+            kind="fact",
+            relation_type=fact.predicate,
+            reason=fact.reason,
+            strength=float(fact.strength or 1.0),
+            confidence=fact.confidence,
+            valid_from=fact.valid_from,
+            invalid_at=fact.invalid_at or fact.valid_until,
+            episode_id=fact.source_id,
+            source_excerpt=excerpt,
+            from_name=subj.canonical_name if subj else None,
+            to_name=obj.canonical_name if obj else fact.object_value,
+        )
+    rel = db.get(Relationship, edge_id)
+    if rel and rel.user_id == user_id:
+        frm = db.get(Entity, rel.from_entity_id)
+        to = db.get(Entity, rel.to_entity_id)
+        src = db.get(Source, rel.source_id)
+        excerpt = None
+        if src:
+            excerpt = (src.original_text or src.raw_text or src.transcript_text or "")[:280]
+        return EdgeInspectRead(
+            id=rel.id,
+            kind="relationship",
+            relation_type=rel.relation_type,
+            reason=rel.reason,
+            strength=float(rel.strength or 1.0),
+            confidence=rel.confidence,
+            valid_from=rel.valid_from,
+            invalid_at=rel.invalid_at or rel.valid_until,
+            episode_id=rel.source_id,
+            source_excerpt=excerpt,
+            from_name=frm.canonical_name if frm else None,
+            to_name=to.canonical_name if to else None,
+        )
+    link = db.get(MemoryLink, edge_id)
+    if link and link.user_id == user_id:
+        return EdgeInspectRead(
+            id=link.id,
+            kind="memory_link",
+            relation_type=link.link_type,
+            reason=link.reason,
+            connection_reason=link.connection_reason or link.reason,
+            strength=float(link.weight or 0.5),
+            from_name=link.from_unit_id,
+            to_name=link.to_unit_id,
+        )
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Edge not found")

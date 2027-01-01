@@ -16,7 +16,17 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Entity, Fact, Interpretation, MemoryLink, MemoryUnit, MemoryUnitEntity, Relationship, Source
+from app.models import (
+    CommunitySummary,
+    Entity,
+    Fact,
+    Interpretation,
+    MemoryLink,
+    MemoryUnit,
+    MemoryUnitEntity,
+    Relationship,
+    Source,
+)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -298,8 +308,6 @@ def mark_deep_cleanup_done(user_id: str, now_utc: datetime | None = None) -> Non
 
 def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
     """Perform deep weekly cleanup, deduplication, and associative linking on the knowledge graph."""
-    from app.services.ingestion import reset_source_knowledge_graph
-
     stats = {
         "purged_deleted_sources": 0,
         "merged_entities": 0,
@@ -310,16 +318,7 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
         "interpretations_updated": 0,
     }
 
-    # 1. Purge any soft-deleted sources that still have derived graph nodes
-    deleted_sources = db.scalars(
-        select(Source).where(Source.user_id == user_id, Source.deleted_at.is_not(None))
-    ).all()
-    for src in deleted_sources:
-        has_units = db.scalar(select(MemoryUnit.id).where(MemoryUnit.source_id == src.id))
-        has_facts = db.scalar(select(Fact.id).where(Fact.source_id == src.id))
-        if has_units or has_facts:
-            reset_source_knowledge_graph(db, user_id, src.id)
-            stats["purged_deleted_sources"] += 1
+    # Soft-deleted sources keep derived graph rows; retrieval hides them.
 
     # 1b. Merge same-type duplicate entities differing only by case/whitespace
     active_ents = db.scalars(
@@ -392,22 +391,27 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
         pred_low = fact.predicate.lower()
         val_low = fact.object_value.strip().lower()
         is_non_self = self_ent is None or fact.subject_entity_id != self_ent.id
+        from app.services.lifecycle import close_temporal_row
+
         if is_non_self and (
             re.search(r"(?:_cost|_fee|_fees|_price|_budget|_amount)$", pred_low)
             or pred_low.startswith(("son_education_", "daughter_education_"))
         ):
-            db.delete(fact)
+            close_temporal_row(fact, now_cleanup)
+            fact.reason = "Closed as low-salience cost detail"
             stats["deduped_facts"] += 1
             continue
         if (
             pred_low in transient_info_preds
             or pred_low.endswith("_duration")
         ) and (now_cleanup - _ensure_utc(fact.valid_from)) >= timedelta(days=7):
-            db.delete(fact)
+            close_temporal_row(fact, now_cleanup)
+            fact.reason = "Closed as a transient state"
             stats["deduped_facts"] += 1
             continue
         if pred_low in {"has_trait", "trait"} and val_low in {"great", "good", "nice", "fine", "ok", "okay"}:
-            db.delete(fact)
+            close_temporal_row(fact, now_cleanup)
+            fact.reason = "Closed as filler trait"
             stats["deduped_facts"] += 1
             continue
         bucket = seen_facts[fact.subject_entity_id]
@@ -431,7 +435,8 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
                         is_dup = True
                         break
         if is_dup:
-            db.delete(fact)
+            close_temporal_row(fact, now_cleanup)
+            fact.reason = "Closed as a near-duplicate of a stronger fact"
             stats["deduped_facts"] += 1
         else:
             bucket.append(fact)
@@ -446,12 +451,14 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
     for rel in active_rels:
         r_low = rel.relation_type.strip().lower()
         if any(bad in r_low for bad in ("will_", "invited", "ate", "bought", "going_")):
-            db.delete(rel)
+            close_temporal_row(rel, now_cleanup)
+            rel.reason = "Closed as a transient verb"
             stats["deduped_relationships"] += 1
             continue
         key = (rel.from_entity_id, rel.to_entity_id, r_low)
         if key in seen_rels:
-            db.delete(rel)
+            close_temporal_row(rel, now_cleanup)
+            rel.reason = "Closed as a duplicate relationship"
             stats["deduped_relationships"] += 1
         else:
             seen_rels.add(key)
@@ -510,8 +517,56 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
 
     db.commit()
 
+    stats["community_summaries"] = rebuild_community_summaries(db, user_id)
+
     # 5. Run Ebbinghaus decay + pattern consolidation
     interps = consolidate_user_memories(db, user_id)
     stats["interpretations_updated"] = len(interps)
     mark_deep_cleanup_done(user_id)
     return stats
+
+
+def rebuild_community_summaries(db: Session, user_id: str) -> int:
+    """Write one active summary per memory room from currently connected entities."""
+    now = datetime.now(timezone.utc)
+    existing = db.scalars(
+        select(CommunitySummary).where(
+            CommunitySummary.user_id == user_id,
+            CommunitySummary.invalid_at.is_(None),
+        )
+    ).all()
+    for row in existing:
+        row.invalid_at = now
+
+    entities = db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.merged_into_id.is_(None),
+            Entity.is_self.is_(False),
+        )
+    ).all()
+    by_room: dict[str, list[Entity]] = defaultdict(list)
+    for ent in entities:
+        by_room[ent.room or "Personal"].append(ent)
+
+    written = 0
+    for room, members in by_room.items():
+        if not members:
+            continue
+        members = sorted(members, key=lambda e: float(e.strength or 1.0), reverse=True)[:12]
+        names = ", ".join(e.canonical_name for e in members[:8])
+        summary = f"{room} currently clusters around {names}."
+        db.add(
+            CommunitySummary(
+                id=str(uuid4()),
+                user_id=user_id,
+                room=room,
+                entity_ids=[e.id for e in members],
+                summary=summary,
+                strength=sum(float(e.strength or 1.0) for e in members) / max(len(members), 1),
+                valid_from=now,
+            )
+        )
+        written += 1
+    db.commit()
+    return written

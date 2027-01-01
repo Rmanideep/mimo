@@ -54,13 +54,16 @@ class Source(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True)
     client_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    source_type: Mapped[str] = mapped_column(String(24), nullable=False)  # voice | text | photo | document
+    source_type: Mapped[str] = mapped_column(String(24), nullable=False)  # voice | text | photo | document | chat
     title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     storage_uri: Mapped[str | None] = mapped_column(Text, nullable=True)
     mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    original_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     transcript_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    supersedes_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("sources.id"), nullable=True, index=True)
+    superseded_by_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     transcript_segments: Mapped[list | None] = mapped_column(JSON, nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
@@ -140,6 +143,10 @@ class Entity(Base):
     latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     merged_into_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("entities.id"), nullable=True)
+    embedding: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    room: Mapped[str] = mapped_column(String(32), default="Personal", index=True, nullable=False)
+    strength: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    mention_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
@@ -164,6 +171,9 @@ class Fact(Base):
     confidence: Mapped[float] = mapped_column(Float, default=0.9, nullable=False)
     valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invalid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    strength: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_id: Mapped[str] = mapped_column(String(36), ForeignKey("sources.id", ondelete="CASCADE"), index=True)
     memory_unit_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("memory_units.id", ondelete="CASCADE"), nullable=True
@@ -189,6 +199,9 @@ class Relationship(Base):
     confidence: Mapped[float] = mapped_column(Float, default=0.9, nullable=False)
     valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invalid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    strength: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_id: Mapped[str] = mapped_column(String(36), ForeignKey("sources.id", ondelete="CASCADE"), index=True)
     memory_unit_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("memory_units.id", ondelete="CASCADE"), nullable=True
@@ -341,9 +354,49 @@ class MemoryLink(Base):
     )
     link_type: Mapped[str] = mapped_column(
         String(32), default="shared_entity", nullable=False
-    )  # shared_entity | semantic_neighbor | state_update
+    )  # shared_entity | semantic_neighbor | state_update | ASSOCIATED_WITH | EXTENDS
     weight: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
     reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    connection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class CommunitySummary(Base):
+    """High-level summary of a tightly connected entity cluster in one memory room."""
+
+    __tablename__ = "community_summaries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    room: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    entity_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    strength: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    invalid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class GraphLink(Base):
+    """A keyword on a fact, linked to the memory it was taken from."""
+
+    __tablename__ = "graph_links"
+    __table_args__ = (
+        UniqueConstraint("fact_id", "keyword", name="uq_graph_link_fact_keyword"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    keyword: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
+    fact_id: Mapped[str] = mapped_column(String(36), ForeignKey("facts.id", ondelete="CASCADE"), index=True)
+    entity_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("entities.id", ondelete="SET NULL"), nullable=True
+    )
+    source_id: Mapped[str] = mapped_column(String(36), ForeignKey("sources.id", ondelete="CASCADE"), index=True)
+    memory_unit_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("memory_units.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 

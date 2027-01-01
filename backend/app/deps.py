@@ -37,9 +37,8 @@ def verify_token(token: str) -> str | None:
 
 def get_current_user_id(
     authorization: str | None = Header(default=None),
-    x_user_id: str | None = Header(default=None),
 ) -> str:
-    """Resolve the active user_id from Bearer token, X-User-Id header, or local founder default."""
+    """Resolve the active user from a bearer token, or the local founder when none is sent."""
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
         uid = verify_token(token)
@@ -49,6 +48,4 @@ def get_current_user_id(
                 detail="Invalid or expired session token",
             )
         return uid
-    if x_user_id and x_user_id.strip():
-        return x_user_id.strip()
     return settings.default_user_id

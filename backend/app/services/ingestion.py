@@ -7,11 +7,12 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import SessionLocal, fts_delete_by_unit_ids
+from app.database import SessionLocal, fts_delete_by_unit_ids, fts_delete_source, fts_upsert_source
 from app.models import (
     Entity,
     Event,
     Fact,
+    GraphLink,
     IdentityCandidate,
     Interpretation,
     MemoryLink,
@@ -53,8 +54,10 @@ def to_memory_read(source: Source) -> MemoryRead:
         title=source.title,
         mime_type=source.mime_type,
         duration_seconds=source.duration_seconds,
+        original_text=source.original_text or source.raw_text or source.transcript_text,
         raw_text=source.raw_text,
         transcript_text=source.transcript_text,
+        supersedes_id=source.supersedes_id,
         transcript_segments=source.transcript_segments,
         has_audio=has_audio,
         audio_url=f"/api/v1/memories/{source.id}/audio" if has_audio else None,
@@ -94,6 +97,7 @@ def create_text_memory(db: Session, user_id: str, payload: TextMemoryCreate) -> 
         client_id=payload.client_id,
         source_type="text",
         title=payload.title,
+        original_text=payload.raw_text,
         raw_text=payload.raw_text,
         content_hash=compute_sha256(payload.raw_text.encode("utf-8")),
         recorded_at=payload.recorded_at or datetime.now(timezone.utc),
@@ -108,6 +112,18 @@ def create_text_memory(db: Session, user_id: str, payload: TextMemoryCreate) -> 
     db.add(source)
     db.commit()
     db.refresh(source)
+    fts_upsert_source(
+        db,
+        source.id,
+        user_id,
+        source.title,
+        source.original_text,
+        source.transcript_text,
+    )
+    from app.services.learning import absorb_record
+
+    absorb_record(db, user_id, source.raw_text or "", source.id)
+    db.commit()
     return source
 
 
@@ -195,14 +211,33 @@ def run_transcription_job(source_id: str) -> None:
         try:
             result = transcribe_audio_file(audio_path)
             if not result.text or not result.text.strip():
-                if source.storage_uri:
-                    delete_stored_file(source.storage_uri, secure_wipe=True)
-                db.delete(source)
+                source.processing_status = "failed"
+                source.processing_error = "Transcription produced no text"
+                db.add(
+                    ProcessingRun(
+                        source_id=source.id,
+                        stage="transcribe",
+                        model_name=result.model_name,
+                        status="failed",
+                        error_message="empty transcript",
+                        duration_ms=result.duration_ms,
+                    )
+                )
                 db.commit()
                 return
             source.transcript_text = result.text
+            if not source.original_text:
+                source.original_text = result.text
             source.transcript_segments = result.segments
             source.processing_status = "transcribed"
+            fts_upsert_source(
+                db,
+                source.id,
+                source.user_id,
+                source.title,
+                source.original_text,
+                source.transcript_text,
+            )
             if not settings.keep_voice_audio and source.storage_uri:
                 delete_stored_file(source.storage_uri, secure_wipe=True)
                 source.storage_uri = None
@@ -217,7 +252,9 @@ def run_transcription_job(source_id: str) -> None:
             )
             db.commit()
             if settings.auto_extract:
-                extract_source_knowledge(db, source)
+                from app.services.cognify import run_cognify
+
+                run_cognify(db, source)
         except WhisperUnavailableError as exc:
             source.processing_status = "pending"
             source.processing_error = str(exc)
@@ -312,6 +349,7 @@ def reset_source_knowledge_graph(db: Session, user_id: str, source_id: str) -> N
             select(MemoryUnit.id).where(MemoryUnit.user_id == user_id, MemoryUnit.source_id == source_id)
         ).all()
     )
+    fts_delete_source(db, source_id)
     if unit_ids:
         fts_delete_by_unit_ids(db, unit_ids)
         for link in db.scalars(
@@ -326,7 +364,7 @@ def reset_source_knowledge_graph(db: Session, user_id: str, source_id: str) -> N
         ).all():
             db.delete(mue)
 
-    for model_cls in (Fact, Relationship, Event, Reminder, IdentityCandidate, MemoryUnit):
+    for model_cls in (GraphLink, Fact, Relationship, Event, Reminder, IdentityCandidate, MemoryUnit):
         for row in db.scalars(
             select(model_cls).where(model_cls.user_id == user_id, model_cls.source_id == source_id)
         ).all():
@@ -400,6 +438,8 @@ def run_extraction_job(source_id: str) -> None:
         source = db.get(Source, source_id)
         if source is None or source.deleted_at is not None:
             return
-        extract_source_knowledge(db, source)
+        from app.services.cognify import run_cognify
+
+        run_cognify(db, source)
     finally:
         db.close()

@@ -59,20 +59,21 @@ def test_text_capture_and_idempotency(client: TestClient):
         "title": "Hyderabad tournament",
         "raw_text": "I met Rahul at a basketball tournament in Hyderabad. He works at Microsoft.",
     }
-    first = client.post("/api/v1/memories/text", json=payload)
-    assert first.status_code == 201
-    data = first.json()
-    assert data["raw_text"] == payload["raw_text"]
-    assert data["processing_status"] == "transcribed"
+    with patch("app.routers.memories.run_extraction_job"):
+        first = client.post("/api/v1/memories/text", json=payload)
+        assert first.status_code == 201
+        data = first.json()
+        assert data["raw_text"] == payload["raw_text"]
+        assert data["processing_status"] == "transcribed"
 
-    # Retrying with the same client_id must not create a duplicate
-    second = client.post("/api/v1/memories/text", json=payload)
-    assert second.status_code == 201
-    assert second.json()["id"] == data["id"]
+        # Retrying with the same client_id must not create a duplicate
+        second = client.post("/api/v1/memories/text", json=payload)
+        assert second.status_code == 201
+        assert second.json()["id"] == data["id"]
 
-    listing = client.get("/api/v1/memories")
-    assert listing.status_code == 200
-    assert listing.json()["total"] == 1
+        listing = client.get("/api/v1/memories")
+        assert listing.status_code == 200
+        assert listing.json()["total"] == 1
 
 
 def test_voice_capture_transcribes_and_wipes_audio(client: TestClient):
