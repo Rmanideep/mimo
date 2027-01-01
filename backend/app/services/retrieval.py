@@ -721,6 +721,185 @@ def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
     return None
 
 
+def _cite_sources(sources: list[Source], epistemic_status: str = "stated") -> list[EvidenceCitation]:
+    citations: list[EvidenceCitation] = []
+    seen: set[str] = set()
+    for source in sources:
+        if source.id in seen:
+            continue
+        seen.add(source.id)
+        excerpt = (source.original_text or source.raw_text or source.transcript_text or "")[:280]
+        citations.append(
+            EvidenceCitation(
+                source_id=source.id,
+                source_type=source.source_type,
+                recorded_at=source.recorded_at,
+                excerpt=excerpt,
+                epistemic_status=epistemic_status,
+            )
+        )
+    return citations
+
+
+def _self_entity(db: Session, user_id: str) -> Entity | None:
+    return db.scalar(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.is_self.is_(True),
+            Entity.merged_into_id.is_(None),
+        )
+    )
+
+
+def _current_self_facts(db: Session, user_id: str) -> list[tuple[Fact, Source]]:
+    self_ent = _self_entity(db, user_id)
+    if self_ent is None:
+        return []
+    visible = visible_source_ids(db, user_id)
+    rows: list[tuple[Fact, Source]] = []
+    facts = db.scalars(
+        select(Fact).where(
+            Fact.user_id == user_id,
+            Fact.subject_entity_id == self_ent.id,
+            Fact.valid_until.is_(None),
+            Fact.epistemic_status.in_(("stated", "extracted")),
+        )
+    ).all()
+    for fact in facts:
+        if fact.source_id not in visible:
+            continue
+        source = db.get(Source, fact.source_id)
+        if source is None or source.deleted_at is not None or source.superseded_by_id is not None:
+            continue
+        rows.append((fact, source))
+    return rows
+
+
+_LIKE_PREDICATES = {
+    "like",
+    "likes",
+    "interest",
+    "interest_in",
+    "enjoys",
+    "loves",
+    "favorite",
+    "preference",
+    "likes_to",
+}
+_PERSONALITY_PREDICATES = {"personality_trait", "has_trait", "trait", "personality", "character"}
+
+
+def _asks_likes(question: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(what do i like|what are my likes|my likes|what i like|things i like)\b",
+            question.lower(),
+        )
+    )
+
+
+def _asks_own_personality(question: str) -> bool:
+    low = question.lower()
+    return bool(re.search(r"\bpersonalit", low)) and bool(
+        re.search(r"\b(my|me|i|myself)\b", low)
+    )
+
+
+def _direct_graph_answer(db: Session, user_id: str, question: str) -> AskResponse | None:
+    """Answer the questions the graph can settle without another model pass."""
+    role_match = re.search(
+        r"\b(?:who is|who'?s)\s+my\s+(grandmother|grandma|grandfather|grandpa|mother|mom|father|dad|brother|sister|girlfriend|boyfriend|wife|husband)\b",
+        question.lower(),
+    )
+    if role_match:
+        family = _direct_life_answer(db, user_id, question)
+        if family and not family.startswith("There's no record"):
+            asked = role_match.group(1)
+            rel_sources: list[Source] = []
+            self_ent = _self_entity(db, user_id)
+            if self_ent is not None:
+                visible = visible_source_ids(db, user_id)
+                rels = db.scalars(
+                    select(Relationship).where(
+                        Relationship.user_id == user_id,
+                        Relationship.valid_until.is_(None),
+                        or_(
+                            Relationship.from_entity_id == self_ent.id,
+                            Relationship.to_entity_id == self_ent.id,
+                        ),
+                    )
+                ).all()
+                for rel in rels:
+                    if rel.source_id not in visible or not _roles_match(rel.relation_type, {asked}):
+                        continue
+                    source = db.get(Source, rel.source_id)
+                    if source is not None:
+                        rel_sources.append(source)
+            return AskResponse(
+                answer=_polish_answer(family),
+                status="answered",
+                citations=_cite_sources(rel_sources),
+            )
+
+    if _asks_likes(question):
+        likes: list[str] = []
+        sources: list[Source] = []
+        for fact, source in _current_self_facts(db, user_id):
+            pred = fact.predicate.lower()
+            if pred not in _LIKE_PREDICATES and not pred.startswith(("favorite_", "favourite_", "likes_")):
+                continue
+            value = (fact.object_value or "").strip()
+            if not value or value in likes or value.lower() in {"her", "him", "them", "it", "she", "he", "they"}:
+                continue
+            record = source.raw_text or source.transcript_text or ""
+            if pred in {"like", "likes"} or pred.startswith("likes_"):
+                if not fully_supported(value, record):
+                    continue
+            likes.append(value)
+            sources.append(source)
+        if not likes:
+            return AskResponse(
+                answer="There's no like recorded for you.",
+                status="not_found",
+                citations=[],
+            )
+        return AskResponse(
+            answer=_polish_answer(f"You like {_and_join(likes)}."),
+            status="answered",
+            citations=_cite_sources(sources),
+        )
+
+    if _asks_own_personality(question):
+        traits: list[str] = []
+        sources: list[Source] = []
+        for fact, source in _current_self_facts(db, user_id):
+            pred = fact.predicate.lower()
+            if pred not in _PERSONALITY_PREDICATES and "personal" not in pred:
+                continue
+            value = (fact.object_value or "").strip().rstrip(".")
+            if not value or value.lower() in {item.lower() for item in traits}:
+                continue
+            traits.append(value)
+            sources.append(source)
+        if not traits:
+            return AskResponse(
+                answer="There's no personality recorded for you.",
+                status="not_found",
+                citations=[],
+            )
+        sentence = (
+            f"Your personality is {traits[0]}."
+            if len(traits) == 1
+            else f"Your personality is {_and_join(traits)}."
+        )
+        return AskResponse(
+            answer=_polish_answer(sentence),
+            status="answered",
+            citations=_cite_sources(sources),
+        )
+    return None
+
+
 _MONTHS = {
     "january": "january", "jan": "january",
     "february": "february", "feb": "february",
@@ -795,8 +974,16 @@ _WORD_GROUPS = (
 def _word_group(word: str) -> set[str]:
     for group in _WORD_GROUPS:
         if word in group:
-            return group
+            return set(group)
+    for group in _ROLE_GROUPS:
+        if word in group:
+            return set(group)
     return {word}
+
+
+def _term_recorded(text: str, term: str) -> bool:
+    """True when the text has this word, or another word that means the same role."""
+    return any(_text_term_hits(text, [synonym]) > 0 for synonym in _word_group(term))
 
 
 def _touches(words: list[str], text: str) -> bool:
@@ -2750,11 +2937,12 @@ def _stem(word: str) -> str:
 
 def _keyword_hit(term: str, keyword: str) -> bool:
     words = keyword.split() if " " in keyword else [keyword]
-    for word in words:
-        if _words_align(term, word):
-            return True
-        if _stem(term) == _stem(word) and len(_stem(term)) >= 4:
-            return True
+    for synonym in _word_group(term):
+        for word in words:
+            if _words_align(synonym, word):
+                return True
+            if _stem(synonym) == _stem(word) and len(_stem(synonym)) >= 4:
+                return True
     return False
 
 
@@ -2866,7 +3054,9 @@ def _records_from_graph(
         if temporal_intent is not None and temporal_intent.mode == "current" and rel.valid_until is not None:
             continue
         role_words = [word for word in rel.relation_type.lower().replace("_", " ").split() if word]
-        role_hit = any(_keyword_hit(term, word) for term in specific for word in role_words)
+        role_hit = _roles_match(rel.relation_type, set(specific)) or any(
+            _keyword_hit(term, word) for term in specific for word in role_words
+        )
         on_person = rel.from_entity_id in asked_ids or rel.to_entity_id in asked_ids
         if locked_source_ids or role_hit or (on_person and not specific):
             rel_rows.append((rel.source_id, rel.from_entity_id, rel.to_entity_id, rel.relation_type))
@@ -3237,6 +3427,9 @@ def _owner_llm(db: Session, user_id: str) -> tuple[str | None, str | None, str |
     owner = db.get(User, user_id)
     prefs = (owner.settings_json or {}) if owner else {}
     name = owner.display_name.strip() if owner and owner.display_name else None
+    env = (settings.llm_provider or "auto").strip().lower()
+    if env == "openrouter":
+        return name, "openrouter", None
     return name, prefs.get("llm_provider") or None, prefs.get("llm_model") or None
 
 
@@ -3381,6 +3574,10 @@ def answer_question(
     described = _describe_person_reply(db, user_id, question, history)
     if described:
         return described
+
+    settled = _direct_graph_answer(db, user_id, question)
+    if settled:
+        return settled
 
     temporal_intent = _parse_temporal_intent(question)
     terms = _extract_query_terms(question)
@@ -4117,7 +4314,7 @@ def answer_question(
         and not follow_on
     ):
         joined = "\n".join(evidence_blocks)
-        if any(_text_term_hits(joined, [term]) == 0 for term in rare_terms):
+        if any(not _term_recorded(joined, term) for term in rare_terms):
             evidence_blocks = []
 
     if re.search(r"\b(my birthday|when was i born|my date of birth)\b", question.lower()):

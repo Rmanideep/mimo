@@ -342,8 +342,8 @@ def extract_structured_memory(
 ) -> dict[str, Any]:
     """Extract structured memory units with the LangGraph extraction pipeline.
 
-    Gemini is the only model. A local model is not a fallback. provider and model
-    are accepted so older callers keep working; extraction always walks the free-tier list.
+    OpenRouter is used when LLM_PROVIDER is openrouter and a key is set.
+    provider and model are accepted so older callers keep working.
     """
     del provider, model
     from app.services.brain import run_extraction

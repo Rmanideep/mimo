@@ -237,7 +237,37 @@ def _extract_structure_node(state: ExtractState) -> dict[str, Any]:
     return {"payload": _parse_json_lenient(content)}
 
 
+_UNIT_KEYS = (
+    "content_text",
+    "knowledge_domain",
+    "importance",
+    "raw_time_phrase",
+    "time_precision",
+    "event_time_iso",
+    "entities",
+    "facts",
+    "relationships",
+    "events",
+    "reminders",
+)
+
+
+def _normalize_extraction_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
+    """Accept a wrapped list, one bare unit, or a single unit object."""
+    if not isinstance(payload, dict):
+        return {"memory_units": []}
+    units = payload.get("memory_units")
+    if isinstance(units, dict):
+        return {"memory_units": [units]}
+    if isinstance(units, list):
+        return {"memory_units": [unit for unit in units if isinstance(unit, dict)]}
+    if payload.get("content_text") or payload.get("facts") or payload.get("entities"):
+        return {"memory_units": [{key: payload.get(key) for key in _UNIT_KEYS}]}
+    return {"memory_units": []}
+
+
 def _drop_unsupported(payload: dict[str, Any], record: str) -> dict[str, Any]:
+    payload = _normalize_extraction_payload(payload)
     units = []
     for unit in payload.get("memory_units") or []:
         if not isinstance(unit, dict):
@@ -323,7 +353,7 @@ def _mark_wishes(payload: dict[str, Any], claims: list[str]) -> dict[str, Any]:
 def _cover_claims_node(state: ExtractState) -> dict[str, Any]:
     text = state.get("text") or ""
     claims = state.get("claims") or split_claims(text)
-    payload = state.get("payload") if isinstance(state.get("payload"), dict) else {"memory_units": []}
+    payload = _normalize_extraction_payload(state.get("payload") if isinstance(state.get("payload"), dict) else None)
     payload = _drop_unsupported(payload, text)
     payload = _drop_wish_only_roles(payload, claims)
     payload = _mark_wishes(payload, claims)
@@ -332,7 +362,7 @@ def _cover_claims_node(state: ExtractState) -> dict[str, Any]:
         units = []
         payload["memory_units"] = units
     person = _named_person(text)
-    blob = json.dumps(payload)
+    blob = json.dumps(units)
     for claim in claims:
         if _claim_covered(claim, blob):
             continue
@@ -357,7 +387,7 @@ def _cover_claims_node(state: ExtractState) -> dict[str, Any]:
                 "reminders": [{"title": claim.strip(" ."), "raw_time_phrase": None, "due_at_iso": None}] if reminder else [],
             }
         )
-        blob = json.dumps(payload)
+        blob = json.dumps(units)
     return {"payload": payload}
 
 
@@ -444,18 +474,31 @@ answer_graph = _build_answer_graph()
 
 def run_extraction(text: str, recorded_at_iso: str, recent_context: str | None = None) -> dict[str, Any]:
     """Run the note through split, extract, and cover. Returns the memory-unit payload."""
-    result = extraction_graph.invoke(
-        {
-            "text": text,
-            "recorded_at": recorded_at_iso,
-            "recent_context": recent_context or "",
+    payload: dict[str, Any] = {"memory_units": []}
+    for _attempt in range(2):
+        result = extraction_graph.invoke(
+            {
+                "text": text,
+                "recorded_at": recorded_at_iso,
+                "recent_context": recent_context or "",
+            }
+        )
+        payload = _normalize_extraction_payload(result.get("payload") if isinstance(result.get("payload"), dict) else None)
+        if payload.get("memory_units"):
+            return payload
+    if (text or "").strip():
+        return {
+            "memory_units": [{
+                "content_text": text.strip(),
+                "knowledge_domain": "mixed",
+                "entities": [],
+                "facts": [],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
         }
-    )
-    payload = result.get("payload")
-    if not isinstance(payload, dict):
-        return {"memory_units": []}
-    payload.setdefault("memory_units", [])
-    return payload
+    return {"memory_units": []}
 
 
 def run_answer(
