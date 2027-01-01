@@ -208,7 +208,8 @@ def test_expired_plan_is_not_treated_as_upcoming(client: TestClient):
 
     def fake_synth(question: str, evidence: list[str]) -> str:
         captured.append(evidence)
-        return "You planned a trip to Goa."
+        joined = "\n".join(evidence)
+        return joined[:240] if joined.strip() else "I couldn't find a record of that in your memories."
 
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
