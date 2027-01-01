@@ -100,6 +100,35 @@ def _run_safe_migrations() -> None:
             conn.execute(text("UPDATE entities SET room = COALESCE(room, 'Personal')"))
             conn.execute(text("UPDATE entities SET strength = COALESCE(strength, 1.0)"))
             conn.execute(text("UPDATE entities SET mention_count = COALESCE(mention_count, 0)"))
+            # Recovered SQLite rows can store empty strings in JSON columns.
+            conn.execute(text("UPDATE sources SET transcript_segments = NULL WHERE transcript_segments = ''"))
+            conn.execute(text("UPDATE memory_units SET embedding = NULL WHERE embedding = ''"))
+            conn.execute(text("UPDATE entities SET embedding = NULL WHERE embedding = ''"))
+            conn.execute(text("UPDATE entities SET aliases = '[]' WHERE aliases = '' OR aliases IS NULL"))
+            conn.execute(
+                text(
+                    "UPDATE sources SET recorded_at = created_at "
+                    "WHERE (recorded_at IS NULL OR recorded_at = '' OR recorded_at NOT LIKE '____-__-__%') "
+                    "AND created_at LIKE '____-__-__%'"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE sources SET created_at = recorded_at "
+                    "WHERE (created_at IS NULL OR created_at = '' OR created_at NOT LIKE '____-__-__%') "
+                    "AND recorded_at LIKE '____-__-__%'"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE memory_units SET created_at = ("
+                    "SELECT COALESCE("
+                    "CASE WHEN sources.recorded_at LIKE '____-__-__%' THEN sources.recorded_at END, "
+                    "CASE WHEN sources.created_at LIKE '____-__-__%' THEN sources.created_at END"
+                    ") FROM sources WHERE sources.id = memory_units.source_id"
+                    ") WHERE created_at IS NULL OR created_at = '' OR created_at NOT LIKE '____-__-__%'"
+                )
+            )
     elif engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             for table, col, col_type in additive_columns:
