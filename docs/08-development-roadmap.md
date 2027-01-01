@@ -3,16 +3,16 @@
 > **Dependency Note:** Part 10's 6 stages are preserved and refined below so that **Offline Local Queue (reliability)** is built *inside* Milestone 1 (capture) rather than deferred to the very end, preventing any memory loss during early personal dogfooding.
 
 ## Milestone 1: Foundation & Personal Memory Capture
-- **Objective:** Capture voice and text memories reliably on mobile, preserve original audio/text immutably, transcribe audio, and browse/search raw memories.
+- **Objective:** Capture voice and text memories reliably on mobile, keep the note or transcript, transcribe speech, and browse/search saved memories.
 - **Features:**
   - Expo React Native app with Capture screen (voice + text) and Memory History/Detail screens.
   - Local SQLite offline capture queue + background retry upload with `client_id` & SHA-256 idempotency.
   - FastAPI backend + PostgreSQL schema (`users`, `sources`, `processing_runs`).
-  - Original audio storage + Whisper transcription + full-text search (`tsvector`).
+  - Whisper transcription + full-text search (`tsvector`). Audio files may be deleted after the transcript is saved.
 - **Technical Dependencies:** Decisions on local-server vs. cloud hosting and iOS vs. Android primary test device (Deliverable 9).
-- **Tasks:** Repo/monorepo setup, DB migrations, FastAPI upload/auth endpoints, Whisper integration, Expo audio recorder + SQLite queue, Memory Detail audio player.
-- **Expected Output:** Working personal mobile app where you can record/type anytime and replay/search every raw memory.
-- **Acceptance Criteria:** Zero lost recordings when airplane mode is toggled during capture; 100% original audio playback fidelity; verbatim transcript stored separately from raw text.
+- **Tasks:** Repo/monorepo setup, DB migrations, FastAPI upload/auth endpoints, Whisper integration, Expo voice capture + SQLite queue, Memory Detail transcript view.
+- **Expected Output:** Working personal mobile app where you can speak or type anytime and later read/search every saved memory.
+- **Acceptance Criteria:** Zero lost captures when airplane mode is toggled; verbatim transcript stored separately from raw text. Keeping or replaying audio is not required.
 - **Testing:** Unit tests for idempotency/hash deduplication; integration test for upload → transcribe → FTS query; manual offline/airplane-mode capture test.
 - **Estimated Complexity:** Medium.
 
@@ -26,7 +26,7 @@
 - **Technical Dependencies:** Milestone 1; local Ollama + Qwen evaluation benchmark on M4 16 GB.
 - **Tasks:** Pydantic extraction schemas, prompt engineering & eval suite on 20+ realistic sample memories, embedding worker, correction audit-trail API & UI.
 - **Expected Output:** Every captured memory is automatically broken into searchable units and structured facts without manual tagging.
-- **Acceptance Criteria:** Multi-topic recording creates linked units pointing to 1 source; *"going to Goa next week"* is stored as `planned`, not `occurred`; user correction updates fact while preserving original audio/transcript.
+- **Acceptance Criteria:** Multi-topic capture creates linked units pointing to 1 source; *"going to Goa next week"* is stored as `planned`, not `occurred`; user correction updates fact while preserving the original note or transcript.
 - **Testing:** Golden dataset regression tests for extraction accuracy; unit tests for `valid_from`/`valid_until` state transitions and source-deletion cascades.
 - **Estimated Complexity:** High.
 
@@ -63,7 +63,7 @@
   - Emerging `themes` and multi-source `interpretations` (with minimum evidence threshold).
   - Year-in-review / Historical Reconstruction queries (*"What was I like at 25?"*).
   - Photo & PDF document capture + text extraction.
-  - Full open-format export (JSON + Markdown + original media bundle) and automated backups.
+  - Full open-format export (JSON + Markdown of notes, transcripts, and profiles) and automated backups.
 - **Technical Dependencies:** Milestone 4 + accumulated real personal memories.
 - **Estimated Complexity:** Medium–High.
 

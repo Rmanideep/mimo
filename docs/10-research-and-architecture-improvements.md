@@ -38,13 +38,13 @@ This document synthesizes key academic and systems research on lifelong personal
 
 6. **FSFM (April 2026), RSPM / "Let Them Sleep" (Oct 2026) & Selective Forgetting Graph Framework (Aug 2026):**
    - Show that "grow-only" memory accumulates memory debt and degrades top-k retrieval over years.
-   - **Mimo Adaptation (Non-Destructive):** Mimo **never** deletes original `Source` recordings. Instead, an Ebbinghaus-inspired `retention_strength` score and `memory_tier` (`active | warm | cold_archive`) are computed during consolidation. Trivial unaccessed units decay to `cold_archive` (excluded from noisy everyday retrieval unless explicitly searched), while important or accessed memories are reinforced.
+   - **Mimo Adaptation (Non-Destructive):** Mimo **never** deletes original notes or transcripts. Voice audio may be discarded after transcription. An Ebbinghaus-inspired `retention_strength` score and `memory_tier` (`active | warm | cold_archive`) are computed during consolidation. Trivial unaccessed units decay to `cold_archive` (excluded from noisy everyday retrieval unless explicitly searched), while important or accessed memories are reinforced.
 7. **LightMem-Ego (`arXiv:2607.11487`, AAAI 2027 Demo):**
    - Aligns continuous/episodic multimodal streams from phones, watches, and wearables onto a shared timeline.
    - **Mimo Adaptation:** Added `capture_device` (`phone | watch | ring | glasses | desktop | web`) and `session_group_id` on `Source` so future watch/ring/glasses captures align seamlessly with phone memories.
 8. **Privacy-Preserving RAG & Cryptographic Deletion:**
    - Standard `DELETE` can leave dangling derived references (`Interpretation.supporting_source_ids`) or unzeroed media blocks.
-   - **Mimo Adaptation:** Permanent deletion now runs deterministic `purge_source_derived_knowledge` (scrubbing `Interpretation` provenance and retracting unsupported patterns) plus secure file zero-overwrite before unlinking original media.
+   - **Mimo Adaptation:** Permanent deletion now runs deterministic `purge_source_derived_knowledge` (scrubbing `Interpretation` provenance and retracting unsupported patterns) plus secure file zero-overwrite before unlinking any leftover media.
 
 ## 4. Alignment with Core Philosophy
 Every single upgrade above runs **deterministically inside the memory engine itself** (SQL + graph PageRank + RRF + temporal windows + Ebbinghaus tiering). The LLM remains strictly a framing layer used only after the memory engine has verified and ranked the exact evidence.

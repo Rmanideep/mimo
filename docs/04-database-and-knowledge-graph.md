@@ -30,15 +30,15 @@ Represents an account owner.
 - **Key fields:** `id (uuid PK)`, `email`, `created_at`, `settings (jsonb)`.
 
 ### 2. `sources` (Immutable Original Archive)
-Represents the raw input captured by the user (audio file, raw text note, photo, document).
-- **Why it exists:** Guarantees the original memory is never overwritten by AI summaries or edits.
-- **Key fields:** `id (uuid PK)`, `user_id (FK)`, `client_id (uuid, unique per user for idempotency)`, `source_type` (`voice | text | photo | document`), `storage_uri` (for media), `raw_text` (user-typed text), `transcript_text` (verbatim ASR output), `transcript_segments (jsonb with timestamps)`, `content_hash (sha256)`, `recorded_at (timestamptz)`, `captured_timezone`, `processing_status` (`pending | transcribed | extracted | failed`), `deleted_at`.
+Represents the kept input captured by the user (raw text note, voice transcript, later photo or document).
+- **Why it exists:** Guarantees the original note or transcript is never overwritten by AI summaries or edits. Voice audio may be deleted after `transcript_text` is saved.
+- **Key fields:** `id (uuid PK)`, `user_id (FK)`, `client_id (uuid, unique per user for idempotency)`, `source_type` (`voice | text | photo | document`), `storage_uri` (optional, not required for voice after transcription), `raw_text` (user-typed text), `transcript_text` (verbatim ASR output), `transcript_segments (jsonb with timestamps)`, `content_hash (sha256)`, `recorded_at (timestamptz)`, `captured_timezone`, `processing_status` (`pending | transcribed | extracted | failed`), `deleted_at`.
 - **Example:**
   ```json
   {
     "id": "src_01",
     "source_type": "voice",
-    "storage_uri": "vault/u1/2026/12/src_01.m4a",
+    "storage_uri": null,
     "transcript_text": "I met Rahul at a basketball tournament in Hyderabad. He works at Microsoft. He mentioned his cousin is a great cook.",
     "recorded_at": "2026-12-14T18:30:00+05:30",
     "processing_status": "extracted"

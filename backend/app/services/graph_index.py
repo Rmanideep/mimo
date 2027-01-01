@@ -10,7 +10,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Entity, Fact, GraphLink, Source
+from app.models import Entity, Fact, GraphLink, MemoryUnit, Source
 from app.services.lifecycle import visible_source_ids
 
 _SKIP = {
@@ -79,11 +79,22 @@ def refresh_graph_links(db: Session, user_id: str) -> None:
         ent.id: ent
         for ent in db.scalars(select(Entity).where(Entity.id.in_(ids))).all()
     } if ids else {}
+    live_units = {
+        unit_id
+        for unit_id in db.scalars(select(MemoryUnit.id).where(MemoryUnit.user_id == user_id)).all()
+    }
     seen: set[tuple[str, str]] = set()
     for fact in facts:
+        if fact.memory_unit_id and fact.memory_unit_id not in live_units:
+            fact.memory_unit_id = None
         subject = entities.get(fact.subject_entity_id)
+        if subject is None:
+            continue
         obj = entities.get(fact.object_entity_id) if fact.object_entity_id else None
         anchor = _anchor(subject, obj)
+        entity_id = anchor.id if anchor is not None else fact.subject_entity_id
+        if entity_id not in entities:
+            entity_id = None
         for keyword in _keywords(fact, subject, obj):
             key = (fact.id, keyword)
             if key in seen:
@@ -95,7 +106,7 @@ def refresh_graph_links(db: Session, user_id: str) -> None:
                     user_id=user_id,
                     keyword=keyword,
                     fact_id=fact.id,
-                    entity_id=anchor.id if anchor is not None else fact.subject_entity_id,
+                    entity_id=entity_id,
                     source_id=fact.source_id,
                     memory_unit_id=fact.memory_unit_id,
                 )
