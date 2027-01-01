@@ -7,6 +7,7 @@ from app.services.profile_canon import (
     proposed_profile_facts,
     relation_is_grounded,
     self_portrait_lines,
+    sentences_about,
     span_about,
 )
 
@@ -35,6 +36,16 @@ def test_hemanth_keeps_the_delhi_girlfriend_as_one_line():
     assert ("has_trait", "witty") in facts
     assert ("has_trait", "funny") in facts
     assert all(predicate != "preparing_for" for predicate, _value in facts)
+
+
+def test_best_friend_does_not_spill_onto_the_next_person():
+    note = "My best friend is Jathin. Hemanth is my friend and a pilot."
+    names = ["Jathin", "Hemanth"]
+    assert "best friend" in sentences_about("Jathin", [note], names).lower()
+    assert "best friend" not in sentences_about("Hemanth", [note], names).lower()
+    assert "friend" in sentences_about("Hemanth", [note], names).lower()
+    grandma = "My grandma is staying at our home. Her name is Sanyasamma. She is short."
+    assert "grandma" in sentences_about("Sanyasamma", [grandma], ["Sanyasamma"]).lower()
 
 
 def test_a_role_is_kept_only_when_the_note_says_it():
