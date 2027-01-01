@@ -11,6 +11,7 @@ import {
   View,
 } from "react-native";
 
+import { ExperienceTag } from "./ExperienceTag";
 import { theme } from "../theme";
 import { LocalMemoryItem } from "../types";
 import { feel } from "../utils/feel";
@@ -499,6 +500,7 @@ export function CircularCalendarBook({ memories, onSelectMemory }: Props) {
                       })}{" "}
                       · {item.sourceType.toUpperCase()}
                     </Text>
+                    <ExperienceTag memory={item} />
                     {item.title ? <Text style={styles.entryTitle}>{item.title}</Text> : null}
                     <Text style={styles.entryBody}>
                       {item.rawText ||
