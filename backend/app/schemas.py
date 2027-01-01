@@ -71,8 +71,10 @@ class MemoryRead(BaseModel):
     title: str | None = None
     mime_type: str | None = None
     duration_seconds: float | None = None
+    original_text: str | None = None
     raw_text: str | None = None
     transcript_text: str | None = None
+    supersedes_id: str | None = None
     transcript_segments: list[TranscriptSegment] | None = None
     has_audio: bool = False
     audio_url: str | None = None
@@ -126,6 +128,9 @@ class EntityRead(BaseModel):
     avatar_url: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+    room: str = "Personal"
+    strength: float = 1.0
+    mention_count: int = 0
     created_at: UTCDatetime
 
 
@@ -161,6 +166,9 @@ class FactRead(BaseModel):
     confidence: float
     valid_from: UTCDatetime
     valid_until: UTCDatetime | None = None
+    invalid_at: UTCDatetime | None = None
+    strength: float = 1.0
+    reason: str | None = None
     source_id: str
     memory_unit_id: str | None = None
 
@@ -178,6 +186,9 @@ class RelationshipRead(BaseModel):
     confidence: float
     valid_from: UTCDatetime
     valid_until: UTCDatetime | None = None
+    invalid_at: UTCDatetime | None = None
+    strength: float = 1.0
+    reason: str | None = None
     source_id: str
 
 
@@ -312,6 +323,59 @@ class RelatedMemoryRead(BaseModel):
     link_type: str
     weight: float
     reason: str | None = None
+    connection_reason: str | None = None
+    hop_path: list[str] = Field(default_factory=list)
+
+
+class NeighborhoodNode(BaseModel):
+    """One entity reached while walking a neighborhood."""
+
+    id: str
+    canonical_name: str
+    entity_type: str
+    room: str = "Personal"
+    hop: int
+
+
+class NeighborhoodEdge(BaseModel):
+    """One traversed fact or relationship, with the reason it exists."""
+
+    id: str
+    kind: str
+    source_id: str
+    target_id: str
+    relation_type: str
+    reason: str | None = None
+    strength: float = 1.0
+    valid_from: UTCDatetime | None = None
+    invalid_at: UTCDatetime | None = None
+    episode_id: str | None = None
+
+
+class NeighborhoodRead(BaseModel):
+    """2-hop graph neighborhood around an entity."""
+
+    entity: EntityRead
+    nodes: list[NeighborhoodNode]
+    edges: list[NeighborhoodEdge]
+
+
+class EdgeInspectRead(BaseModel):
+    """Why a fact or relationship is linked, with provenance."""
+
+    id: str
+    kind: str
+    relation_type: str
+    reason: str | None = None
+    connection_reason: str | None = None
+    strength: float = 1.0
+    confidence: float = 0.9
+    valid_from: UTCDatetime | None = None
+    invalid_at: UTCDatetime | None = None
+    episode_id: str | None = None
+    source_excerpt: str | None = None
+    from_name: str | None = None
+    to_name: str | None = None
 
 
 class ReminderRead(BaseModel):

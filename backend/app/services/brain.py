@@ -334,23 +334,9 @@ def _cover_claims_node(state: ExtractState) -> dict[str, Any]:
                 "knowledge_domain": "people" if subject != "SELF" else "self",
                 "importance": 0.5,
                 "entities": entities,
-                "facts": [
-                    {
-                        "subject": subject,
-                        "predicate": "intention" if wish else "detail",
-                        "object_value": claim.strip(" ."),
-                        "epistemic_status": "stated",
-                        "confidence": 0.9,
-                    }
-                ],
+                "facts": [],
                 "relationships": [],
-                "events": [
-                    {
-                        "title": claim.strip(" ."),
-                        "event_type": "intention" if wish else "experience",
-                        "status": "planned" if wish else "occurred",
-                    }
-                ],
+                "events": [],
                 "reminders": [{"title": claim.strip(" ."), "raw_time_phrase": None, "due_at_iso": None}] if reminder else [],
             }
         )

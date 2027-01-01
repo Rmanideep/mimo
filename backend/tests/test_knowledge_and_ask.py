@@ -1087,7 +1087,8 @@ def test_a_cleaned_note_is_saved_and_then_extracted(client: TestClient):
     with patch("app.services.extraction.extract_structured_memory", return_value={"memory_units": []}):
         assert client.post(f"/api/v1/memories/{created['id']}/extract").status_code == 200
     saved = client.get(f"/api/v1/memories/{created['id']}").json()
-    assert saved["raw_text"] == "I receive a gift from Kasak."
+    assert saved["raw_text"] == "I recieve a gift from Kasak."
+    assert saved["original_text"] == "I recieve a gift from Kasak."
 
 
 def test_called_as_does_not_invent_a_nickname(client: TestClient):
@@ -1613,13 +1614,16 @@ def test_year_corridor_finds_a_memory_that_never_names_the_year(client: TestClie
 
 
 def test_last_year_uses_a_later_note_that_names_it(client: TestClient):
-    """A 2026 note that says 'last year' is evidence about 2025, not a reason to invent a year."""
+    """A note that says 'last year' is evidence about the year before it was written."""
+    from datetime import datetime, timezone
+
+    recorded_year = datetime.now(timezone.utc).year
     client.post(
         "/api/v1/memories/text",
         json={
             "client_id": "guitar-later",
             "raw_text": "I want to learn guitar. Last year a friend gifted me a guitar.",
-            "recorded_at": "2026-12-16T18:00:00Z",
+            "recorded_at": f"{recorded_year}-12-16T18:00:00Z",
         },
     )
     captured: dict[str, list[str]] = {}

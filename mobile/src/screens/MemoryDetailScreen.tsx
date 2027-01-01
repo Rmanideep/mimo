@@ -16,7 +16,9 @@ import * as ImagePicker from "expo-image-picker";
 import { deleteLocalMemory, getServerUrl, saveLocalCapture } from "../db/localQueue";
 import {
   deleteRemoteMemory,
+  fetchRelatedMemories,
   fetchSourceKnowledge,
+  RelatedMemory,
   resolveDisambiguation,
   updateRemoteTextMemory,
   uploadMemoryPhoto,
@@ -40,6 +42,7 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
   );
 
   const [knowledge, setKnowledge] = useState<SourceKnowledge | null>(null);
+  const [related, setRelated] = useState<RelatedMemory[]>([]);
   const [photoUri, setPhotoUri] = useState<string | null>(memory.localPhotoUri ?? null);
 
   useEffect(() => {
@@ -59,6 +62,7 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
     try {
       const url = await getServerUrl();
       setKnowledge(await fetchSourceKnowledge(url, memory.serverId));
+      setRelated(await fetchRelatedMemories(url, memory.serverId));
     } catch {
       // Offline or not yet extracted
     }
@@ -113,10 +117,14 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
       if (memory.serverId) {
         try {
           const serverUrl = await getServerUrl();
-          await updateRemoteTextMemory(serverUrl, memory.serverId, {
+          const remote = await updateRemoteTextMemory(serverUrl, memory.serverId, {
             title: updated.title,
             ...(isVoice ? { transcript_text: trimmedText } : { raw_text: trimmedText }),
           });
+          updated.serverId = remote.id;
+          updated.rawText = remote.raw_text ?? updated.rawText;
+          updated.transcriptText = remote.transcript_text ?? updated.transcriptText;
+          await saveLocalCapture(updated);
         } catch {
           // Offline
         }
@@ -293,6 +301,22 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
             </View>
           ))}
 
+          {related.length > 0 ? (
+            <View style={styles.card}>
+              <Text style={styles.sectionLabel}>Connected memories</Text>
+              {related.map((item) => (
+                <View key={item.source.id} style={styles.relatedRow}>
+                  <Text style={styles.bodyText}>
+                    {item.source.raw_text || item.source.transcript_text || item.source.title || "Linked memory"}
+                  </Text>
+                  <Text style={styles.relatedReason}>
+                    {item.connection_reason || item.reason || item.link_type}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
           <Pressable style={styles.secondaryBtn} onPress={() => setEditing(true)}>
             <Text style={styles.secondaryBtnText}>
               {memory.sourceType === "text" ? "Edit Note" : "Edit Title"}
@@ -418,5 +442,15 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
     color: theme.colors.textPrimary,
+  },
+  relatedRow: {
+    gap: 4,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.border,
+  },
+  relatedReason: {
+    fontSize: 13,
+    color: theme.colors.textSecondary,
   },
 });

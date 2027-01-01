@@ -10,7 +10,8 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Entity, Fact, GraphLink
+from app.models import Entity, Fact, GraphLink, Source
+from app.services.lifecycle import visible_source_ids
 
 _SKIP = {
     "the", "and", "for", "with", "that", "this", "from", "was", "were", "are",
@@ -62,13 +63,14 @@ def refresh_graph_links(db: Session, user_id: str) -> None:
     for row in db.scalars(select(GraphLink).where(GraphLink.user_id == user_id)).all():
         db.delete(row)
     db.flush()
+    visible = visible_source_ids(db, user_id)
     facts = db.scalars(
         select(Fact).where(
             Fact.user_id == user_id,
-            Fact.valid_until.is_(None),
             Fact.epistemic_status.in_(("stated", "extracted")),
         )
     ).all()
+    facts = [fact for fact in facts if fact.source_id in visible]
     if not facts:
         return
     ids = {fact.subject_entity_id for fact in facts}

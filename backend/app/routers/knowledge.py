@@ -45,6 +45,10 @@ from app.schemas import (
     RelationshipRead,
     ReminderRead,
     ReminderUpdateRequest,
+    NeighborhoodRead,
+    NeighborhoodNode,
+    NeighborhoodEdge,
+    EdgeInspectRead,
 )
 from app.services.consolidation import consolidate_user_memories
 from app.services.ingestion import to_memory_read
@@ -77,7 +81,12 @@ def list_entities(
         filters.append(Entity.is_self.is_(False))
 
     rows = db.scalars(select(Entity).where(*filters).order_by(Entity.canonical_name.asc())).all()
-    return [EntityRead.model_validate(r) for r in rows]
+    from app.services.lifecycle import entity_has_visible_support
+
+    visible_rows = [
+        row for row in rows if row.is_self or entity_has_visible_support(db, user_id, row.id)
+    ]
+    return [EntityRead.model_validate(r) for r in visible_rows]
 
 
 @router.patch("/entities/{entity_id}", response_model=EntityRead)
@@ -267,6 +276,13 @@ def get_entity_detail(
         )
         .order_by(Fact.valid_from.asc())
     ).all()
+    facts = [
+        f
+        for f in facts
+        if (src := db.get(Source, f.source_id)) is not None
+        and src.deleted_at is None
+        and src.superseded_by_id is None
+    ]
 
     rels = db.scalars(
         select(Relationship).where(
@@ -513,6 +529,7 @@ def delete_fact(
     fact.epistemic_status = "retracted"
     if fact.valid_until is None:
         fact.valid_until = datetime.now(timezone.utc)
+    fact.invalid_at = fact.valid_until
     from app.services.graph_index import refresh_graph_links
 
     refresh_graph_links(db, user_id)
@@ -544,6 +561,7 @@ def delete_relationship(
     rel.epistemic_status = "retracted"
     if rel.valid_until is None:
         rel.valid_until = datetime.now(timezone.utc)
+    rel.invalid_at = rel.valid_until
     db.add(
         Correction(
             id=str(uuid4()),
@@ -699,6 +717,8 @@ def get_related_memories(
                 link_type=link.link_type,
                 weight=link.weight,
                 reason=link.reason,
+                connection_reason=link.connection_reason or link.reason,
+                hop_path=[source_id, other_src.id],
             )
 
     return list(related_by_source.values())
@@ -733,6 +753,9 @@ def get_self_profile(
 
         for f in self_facts:
             if f.valid_until is not None:
+                continue
+            proof = db.get(Source, f.source_id)
+            if proof is None or proof.deleted_at is not None or proof.superseded_by_id is not None:
                 continue
             pred = f.predicate.lower()
             if pred in {"like", "likes", "dislike", "dislikes"} or pred.startswith(("dislikes_", "likes_")):
@@ -1120,3 +1143,140 @@ def run_deep_cleanup(
     from app.services.consolidation import deep_cleanup_user_knowledge
 
     return deep_cleanup_user_knowledge(db, user_id)
+
+
+@router.get("/entities/{entity_id}/neighborhood", response_model=NeighborhoodRead)
+def get_entity_neighborhood(
+    entity_id: str,
+    hops: int = Query(default=2, ge=1, le=3),
+    include_historical: bool = Query(default=False),
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> NeighborhoodRead:
+    """Walk 2-3 hops from an entity and return the corridor with link reasons."""
+    from app.services.palace import _walk
+    from app.services.lifecycle import visible_source_ids
+
+    entity = db.get(Entity, entity_id)
+    if not entity or entity.user_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entity not found")
+    visible = visible_source_ids(db, user_id)
+    node_ids, facts, rels = _walk(
+        db,
+        user_id,
+        [entity_id],
+        hops=hops,
+        include_historical=include_historical,
+        visible=visible,
+    )
+    nodes = []
+    for nid in node_ids:
+        node = db.get(Entity, nid)
+        if node is None:
+            continue
+        nodes.append(
+            NeighborhoodNode(
+                id=node.id,
+                canonical_name=node.canonical_name,
+                entity_type=node.entity_type,
+                room=node.room or "Personal",
+                hop=0 if node.id == entity_id else 1,
+            )
+        )
+    edges = [
+        NeighborhoodEdge(
+            id=fact.id,
+            kind="fact",
+            source_id=fact.subject_entity_id,
+            target_id=fact.object_entity_id or fact.subject_entity_id,
+            relation_type=fact.predicate,
+            reason=fact.reason or fact.object_value,
+            strength=float(fact.strength or 1.0),
+            valid_from=fact.valid_from,
+            invalid_at=fact.invalid_at or fact.valid_until,
+            episode_id=fact.source_id,
+        )
+        for fact in facts
+    ]
+    edges.extend(
+        NeighborhoodEdge(
+            id=rel.id,
+            kind="relationship",
+            source_id=rel.from_entity_id,
+            target_id=rel.to_entity_id,
+            relation_type=rel.relation_type,
+            reason=rel.reason,
+            strength=float(rel.strength or 1.0),
+            valid_from=rel.valid_from,
+            invalid_at=rel.invalid_at or rel.valid_until,
+            episode_id=rel.source_id,
+        )
+        for rel in rels
+    )
+    return NeighborhoodRead(entity=EntityRead.model_validate(entity), nodes=nodes, edges=edges)
+
+
+@router.get("/edges/{edge_id}", response_model=EdgeInspectRead)
+def inspect_edge(
+    edge_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> EdgeInspectRead:
+    """Explain why a fact, relationship, or memory link exists."""
+    fact = db.get(Fact, edge_id)
+    if fact and fact.user_id == user_id:
+        subj = db.get(Entity, fact.subject_entity_id)
+        obj = db.get(Entity, fact.object_entity_id) if fact.object_entity_id else None
+        src = db.get(Source, fact.source_id)
+        excerpt = None
+        if src:
+            excerpt = (src.original_text or src.raw_text or src.transcript_text or "")[:280]
+        return EdgeInspectRead(
+            id=fact.id,
+            kind="fact",
+            relation_type=fact.predicate,
+            reason=fact.reason,
+            strength=float(fact.strength or 1.0),
+            confidence=fact.confidence,
+            valid_from=fact.valid_from,
+            invalid_at=fact.invalid_at or fact.valid_until,
+            episode_id=fact.source_id,
+            source_excerpt=excerpt,
+            from_name=subj.canonical_name if subj else None,
+            to_name=obj.canonical_name if obj else fact.object_value,
+        )
+    rel = db.get(Relationship, edge_id)
+    if rel and rel.user_id == user_id:
+        frm = db.get(Entity, rel.from_entity_id)
+        to = db.get(Entity, rel.to_entity_id)
+        src = db.get(Source, rel.source_id)
+        excerpt = None
+        if src:
+            excerpt = (src.original_text or src.raw_text or src.transcript_text or "")[:280]
+        return EdgeInspectRead(
+            id=rel.id,
+            kind="relationship",
+            relation_type=rel.relation_type,
+            reason=rel.reason,
+            strength=float(rel.strength or 1.0),
+            confidence=rel.confidence,
+            valid_from=rel.valid_from,
+            invalid_at=rel.invalid_at or rel.valid_until,
+            episode_id=rel.source_id,
+            source_excerpt=excerpt,
+            from_name=frm.canonical_name if frm else None,
+            to_name=to.canonical_name if to else None,
+        )
+    link = db.get(MemoryLink, edge_id)
+    if link and link.user_id == user_id:
+        return EdgeInspectRead(
+            id=link.id,
+            kind="memory_link",
+            relation_type=link.link_type,
+            reason=link.reason,
+            connection_reason=link.connection_reason or link.reason,
+            strength=float(link.weight or 0.5),
+            from_name=link.from_unit_id,
+            to_name=link.to_unit_id,
+        )
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Edge not found")

@@ -246,6 +246,14 @@ def _add_fact(db: Session, user_id: str, person: Entity, predicate: str, value: 
     for fact in existing:
         if fact.object_value.strip().lower() == value.strip().lower():
             return
+    from app.services.lifecycle import close_temporal_row
+
+    now = datetime.now(timezone.utc)
+    set_preds = {"like", "likes", "dislike", "dislikes", "owns", "habit", "has_trait"}
+    if predicate.lower() not in set_preds and not predicate.lower().startswith(("favorite_", "likes_")):
+        for fact in existing:
+            close_temporal_row(fact, now)
+            fact.reason = f"Superseded by {value.strip()}"
     db.add(
         Fact(
             id=str(uuid4()),
@@ -255,8 +263,10 @@ def _add_fact(db: Session, user_id: str, person: Entity, predicate: str, value: 
             object_value=value.strip(),
             epistemic_status="stated",
             confidence=1.0,
-            valid_from=datetime.now(timezone.utc),
+            valid_from=now,
             source_id=source_id,
+            strength=1.0,
+            reason=f"{predicate} = {value.strip()}",
         )
     )
 

@@ -42,6 +42,7 @@ from app.models import (
     User,
 )
 from app.services.graph_index import ensure_graph_links
+from app.services.lifecycle import visible_source_ids
 from app.schemas import AskResponse, ChatTurn, EntityRead, EvidenceCitation, PalaceStep
 from app.services.llm import (
     call_accepting,
@@ -259,7 +260,12 @@ def _year_corridor(db: Session, user_id: str, year: int) -> tuple[list[str], lis
 
     sources = db.scalars(
         select(Source)
-        .where(Source.user_id == user_id, Source.deleted_at.is_(None))
+        .where(
+            Source.user_id == user_id,
+            Source.deleted_at.is_(None),
+            Source.superseded_by_id.is_(None),
+            Source.source_type != "chat",
+        )
         .order_by(Source.recorded_at.asc())
     ).all()
     for src in sources:
@@ -317,7 +323,12 @@ def _year_mentions(
     mentions: list[tuple[Source, str, datetime]] = []
     sources = db.scalars(
         select(Source)
-        .where(Source.user_id == user_id, Source.deleted_at.is_(None))
+        .where(
+            Source.user_id == user_id,
+            Source.deleted_at.is_(None),
+            Source.superseded_by_id.is_(None),
+            Source.source_type != "chat",
+        )
         .order_by(Source.recorded_at.asc())
     ).all()
     for src in sources:
@@ -604,7 +615,10 @@ def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
                 or_(Relationship.from_entity_id == self_ent.id, Relationship.to_entity_id == self_ent.id),
             )
         ).all()
+        visible = visible_source_ids(db, user_id)
         for rel in rels:
+            if rel.source_id not in visible:
+                continue
             if not _roles_match(rel.relation_type, {asked}):
                 continue
             other_id = rel.to_entity_id if rel.from_entity_id == self_ent.id else rel.from_entity_id
@@ -634,7 +648,10 @@ def _direct_life_answer(db: Session, user_id: str, question: str) -> str | None:
                     or_(Relationship.from_entity_id == self_ent.id, Relationship.to_entity_id == self_ent.id),
                 )
             ).all()
+            visible = visible_source_ids(db, user_id)
             for rel in rels:
+                if rel.source_id not in visible:
+                    continue
                 if partner_words & set(rel.relation_type.lower().replace("_", " ").split()):
                     return None
         if "girlfriend" in low:
@@ -786,10 +803,18 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
             )
         ).all()
     )
+    visible = visible_source_ids(db, user_id)
+    facts = [fact for fact in facts if fact.source_id in visible]
+    rels = [rel for rel in rels if rel.source_id in visible]
     notes = [
         (source.raw_text or source.transcript_text or "").strip()
         for source in db.scalars(
-            select(Source).where(Source.user_id == user_id, Source.deleted_at.is_(None))
+            select(Source).where(
+                Source.user_id == user_id,
+                Source.deleted_at.is_(None),
+                Source.superseded_by_id.is_(None),
+                Source.source_type != "chat",
+            )
         ).all()
         if (source.raw_text or source.transcript_text or "").strip()
     ]
@@ -1057,7 +1082,11 @@ def _careful_answer(db: Session, user_id: str, question: str) -> str | None:
                 topic = topic_words[0]
                 return f"There's no record of a {topic}."
 
-    if re.search(r"\bwho\b", low) and not re.search(r"\bwho is my\b", low):
+    if (
+        re.search(r"\bwho\b", low)
+        and not re.search(r"\bwho is my\b", low)
+        and not re.search(r"\b(?:starring|starred|cast|actor|actress)\b", low)
+    ):
         who_words = _content_words(question, "who", "does", "did", "the", "a")
         if who_words and not (
             re.search(r"\b(called|calling|call)\b", low)
@@ -1509,16 +1538,23 @@ def _user_only_question(question: str, matched: list[Entity]) -> bool:
 def _keep_user_blocks(blocks: list[str]) -> list[str]:
     """A question about you only keeps facts recorded on you."""
     kept: list[str] = []
+    extras: list[str] = []
     for block in blocks:
         lowered = block.lower()
         if "fact:" in lowered:
             match = re.search(r"fact:\s+(\S+)", lowered)
-            if match and match.group(1) in {"self", "user"}:
+            if match and match.group(1) in {"self", "user", "you"}:
                 kept.append(block)
+            continue
+        if "relationship:" in lowered:
             continue
         if lowered.startswith("[profile:"):
             kept.append(block)
-    return kept
+            continue
+        extras.append(block)
+    if kept:
+        return kept
+    return extras or blocks
 
 
 def _personality_answer(question: str, blocks: list[str]) -> str | None:
@@ -1849,6 +1885,8 @@ def _run_personalized_pagerank(
         adj[v].append((u, weight))
 
     for rel in db.scalars(select(Relationship).where(Relationship.user_id == user_id)).all():
+        if rel.valid_until is not None:
+            continue
         add_undirected(f"e:{rel.from_entity_id}", f"e:{rel.to_entity_id}", rel.confidence)
 
     for mue in db.scalars(select(MemoryUnitEntity).where(MemoryUnitEntity.user_id == user_id)).all():
@@ -2077,6 +2115,8 @@ def _asks_when_recorded(question: str) -> bool:
     q = _plain_chat(question)
     if _CLOCK_NOW.fullmatch(q):
         return False
+    if re.search(r"\b(?:starring|starred|cast|watched|watch|movie|film)\b", q):
+        return False
     if q in {"time", "date", "when", "what time", "which time", "the time", "the date"}:
         return True
     return bool(
@@ -2143,10 +2183,13 @@ def _lock_to_cited(question: str, sources: list[Source]) -> bool:
 def _history_focus_words(history: list[ChatTurn] | None) -> list[str]:
     if not history:
         return []
+    words: list[str] = []
     for turn in reversed(history):
         if turn.role not in {"mimo", "assistant"}:
             continue
-        words = _subject_words(turn.text)
+        for word in _subject_words(turn.text):
+            if word not in words:
+                words.append(word)
         if words:
             return words
     return []
@@ -2171,6 +2214,8 @@ def _source_for_focus(db: Session, user_id: str, words: list[str]) -> Source | N
     filters = [
         Source.user_id == user_id,
         Source.deleted_at.is_(None),
+        Source.superseded_by_id.is_(None),
+        Source.source_type != "chat",
         *[Source.raw_text.ilike(f"%{word}%") for word in ranked[:4]],
     ]
     candidates = list(db.scalars(select(Source).where(*filters).limit(20)).all())
@@ -2178,6 +2223,8 @@ def _source_for_focus(db: Session, user_id: str, words: list[str]) -> Source | N
         filters = [
             Source.user_id == user_id,
             Source.deleted_at.is_(None),
+            Source.superseded_by_id.is_(None),
+            Source.source_type != "chat",
             Source.raw_text.ilike(f"%{ranked[0]}%"),
         ]
         candidates = list(db.scalars(select(Source).where(*filters).limit(20)).all())
@@ -2328,6 +2375,80 @@ def _focus_reply(
     return AskResponse(answer=spoken, status="answered", citations=citation)
 
 
+def _named_source_for_focus(
+    db: Session, user_id: str, current: Source, history: list[ChatTurn] | None
+) -> Source | None:
+    """When a later note names the same subject, answer from that naming note."""
+    words = _history_focus_words(history) or _subject_words(current.raw_text or "")
+    if not words:
+        return None
+    ranked = sorted(words, key=len, reverse=True)[:3]
+    rows = db.scalars(
+        select(Source).where(
+            Source.user_id == user_id,
+            Source.deleted_at.is_(None),
+            Source.superseded_by_id.is_(None),
+            Source.source_type != "chat",
+        )
+    ).all()
+    current_body = (current.raw_text or current.transcript_text or "").strip()
+    current_words = _subject_words(current_body)
+    best: Source | None = None
+    best_hits = 0
+    for source in rows:
+        body = (source.raw_text or source.transcript_text or "").strip()
+        if not _recorded_name(body):
+            continue
+        if current_words and _text_term_hits(body, current_words) < 1:
+            continue
+        hits = _text_term_hits(body, ranked or current_words)
+        if hits > best_hits:
+            best = source
+            best_hits = hits
+    return best if best_hits else None
+
+
+def _name_followup_answer(
+    db: Session, user_id: str, question: str, history: list[ChatTurn] | None
+) -> AskResponse | None:
+    """Answer 'what's his name' from the note already under discussion."""
+    if not history or not _asks_for_a_name(question):
+        return None
+    focused = _focus_reply(db, user_id, question, history)
+    if focused is not None:
+        return focused
+    source = None
+    cited = _owned_sources(db, user_id, _cited_source_ids(history))
+    if cited and _lock_to_cited(question, cited):
+        source = cited[0]
+    if source is None:
+        skip_focus = {"name", "names", "recorded"}
+        for turn in reversed(history):
+            words = [word for word in _subject_words(turn.text) if word not in skip_focus]
+            if not words:
+                continue
+            source = _source_for_focus(db, user_id, words)
+            if source is not None:
+                break
+    if source is None:
+        return None
+    last_mimo = next((turn.text for turn in reversed(history) if turn.role in {"mimo", "assistant"}), "")
+    if "no name recorded" not in last_mimo.lower():
+        named_source = _named_source_for_focus(db, user_id, source, history)
+        if named_source is not None:
+            source = named_source
+    citation = [_citation_for(source)]
+    body = (source.raw_text or source.transcript_text or "").strip()
+    recorded = _recorded_name(body)
+    if recorded:
+        q_low = question.lower()
+        whose = "Her" if re.search(r"\b(she|her|hers)\b", q_low) else (
+            "Their" if re.search(r"\b(they|them|their)\b", q_low) else "His"
+        )
+        return AskResponse(answer=f"{whose} name is {recorded}.", status="answered", citations=citation)
+    return AskResponse(answer=_missing_name_reply(question), status="not_found", citations=citation)
+
+
 def _when_recorded_answer(
     db: Session, user_id: str, question: str, history: list[ChatTurn] | None
 ) -> AskResponse | None:
@@ -2342,13 +2463,14 @@ def _when_recorded_answer(
         source = _source_for_focus(db, user_id, _topic_words(question))
         if source is None:
             source = _source_for_focus(db, user_id, _history_focus_words(history))
+        if source is None and history:
+            for turn in reversed(history):
+                if turn.role not in {"mimo", "assistant", "user"}:
+                    continue
+                source = _source_for_focus(db, user_id, _subject_words(turn.text))
+                if source is not None:
+                    break
     if source is None or source.recorded_at is None:
-        if history:
-            return AskResponse(
-                answer="I couldn't find when that memory was recorded.",
-                status="not_found",
-                citations=[],
-            )
         return None
     local = _ensure_utc(source.recorded_at).astimezone()
     day = f"{local.strftime('%B')} {local.day}, {local.year}"
@@ -2521,6 +2643,7 @@ def _records_from_graph(
     terms: list[str],
     matched_entities: list[Entity],
     locked_source_ids: set[str],
+    temporal_intent: TemporalIntent | None = None,
 ) -> list[str] | None:
     """Match question words to facts, then open the capture each fact came from.
 
@@ -2529,7 +2652,7 @@ def _records_from_graph(
     """
     ensure_graph_links(db, user_id)
     has_facts = db.scalar(
-        select(Fact.id).where(Fact.user_id == user_id, Fact.valid_until.is_(None)).limit(1)
+        select(Fact.id).where(Fact.user_id == user_id).limit(1)
     )
     if not has_facts:
         return None
@@ -2557,6 +2680,7 @@ def _records_from_graph(
             if any(_keyword_hit(term, link.keyword) for link in fact_links)
         }
         specific_hits = hits & set(specific)
+        rare_specific = [term for term in specific if len(term) >= 8]
         on_person = bool(entity_ids & asked_ids)
         on_locked = source_id in locked_source_ids
         if locked_source_ids:
@@ -2564,6 +2688,8 @@ def _records_from_graph(
                 continue
         elif specific:
             if not specific_hits:
+                continue
+            if rare_specific and not all(term in hits for term in rare_specific):
                 continue
         elif asked_ids:
             if not on_person and not hits:
@@ -2588,6 +2714,8 @@ def _records_from_graph(
     for rel in relationships:
         if locked_source_ids and rel.source_id not in locked_source_ids:
             continue
+        if temporal_intent is not None and temporal_intent.mode == "current" and rel.valid_until is not None:
+            continue
         role_words = [word for word in rel.relation_type.lower().replace("_", " ").split() if word]
         role_hit = any(_keyword_hit(term, word) for term in specific for word in role_words)
         on_person = rel.from_entity_id in asked_ids or rel.to_entity_id in asked_ids
@@ -2602,6 +2730,9 @@ def _records_from_graph(
         return None
 
     fact_rows = db.scalars(select(Fact).where(Fact.id.in_(chosen_ids))).all() if chosen_ids else []
+    if temporal_intent is not None:
+        fact_rows = [fact for fact in fact_rows if _fact_matches_temporal_intent(fact, temporal_intent)]
+        chosen_ids = [fact_id for fact_id in chosen_ids if fact_id in {fact.id for fact in fact_rows}]
     fact_by_id = {fact.id: fact for fact in fact_rows}
     entity_ids = {fact.subject_entity_id for fact in fact_rows}
     entity_ids.update(fact.object_entity_id for fact in fact_rows if fact.object_entity_id)
@@ -2617,7 +2748,12 @@ def _records_from_graph(
     sources = {
         source.id: source
         for source in db.scalars(
-            select(Source).where(Source.id.in_(source_ids), Source.deleted_at.is_(None))
+            select(Source).where(
+                Source.id.in_(source_ids),
+                Source.deleted_at.is_(None),
+                Source.superseded_by_id.is_(None),
+                Source.source_type != "chat",
+            )
         ).all()
     } if source_ids else {}
 
@@ -3008,6 +3144,28 @@ def answer_question(
         if target_date is None and re.search(r"\b(entire\s+day|whole\s+day|all\s+day)\b", question.lower()):
             target_date = datetime.now().astimezone().date()
 
+    movie_answer = _answer_from_keyword_links(db, user_id, question, history)
+    if movie_answer:
+        return movie_answer
+    careful = _careful_answer(db, user_id, question)
+    if careful:
+        return AskResponse(answer=careful, status="answered", citations=[])
+    direct = _direct_life_answer(db, user_id, question)
+    if direct:
+        return AskResponse(answer=direct, status="answered", citations=[])
+    when_recorded = _when_recorded_answer(db, user_id, question, history)
+    if when_recorded:
+        return when_recorded
+    named_followup = _name_followup_answer(db, user_id, question, history)
+    if named_followup:
+        return named_followup
+    focused = _focus_reply(db, user_id, question, history)
+    if focused:
+        return focused
+    described = _describe_person_reply(db, user_id, question, history)
+    if described:
+        return described
+
     temporal_intent = _parse_temporal_intent(question)
     terms = _extract_query_terms(question)
     for word in subject_words:
@@ -3051,7 +3209,6 @@ def answer_question(
         select(MemoryUnit)
         .where(MemoryUnit.user_id == user_id)
         .order_by(MemoryUnit.created_at.desc())
-        .limit(250)
     ).all()
     units_by_id = {u.id: u for u in recent_units}
     missing_ids = [uid for uid in candidate_ids if uid not in units_by_id]
@@ -3499,6 +3656,8 @@ def answer_question(
             .where(
                 Source.user_id == user_id,
                 Source.deleted_at.is_(None),
+                Source.superseded_by_id.is_(None),
+                Source.source_type != "chat",
             )
             .order_by(Source.recorded_at.asc())
         ).all()
@@ -3571,6 +3730,8 @@ def answer_question(
             .where(
                 Source.user_id == user_id,
                 Source.deleted_at.is_(None),
+                Source.superseded_by_id.is_(None),
+                Source.source_type != "chat",
                 Source.processing_status != "extracted",
             )
             .order_by(Source.recorded_at.desc())
@@ -3607,12 +3768,16 @@ def answer_question(
         terms,
         matched_entities,
         {source.id for source in cited_sources} if _lock_to_cited(question, cited_sources) else set(),
+        temporal_intent,
     )
+    from app.services.palace import locate_and_walk, merge_evidence
+
     if roster_question:
         evidence_blocks = roster_blocks
     elif place_question:
         evidence_blocks = place_blocks
-    elif linked is not None and (memory_query or follow_on):
+    elif linked and (memory_query or follow_on):
+        # Keyword vault hits stay the cited pack; an empty vault falls through to hybrid evidence.
         evidence_blocks = linked
     elif about_self:
         # "Tell me about myself" already gathered the user's own facts.
@@ -3620,16 +3785,39 @@ def answer_question(
     elif on_topic and (memory_query or follow_on or terms):
         evidence_blocks = on_topic
     elif memory_query or follow_on:
-        if not (asks_name and (has_pronoun or subject_words)):
+        palace = locate_and_walk(
+            db,
+            user_id,
+            question,
+            terms,
+            include_historical=temporal_intent.mode != "current",
+            hops=3,
+        )
+        palace_blocks = [
+            block
+            for block in palace.evidence_blocks
+            if not terms or _text_term_hits(block, terms) > 0
+        ]
+        if palace_blocks:
+            evidence_blocks = merge_evidence(evidence_blocks, palace_blocks)
+        elif not (asks_name and (has_pronoun or subject_words)):
             return AskResponse(
                 answer="I couldn't find a record of that in your memories.",
                 status="not_found",
                 citations=[],
             )
-        evidence_blocks = []
+        else:
+            evidence_blocks = []
     else:
         # A remark that is not a question must not be answered with a nearby note.
         evidence_blocks = []
+
+    if evidence_blocks and temporal_intent.mode == "current":
+        evidence_blocks = [
+            block
+            for block in evidence_blocks
+            if "Past fact:" not in block
+        ]
 
     if not roster_question and not place_question and linked is None and subject_words and (has_pronoun or asks_name or is_followup):
         evidence_blocks = [
@@ -3653,6 +3841,24 @@ def answer_question(
     if not roster_question and not place_question and linked is None:
         evidence_blocks = _vault_blocks(evidence_blocks, terms)
 
+    rare_terms = [term for term in terms if len(term) >= 8 and not re.fullmatch(r"(19|20)\d{2}", term)]
+    if (
+        evidence_blocks
+        and rare_terms
+        and _asked_person_birthday(question) is None
+        and not year_walk
+        and target_date is None
+        and not follow_on
+    ):
+        joined = "\n".join(evidence_blocks)
+        if any(_text_term_hits(joined, [term]) == 0 for term in rare_terms):
+            evidence_blocks = []
+
+    if re.search(r"\bpersonalit", question.lower()):
+        personality = _personality_answer(question, evidence_blocks)
+        if personality:
+            return AskResponse(answer=personality, status="answered", citations=[])
+
     if not evidence_blocks:
         if memory_query or follow_on:
             return AskResponse(
@@ -3662,32 +3868,53 @@ def answer_question(
             )
         return AskResponse(answer=_CLARIFY, status="not_found", citations=[])
 
+    evidence_text = "\n".join(evidence_blocks)
+    birthday = _birthday_reply(question, evidence_blocks, _alias_groups(db, user_id))
     owner = db.get(User, user_id)
     owner_prefs = (owner.settings_json or {}) if owner else {}
-    answer_text = call_accepting(
-        synthesize_grounded_answer,
-        question,
-        evidence_blocks,
-        history=history_dicts,
-        provider=owner_prefs.get("llm_provider") or None,
-        model=owner_prefs.get("llm_model") or None,
-    )
+    if birthday:
+        answer_text = birthday
+    else:
+        answer_text = call_accepting(
+            synthesize_grounded_answer,
+            question,
+            evidence_blocks,
+            history=history_dicts,
+            provider=owner_prefs.get("llm_provider") or None,
+            model=owner_prefs.get("llm_model") or None,
+        )
 
-    evidence_text = "\n".join(evidence_blocks)
+    conflicted = bool(
+        answer_text
+        and not birthday
+        and _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text)
+    )
     if (
         not answer_text
         or answer_text.startswith("Based on your recorded memories")
-        or _is_abstention(answer_text)
-        or _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text)
+        or (not birthday and _is_abstention(answer_text))
+        or conflicted
     ):
-        return AskResponse(
-            answer="I couldn't find a record of that in your memories.",
-            status="not_found",
-            citations=[],
-        )
+        spoken = _speak_record(evidence_blocks) if conflicted else ""
+        if spoken and not _answer_conflicts_with_record(db, user_id, question, spoken, evidence_text):
+            answer_text = spoken
+        else:
+            return AskResponse(
+                answer="I couldn't find a record of that in your memories.",
+                status="not_found",
+                citations=[],
+            )
     answer_text = _polish_answer(answer_text)
 
     used_source_ids = set(re.findall(r"\[([0-9a-fA-F-]{36})\]", evidence_text))
+    for source_id in used_source_ids:
+        if source_id in citations_by_source:
+            continue
+        source = db.get(Source, source_id)
+        if source is None or source.deleted_at is not None or source.source_type == "chat":
+            continue
+        excerpt = (source.original_text or source.raw_text or source.transcript_text or "")[:280]
+        add_source_citation(source, excerpt, "stated")
     cited = [
         citation
         for citation in citations_by_source.values()

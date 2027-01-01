@@ -17,6 +17,32 @@ class LLMUnavailableError(RuntimeError):
     """Raised when the local Ollama server is unreachable or returns an error."""
 
 
+_EXTRACTION_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "memory_units": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "content_text": {"type": "STRING"},
+                    "knowledge_domain": {"type": "STRING"},
+                    "importance": {"type": "NUMBER"},
+                    "raw_time_phrase": {"type": "STRING"},
+                    "time_precision": {"type": "STRING"},
+                    "event_time_iso": {"type": "STRING"},
+                    "entities": {"type": "ARRAY", "items": {"type": "OBJECT"}},
+                    "facts": {"type": "ARRAY", "items": {"type": "OBJECT"}},
+                    "relationships": {"type": "ARRAY", "items": {"type": "OBJECT"}},
+                    "events": {"type": "ARRAY", "items": {"type": "OBJECT"}},
+                    "reminders": {"type": "ARRAY", "items": {"type": "OBJECT"}},
+                },
+            },
+        }
+    },
+}
+
+
 _EXTRACTION_SYSTEM_PROMPT = """Return only JSON in the shape below. The fields are the graph's storage shape. The words inside them come from the recording.
 
 Predicates and relation types are open. Name each one from what the recording says. The entity and event labels below are examples of the field, not a list of allowed topics. When none of them fits, use a short label that does fit, or "other".
@@ -134,11 +160,13 @@ def _gemini_chat(
     timeout: float = 45.0,
     model: str | None = None,
     allow_substitute: bool = True,
+    response_schema: dict[str, Any] | None = None,
 ) -> str:
     """Call Gemini REST API using the configured API key and model."""
     gen_config: dict[str, Any] = {"temperature": temperature}
     if json_mode:
         gen_config["responseMimeType"] = "application/json"
+        gen_config["responseSchema"] = response_schema or _EXTRACTION_RESPONSE_SCHEMA
 
     chosen_model = (model or settings.gemini_model).strip()
     models_to_try = _models_to_try(chosen_model, allow_substitute)

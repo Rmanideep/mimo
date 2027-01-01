@@ -1,6 +1,7 @@
 """Memory capture, listing, playback, update, and deletion endpoints."""
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
@@ -8,21 +9,22 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import fts_delete_by_unit_ids, get_db
+from app.database import fts_upsert_source, get_db
 from app.deps import get_current_user_id
-from app.models import MemoryUnit, Source
+from app.models import Source
 from app.schemas import MemoryListResponse, MemoryRead, TextMemoryCreate, TextMemoryUpdate
-from app.services.extraction import extract_photo_knowledge, extract_source_knowledge
+from app.services.cognify import run_cognify
+from app.services.extraction import extract_photo_knowledge
 from app.services.ingestion import (
     create_text_memory,
     create_voice_memory,
-    purge_source_derived_knowledge,
     reset_source_knowledge_graph,
     run_extraction_job,
     run_transcription_job,
     to_memory_read,
 )
-from app.services.storage import delete_stored_file, resolve_storage_path
+from app.services.lifecycle import latest_revision, revision_chain_ids
+from app.services.storage import compute_sha256, delete_stored_file, resolve_storage_path
 
 router = APIRouter(prefix="/api/v1/memories", tags=["memories"])
 
@@ -37,7 +39,7 @@ def _get_active_source(db: Session, source_id: str, user_id: str) -> Source:
     )
     if source is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found")
-    return source
+    return latest_revision(db, source)
 
 
 @router.post("/text", response_model=MemoryRead, status_code=status.HTTP_201_CREATED)
@@ -51,6 +53,32 @@ def capture_text_memory(
     source = create_text_memory(db, user_id, payload)
     if settings.auto_extract and source.processing_status == "transcribed":
         background_tasks.add_task(run_extraction_job, source.id)
+    return to_memory_read(source)
+
+
+@router.post("/document", response_model=MemoryRead, status_code=status.HTTP_201_CREATED)
+async def capture_document_memory(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    client_id: str = Form(...),
+    title: str | None = Form(default=None),
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> MemoryRead:
+    """Capture a text document as an immutable episode."""
+    raw = (await file.read()).decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Document is empty")
+    source = create_text_memory(
+        db,
+        user_id,
+        TextMemoryCreate(client_id=client_id, raw_text=raw, title=title or file.filename),
+    )
+    source.source_type = "document"
+    db.commit()
+    if settings.auto_extract:
+        background_tasks.add_task(run_extraction_job, source.id)
+    db.refresh(source)
     return to_memory_read(source)
 
 
@@ -108,9 +136,11 @@ def list_memories(
     db: Session = Depends(get_db),
 ) -> MemoryListResponse:
     """List captured memories in reverse chronological order, optionally filtered by ?since= for delta sync."""
-    filters = [Source.user_id == user_id, Source.deleted_at.is_(None)]
+    filters = [Source.user_id == user_id, Source.deleted_at.is_(None), Source.superseded_by_id.is_(None)]
     if source_type:
         filters.append(Source.source_type == source_type)
+    else:
+        filters.append(Source.source_type != "chat")
     if since is not None:
         filters.append(Source.updated_at >= since)
 
@@ -144,37 +174,62 @@ def update_text_memory(
 ) -> MemoryRead:
     """Update a memory's title, text note, or voice transcript and re-sync the knowledge graph."""
     source = _get_active_source(db, source_id, user_id)
-    text_changed = False
-    if payload.title is not None:
-        source.title = payload.title
+    new_text = None
     if payload.raw_text is not None:
-        if source.source_type != "text":
+        if source.source_type not in {"text", "chat", "document"}:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot overwrite raw_text on a non-text source",
             )
         if payload.raw_text.strip() != (source.raw_text or "").strip():
-            source.raw_text = payload.raw_text.strip()
-            text_changed = True
+            new_text = payload.raw_text.strip()
     if payload.transcript_text is not None:
         if payload.transcript_text.strip() != (source.transcript_text or "").strip():
-            source.transcript_text = payload.transcript_text.strip()
-            text_changed = True
+            new_text = payload.transcript_text.strip()
 
-    if text_changed:
-        reset_source_knowledge_graph(db, user_id, source.id)
-        source.processing_status = "transcribed"
-        source.processing_error = None
-
-    db.commit()
-    if text_changed:
-        extract_source_knowledge(db, source)
-        from app.services.learning import absorb_record
-
-        absorb_record(db, user_id, source.raw_text or source.transcript_text or "", source.id)
+    if payload.title is not None and new_text is None:
+        source.title = payload.title
         db.commit()
-    db.refresh(source)
-    return to_memory_read(source)
+        db.refresh(source)
+        return to_memory_read(source)
+
+    if new_text is None:
+        db.refresh(source)
+        return to_memory_read(source)
+
+    revision = Source(
+        id=str(uuid4()),
+        user_id=user_id,
+        client_id=f"{source.client_id[:48]}-r{uuid4().hex[:8]}",
+        source_type=source.source_type,
+        title=payload.title if payload.title is not None else source.title,
+        original_text=new_text,
+        raw_text=new_text if source.source_type != "voice" else source.raw_text,
+        transcript_text=new_text if source.source_type == "voice" else source.transcript_text,
+        content_hash=compute_sha256(new_text.encode("utf-8")),
+        recorded_at=source.recorded_at,
+        captured_timezone=source.captured_timezone,
+        captured_place_name=source.captured_place_name,
+        captured_latitude=source.captured_latitude,
+        captured_longitude=source.captured_longitude,
+        capture_device=source.capture_device,
+        session_group_id=source.session_group_id,
+        processing_status="transcribed",
+        supersedes_id=source.id,
+    )
+    db.add(revision)
+    db.flush()
+    source.superseded_by_id = revision.id
+    reset_source_knowledge_graph(db, user_id, source.id)
+    fts_upsert_source(db, revision.id, user_id, revision.title, revision.original_text, revision.transcript_text)
+    db.commit()
+    run_cognify(db, revision)
+    from app.services.learning import absorb_record
+
+    absorb_record(db, user_id, new_text, revision.id)
+    db.commit()
+    db.refresh(revision)
+    return to_memory_read(revision)
 
 
 @router.post("/{source_id}/transcribe", response_model=MemoryRead)
@@ -205,7 +260,7 @@ def trigger_extraction(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Memory has no text or transcript to extract from",
         )
-    extract_source_knowledge(db, source)
+    run_cognify(db, source)
     db.refresh(source)
     return to_memory_read(source)
 
@@ -272,13 +327,19 @@ def delete_memory(
 ) -> None:
     """Soft-delete or permanently purge a memory, its original audio, and derived links."""
     source = _get_active_source(db, source_id, user_id)
-    reset_source_knowledge_graph(db, user_id, source.id)
-    if permanent:
-        delete_stored_file(source.storage_uri, secure_wipe=True)
-        photo_path = settings.vault_dir / "photos" / f"{source.id}.jpg"
-        if photo_path.exists():
-            photo_path.unlink()
-        db.delete(source)
-    else:
-        source.deleted_at = datetime.now(timezone.utc)
+    chain_ids = revision_chain_ids(db, source)
+    now = datetime.now(timezone.utc)
+    for cid in chain_ids:
+        row = db.get(Source, cid)
+        if row is None:
+            continue
+        if permanent:
+            reset_source_knowledge_graph(db, user_id, row.id)
+            delete_stored_file(row.storage_uri, secure_wipe=True)
+            photo_path = settings.vault_dir / "photos" / f"{row.id}.jpg"
+            if photo_path.exists():
+                photo_path.unlink()
+            db.delete(row)
+        else:
+            row.deleted_at = now
     db.commit()

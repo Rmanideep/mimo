@@ -9,7 +9,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import fts_upsert_unit
+from app.database import fts_upsert_entity, fts_upsert_unit, vec_upsert_entity, vec_upsert_unit
+from app.services.lifecycle import close_temporal_row
 from app.models import (
     Entity,
     Event,
@@ -236,7 +237,30 @@ def _resolve_or_create_entity(
             matches.append(ent)
 
     if len(matches) == 1:
+        _touch_entity(matches[0], cleaned)
         return matches[0]
+
+    mention_vec = embed_text(cleaned)
+    if mention_vec:
+        best: Entity | None = None
+        best_sim = 0.0
+        for ent in active_entities:
+            if ent.entity_type != entity_type and entity_type != "other":
+                continue
+            vec = ent.embedding
+            if not vec:
+                vec = embed_text(ent.canonical_name)
+                if vec:
+                    ent.embedding = vec
+            if not vec:
+                continue
+            sim = cosine_similarity(mention_vec, vec)
+            if sim > best_sim:
+                best_sim = sim
+                best = ent
+        if best is not None and best_sim > 0.88:
+            _touch_entity(best, cleaned)
+            return best
 
     if entity_type == "person" and cleaned.islower():
         entity_type = "concept"
@@ -276,10 +300,42 @@ def _resolve_or_create_entity(
         aliases=[],
         is_named=is_named,
         is_self=False,
+        embedding=mention_vec if "mention_vec" in locals() else embed_text(cleaned),
+        room=_room_for_type(entity_type or "other"),
+        strength=1.0,
+        mention_count=1,
     )
     db.add(created)
     db.flush()
+    fts_upsert_entity(db, created.id, user_id, created.canonical_name, created.aliases, created.description)
+    vec_upsert_entity(db, created.id, created.embedding)
     return created
+
+
+def _touch_entity(entity: Entity, mention: str) -> None:
+    """Accumulate aliases and salience on a resolved canonical node."""
+    aliases = list(entity.aliases or [])
+    lowered = mention.strip().lower()
+    if lowered and lowered != entity.canonical_name.lower() and lowered not in {a.lower() for a in aliases}:
+        aliases.append(mention.strip())
+        entity.aliases = aliases
+    entity.mention_count = int(entity.mention_count or 0) + 1
+    entity.strength = min(5.0, float(entity.strength or 1.0) + 0.15)
+
+
+def _room_for_type(entity_type: str) -> str:
+    mapping = {
+        "person": "Personal",
+        "place": "Personal",
+        "organization": "Work",
+        "skill": "Work",
+        "goal": "Ideas",
+        "concept": "Ideas",
+        "book": "Ideas",
+        "object": "Personal",
+        "movie": "Personal",
+    }
+    return mapping.get((entity_type or "other").lower(), "Personal")
 
 
 def _claim_was_stated(status: str | None) -> bool:
@@ -552,27 +608,33 @@ def _upsert_bitemporal_fact(
                 existing.object_entity_id = object_entity_id
             return existing, []
 
+    family = _predicate_family(predicate)
+    family_preds = _PREDICATE_FAMILIES.get(family, {predicate.lower()})
     active_facts = db.scalars(
         select(Fact).where(
             Fact.user_id == user_id,
             Fact.subject_entity_id == subject_id,
-            Fact.predicate == predicate,
             Fact.valid_until.is_(None),
             Fact.epistemic_status != "retracted",
         )
     ).all()
+    active_facts = [f for f in active_facts if f.predicate.lower() in family_preds or f.predicate == predicate]
 
     superseded_units: list[str] = []
     for old in active_facts:
         if old.object_value.strip().lower() == object_value.strip().lower():
             old.confidence = max(old.confidence, confidence)
+            old.strength = min(5.0, float(old.strength or 1.0) + 0.2)
             if object_entity_id and not old.object_entity_id:
                 old.object_entity_id = object_entity_id
-            return old, superseded_units
+            if old.source_id == source_id or not _is_set_predicate(predicate):
+                return old, superseded_units
+            continue
         if _is_set_predicate(predicate):
             continue
         if _ensure_utc(valid_from) >= _ensure_utc(old.valid_from):
-            old.valid_until = valid_from
+            close_temporal_row(old, valid_from)
+            old.reason = f"Superseded by {object_value}"
             if old.memory_unit_id:
                 superseded_units.append(old.memory_unit_id)
 
@@ -589,9 +651,26 @@ def _upsert_bitemporal_fact(
         valid_until=None,
         source_id=source_id,
         memory_unit_id=memory_unit_id,
+        strength=max(1.0, confidence),
+        reason=f"{predicate} = {object_value}",
     )
     db.add(fact)
     return fact, superseded_units
+
+
+_PREDICATE_FAMILIES: dict[str, set[str]] = {
+    "residence": {"lives_in", "live_in", "city", "located_in", "moved_to", "home", "resides_in", "based_in"},
+    "work": {"works_at", "works_for", "employed_at", "job", "occupation", "employer", "company"},
+    "career_ambition": {"career_ambition", "ambition", "career_goal"},
+}
+
+
+def _predicate_family(predicate: str) -> str:
+    pred = (predicate or "").strip().lower()
+    for family, members in _PREDICATE_FAMILIES.items():
+        if pred in members:
+            return family
+    return pred
 
 
 def _build_recent_extraction_context(db: Session, user_id: str, current_source_id: str) -> str:
@@ -785,7 +864,7 @@ def extract_source_knowledge(
 
     Returns True if extraction succeeded, False if skipped/failed.
     """
-    text = (source.raw_text or source.transcript_text or "").strip()
+    text = (source.original_text or source.raw_text or source.transcript_text or "").strip()
     from app.services.note_tidy import save_tidied_note, tidy_for_extraction
 
     protected = [
@@ -796,10 +875,16 @@ def extract_source_knowledge(
     ]
     tidied = tidy_for_extraction(text, protected)
     save_tidied_note(source, tidied)
-    text = (source.raw_text or source.transcript_text or tidied).strip()
     record_text = (grounding_text if grounding_text is not None else text).strip()
+    text = (tidied or text).strip()
     if not text and override_payload is None:
         return False
+
+    existing_units = db.scalar(select(MemoryUnit.id).where(MemoryUnit.source_id == source.id))
+    if existing_units:
+        from app.services.ingestion import reset_source_knowledge_graph
+
+        reset_source_knowledge_graph(db, source.user_id, source.id)
 
     started = time.perf_counter()
     source.processing_status = "extracting"
@@ -880,6 +965,7 @@ def extract_source_knowledge(
         db.add(unit)
         db.flush()
         fts_upsert_unit(db, unit.id, source.user_id, unit.content_text)
+        vec_upsert_unit(db, unit.id, unit.embedding)
 
         seen_unit_entities: set[tuple[str, str]] = set()
         superseded_unit_ids: list[str] = []
@@ -1090,11 +1176,11 @@ def extract_source_knowledge(
             if rel_low in social_tier:
                 for old_r in existing_pair:
                     if old_r.relation_type.lower() in social_tier and social_tier[old_r.relation_type.lower()] < social_tier[rel_low]:
-                        old_r.valid_until = valid_from
+                        close_temporal_row(old_r, valid_from)
             if rel_low in partner_tier:
                 for old_r in existing_pair:
                     if old_r.relation_type.lower() in partner_tier and partner_tier[old_r.relation_type.lower()] < partner_tier[rel_low]:
-                        old_r.valid_until = valid_from
+                        close_temporal_row(old_r, valid_from)
             db.add(
                 Relationship(
                     id=str(uuid4()),
@@ -1107,6 +1193,8 @@ def extract_source_knowledge(
                     valid_from=valid_from,
                     source_id=source.id,
                     memory_unit_id=unit_id,
+                    strength=max(1.0, float(rel_data.get("confidence", 0.9))),
+                    reason=f"{from_ent.canonical_name} {rel_type} {to_ent.canonical_name}",
                 )
             )
 

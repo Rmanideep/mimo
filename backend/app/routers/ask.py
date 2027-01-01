@@ -10,11 +10,13 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import get_db, fts_upsert_source
 from app.deps import get_current_user_id
+from app.models import Source
 from app.schemas import AskRequest, AskResponse, ChatTurn, TextMemoryCreate
 from app.services.extraction import extract_source_knowledge
-from app.services.ingestion import create_text_memory
+from app.services.ingestion import create_text_memory, ensure_default_user
+from app.services.storage import compute_sha256
 from app.services.learning import absorb_record, parse_statements, statement_reply
 from app.services.llm import LLMUnavailableError
 from app.services.retrieval import answer_question
@@ -23,6 +25,29 @@ from app.services.transcription import WhisperUnavailableError, transcribe_audio
 router = APIRouter(prefix="/api/v1/ask", tags=["ask"])
 
 _WAKE_PHRASE_RE = re.compile(r"^\s*(?:hey\s+mimo|ok\s+mimo|mimo)[,:\s]+", re.IGNORECASE)
+
+
+def _store_chat_turn(db: Session, user_id: str, text: str) -> None:
+    """Append the user question as a chat episode without Cognify extraction."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 2:
+        return
+    ensure_default_user(db, user_id)
+    source = Source(
+        id=str(uuid4()),
+        user_id=user_id,
+        client_id=f"ask-chat-{uuid4()}",
+        source_type="chat",
+        original_text=cleaned,
+        raw_text=cleaned,
+        content_hash=compute_sha256(cleaned.encode("utf-8")),
+        recorded_at=datetime.now(timezone.utc),
+        processing_status="extracted",
+    )
+    db.add(source)
+    db.commit()
+    fts_upsert_source(db, source.id, user_id, source.title, source.original_text, source.transcript_text)
+    db.commit()
 
 
 def _strip_wake_phrase(text: str) -> str:
@@ -169,6 +194,7 @@ def ask_memory_palace(
     remembered = _remember_statement(db, user_id, cleaned_question)
     if remembered is not None:
         return remembered
+    _store_chat_turn(db, user_id, cleaned_question)
     return answer_question(
         db=db,
         user_id=user_id,
