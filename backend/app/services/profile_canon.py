@@ -212,6 +212,27 @@ def role_window(name: str, texts: list[str], other_names: list[str]) -> str:
     return "\n".join(parts)
 
 
+def sentences_about(name: str, texts: list[str], other_names: list[str] | None = None) -> str:
+    """Sentences that name this person, plus a prior role line that names nobody else."""
+    parts: list[str] = []
+    needle = name.lower()
+    others = [other.lower() for other in (other_names or []) if other and other.lower() != needle]
+    for text in texts:
+        if not text or needle not in text.lower():
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", text)
+        for index, sentence in enumerate(sentences):
+            if needle not in sentence.lower():
+                continue
+            chunk = [sentence]
+            if index > 0:
+                previous = sentences[index - 1]
+                if not any(other in previous.lower() for other in others):
+                    chunk.insert(0, previous)
+            parts.append(" ".join(chunk))
+    return "\n".join(parts)
+
+
 def relation_is_grounded(relation_type: str, record: str) -> bool:
     """A connection stays only when the note uses that word, or the spoken form of it."""
     low = record.lower()
@@ -555,7 +576,7 @@ def repair_person_profiles(db: Session, user_id: str) -> list[str]:
                 )
             ).all()
         )
-        ground = role_window(person.canonical_name, texts, names) or blob
+        ground = sentences_about(person.canonical_name, texts, names) or role_window(person.canonical_name, texts, names) or blob
         spoken = ground.lower()
         for rel in rels:
             current = rel.relation_type.lower()

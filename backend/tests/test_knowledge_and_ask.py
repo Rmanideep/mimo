@@ -2077,7 +2077,7 @@ def test_someone_elses_job_is_not_spoken_as_yours(client: TestClient):
 
     assert "you are a pilot" not in job["answer"].lower()
     assert "Delhi" not in job["answer"]
-    assert "Hemanth" in packs["Am I a pilot?"] or "pilot" in packs["Am I a pilot?"].lower()
+    assert job["status"] == "not_found"
     assert "Hemanth" in packs["Who is Hemanth?"]
     assert "pilot" in packs["Who is Hemanth?"].lower()
     assert "girlfriend" not in who["answer"].lower()
@@ -2996,3 +2996,206 @@ def test_rebuild_knowledge_graph_refiles_kept_notes(client: TestClient):
     assert report["failed"] == []
     likes = client.get("/api/v1/self-profile").json()["likes"]
     assert "cheese maggi" in likes
+
+
+def test_missing_answers_do_not_borrow_someone_elses_traits(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "trait-owner",
+            "raw_text": "Jathin is witty and overconfident. My best friend name is Jathin.",
+            "recorded_at": "2026-12-15T16:15:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Jathin is witty and overconfident. My best friend name is Jathin.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Jathin", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Jathin", "predicate": "has_trait", "object_value": "witty", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "Jathin", "predicate": "has_trait", "object_value": "overconfident", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [
+                {"from": "SELF", "to": "Jathin", "relation_type": "best_friend", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    own = client.post("/api/v1/ask", json={"question": "What is my personality?"}).json()
+    other = client.post("/api/v1/ask", json={"question": "Tell me about Jathin's personality"}).json()
+    missing = client.post("/api/v1/ask", json={"question": "What is my blood type?"}).json()
+    friend = client.post("/api/v1/ask", json={"question": "Is Jathin my best friend?"}).json()
+    kasak = client.post("/api/v1/ask", json={"question": "Is Kasak my best friend?"}).json()
+
+    assert own["status"] == "not_found"
+    assert "witty" not in own["answer"].lower()
+    assert "Jathin" not in own["answer"]
+    assert other["status"] == "answered"
+    assert "witty" in other["answer"].lower()
+    assert "overconfident" in other["answer"].lower()
+    assert missing["status"] == "not_found"
+    assert "Jathin" not in missing["answer"]
+    assert friend["status"] == "answered"
+    assert "Jathin" in friend["answer"]
+    assert kasak["status"] == "not_found"
+
+
+def test_recorded_girlfriend_and_jobless_are_not_denied(client: TestClient):
+    girl = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "girl-now",
+            "raw_text": "I miss my girlfriend, Kasak Gohil.",
+            "recorded_at": "2026-12-16T20:09:00Z",
+        },
+    ).json()["id"]
+    job = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jobless-now",
+            "raw_text": "I am jobless.",
+            "recorded_at": "2026-12-16T12:00:00Z",
+        },
+    ).json()["id"]
+    extracts = [
+        {
+            "memory_units": [{
+                "content_text": "I miss my girlfriend, Kasak Gohil.",
+                "knowledge_domain": "people",
+                "entities": [{"name": "Kasak Gohil", "type": "person", "is_named": True}],
+                "facts": [],
+                "relationships": [
+                    {"from": "SELF", "to": "Kasak Gohil", "relation_type": "girlfriend", "epistemic_status": "stated", "confidence": 0.95},
+                ],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": "I am jobless.",
+                "knowledge_domain": "self",
+                "entities": [],
+                "facts": [{"subject": "SELF", "predicate": "employment_status", "object_value": "jobless", "epistemic_status": "stated", "confidence": 0.95}],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{girl}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{job}/extract").status_code == 200
+
+    girlfriend = client.post("/api/v1/ask", json={"question": "Do I have a girlfriend?"}).json()
+    jobless = client.post("/api/v1/ask", json={"question": "Am I jobless?"}).json()
+    assert girlfriend["status"] == "answered"
+    assert "Kasak Gohil" in girlfriend["answer"]
+    assert jobless["status"] == "answered"
+    assert "jobless" in jobless["answer"].lower()
+
+
+def test_answers_do_not_swap_roles_jobs_or_self_states(client: TestClient):
+    notes = [
+        (
+            "roles-jobs",
+            "My best friend is Jathin. Hemanth is my friend and a pilot. Chanikya is going to SSB. Manendra is a very close friend. I miss my girlfriend, Kasak Gohil. I am kind of lazy. I want to be rich. I'm gonna die rich.",
+            "2026-12-16T12:16:00Z",
+        ),
+    ]
+    source_ids = []
+    for client_id, raw_text, recorded_at in notes:
+        source_ids.append(
+            client.post(
+                "/api/v1/memories/text",
+                json={"client_id": client_id, "raw_text": raw_text, "recorded_at": recorded_at},
+            ).json()["id"]
+        )
+    extracted = {
+        "memory_units": [{
+            "content_text": notes[0][1],
+            "knowledge_domain": "people",
+            "entities": [
+                {"name": "Jathin", "type": "person", "is_named": True},
+                {"name": "Hemanth", "type": "person", "is_named": True},
+                {"name": "Chanikya", "type": "person", "is_named": True},
+                {"name": "Manendra", "type": "person", "is_named": True},
+                {"name": "Kasak Gohil", "type": "person", "is_named": True},
+            ],
+            "facts": [
+                {"subject": "Hemanth", "predicate": "is_a", "object_value": "pilot", "epistemic_status": "stated", "confidence": 0.95},
+                {"subject": "Chanikya", "predicate": "trying_to_clear", "object_value": "SSB", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "SELF", "predicate": "describes_self_as", "object_value": "kind of lazy", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "SELF", "predicate": "wants_to_be", "object_value": "rich", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [
+                {"from": "SELF", "to": "Jathin", "relation_type": "best_friend", "epistemic_status": "stated", "confidence": 0.95},
+                {"from": "SELF", "to": "Hemanth", "relation_type": "friend", "epistemic_status": "stated", "confidence": 0.95},
+                {"from": "SELF", "to": "Chanikya", "relation_type": "friend", "epistemic_status": "stated", "confidence": 0.9},
+                {"from": "SELF", "to": "Manendra", "relation_type": "very_close_friend", "epistemic_status": "stated", "confidence": 0.9},
+                {"from": "SELF", "to": "Kasak Gohil", "relation_type": "girlfriend", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_ids[0]}/extract").status_code == 200
+
+    hemanth_best = client.post("/api/v1/ask", json={"question": "Is Hemanth my best friend?"}).json()
+    manendra_best = client.post("/api/v1/ask", json={"question": "Is Manendra my best friend?"}).json()
+    jathin_best = client.post("/api/v1/ask", json={"question": "Is Jathin my best friend?"}).json()
+    wife = client.post("/api/v1/ask", json={"question": "Do I have a wife?"}).json()
+    husband = client.post("/api/v1/ask", json={"question": "Do I have a husband?"}).json()
+    boyfriend = client.post("/api/v1/ask", json={"question": "Do I have a boyfriend?"}).json()
+    girlfriend = client.post("/api/v1/ask", json={"question": "Do I have a girlfriend?"}).json()
+    chanikya_pilot = client.post("/api/v1/ask", json={"question": "Is Chanikya a pilot?"}).json()
+    hemanth_pilot = client.post("/api/v1/ask", json={"question": "Is Hemanth a pilot?"}).json()
+    lazy = client.post("/api/v1/ask", json={"question": "Am I lazy?"}).json()
+    rich = client.post("/api/v1/ask", json={"question": "Am I rich?"}).json()
+    witty = client.post("/api/v1/ask", json={"question": "Am I witty?"}).json()
+    personality = client.post("/api/v1/ask", json={"question": "What is my personality?"}).json()
+    friends = client.post("/api/v1/ask", json={"question": "Who is my friend?"}).json()
+
+    assert hemanth_best["status"] == "not_found"
+    assert "Yes" not in hemanth_best["answer"]
+    assert manendra_best["status"] == "not_found"
+    assert jathin_best["status"] == "answered"
+    assert "Jathin" in jathin_best["answer"]
+    assert wife["status"] == "not_found"
+    assert "Kasak" not in wife["answer"]
+    assert husband["status"] == "not_found"
+    assert boyfriend["status"] == "not_found"
+    assert girlfriend["status"] == "answered"
+    assert "Kasak Gohil" in girlfriend["answer"]
+    assert chanikya_pilot["status"] == "not_found"
+    assert "Yes" not in chanikya_pilot["answer"]
+    assert hemanth_pilot["status"] == "answered"
+    assert "Hemanth" in hemanth_pilot["answer"]
+    assert lazy["status"] == "answered"
+    assert "lazy" in lazy["answer"].lower()
+    assert "want to be rich" in rich["answer"].lower() or rich["status"] == "not_found"
+    assert "you recorded that you are rich" not in rich["answer"].lower()
+    assert not rich["answer"].lower().startswith("yes. you recorded that you are rich")
+    assert witty["status"] == "not_found"
+    assert personality["status"] == "answered"
+    assert "lazy" in personality["answer"].lower()
+    assert "pilot" not in personality["answer"].lower()
+    assert friends["status"] == "answered"
+    assert "Hemanth" in friends["answer"]
+    assert "Jathin" in friends["answer"]
+    assert "only friend" not in friends["answer"].lower()
