@@ -114,3 +114,26 @@ def test_extraction_graph_covers_a_sentence_the_model_skipped():
 
     assert "Hemanth" in str(payload)
     assert "gate" in str(payload)
+
+
+def test_openrouter_extraction_uses_the_configured_key_and_model():
+    seen: dict[str, object] = {}
+
+    def fake_chat(system_prompt: str, user_prompt: str, **kwargs):
+        seen["json_mode"] = kwargs.get("json_mode")
+        seen["system"] = system_prompt
+        return '{"memory_units": []}'
+
+    with (
+        patch.object(settings, "llm_provider", "openrouter"),
+        patch.object(settings, "openrouter_api_key", "test-or-key"),
+        patch.object(settings, "openrouter_model", "qwen/qwen4-35b-a3b"),
+        patch.object(settings, "gemini_api_key", ""),
+        patch("app.services.brain._openrouter_chat", side_effect=fake_chat),
+        patch("app.services.brain._gemini_chat", side_effect=AssertionError("Gemini should not run")),
+    ):
+        payload = run_extraction("Met Hemanth at the gate.", "2026-12-17T02:17:25Z")
+
+    assert seen["json_mode"] is True
+    assert "Hemanth" in str(payload)
+    assert "gate" in str(payload)

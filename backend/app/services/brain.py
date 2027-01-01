@@ -1,7 +1,7 @@
 """LangGraph pipelines for filing a note and phrasing an answer.
 
 LangChain holds the prompts. LangGraph runs the steps. Each model call still
-goes through the Gemini fallback list in llm.py.
+goes through the configured provider in llm.py.
 """
 
 from __future__ import annotations
@@ -21,8 +21,10 @@ from app.services.llm import (
     _format_history_block,
     _gemini_chat,
     _ollama_chat,
+    _openrouter_chat,
     _parse_json_lenient,
     _use_gemini,
+    _use_openrouter,
 )
 
 # Open extraction contract. A life has no fixed topic list. Every filed word
@@ -193,8 +195,6 @@ def _split_claims_node(state: ExtractState) -> dict[str, Any]:
 
 
 def _extract_structure_node(state: ExtractState) -> dict[str, Any]:
-    if not (settings.gemini_api_key or "").strip():
-        raise LLMUnavailableError("Gemini extraction requires GEMINI_API_KEY")
     context = (state.get("recent_context") or "").strip()
     context_block = f"Recent Context:\n{context}\n\n" if context else ""
     claims = state.get("claims") or []
@@ -205,18 +205,33 @@ def _extract_structure_node(state: ExtractState) -> dict[str, Any]:
         claims=claim_block,
         text=state.get("text") or "",
     )
+    system_prompt = str(messages[0].content)
+    user_prompt = str(messages[1].content)
     try:
-        content = _gemini_chat(
-            str(messages[0].content),
-            str(messages[1].content),
-            json_mode=True,
-            temperature=0.1,
-            timeout=20.0,
-            model=settings.gemini_model,
-            allow_substitute=True,
-        )
+        if _use_openrouter():
+            content = _openrouter_chat(
+                system_prompt,
+                user_prompt,
+                json_mode=True,
+                temperature=0.1,
+                timeout=60.0,
+            )
+        elif (settings.gemini_api_key or "").strip():
+            content = _gemini_chat(
+                system_prompt,
+                user_prompt,
+                json_mode=True,
+                temperature=0.1,
+                timeout=20.0,
+                model=settings.gemini_model,
+                allow_substitute=True,
+            )
+        else:
+            raise LLMUnavailableError("Extraction requires LLM_API_KEY or GEMINI_API_KEY")
+    except LLMUnavailableError:
+        raise
     except Exception as exc:
-        raise LLMUnavailableError(f"Gemini extraction failed: {exc}") from exc
+        raise LLMUnavailableError(f"Extraction failed: {exc}") from exc
     return {"payload": _parse_json_lenient(content)}
 
 
@@ -358,6 +373,20 @@ def _format_answer_node(state: AnswerState) -> dict[str, str]:
     chosen = (state.get("provider") or settings.llm_provider or "auto").strip().lower()
     model = state.get("model")
     bullets = "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
+    if _use_openrouter(chosen):
+        try:
+            text = _openrouter_chat(
+                system_prompt,
+                user_prompt,
+                temperature=0.1,
+                timeout=60.0,
+                model=model if chosen == "openrouter" else None,
+            )
+            if text:
+                return {"answer": text}
+        except Exception:
+            if chosen == "openrouter":
+                return {"answer": bullets}
     if _use_gemini(chosen):
         try:
             text = _gemini_chat(

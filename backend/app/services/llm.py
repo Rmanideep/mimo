@@ -115,14 +115,43 @@ def call_accepting(fn, *args, **kwargs):
     return fn(*args, **{key: value for key, value in kwargs.items() if key in accepted})
 
 
+def _chosen_provider(provider: str | None = None) -> str:
+    return (provider or settings.llm_provider or "auto").strip().lower()
+
+
+def _openrouter_key() -> str:
+    return (settings.openrouter_api_key or "").strip()
+
+
+def _use_openrouter(provider: str | None = None) -> bool:
+    chosen = _chosen_provider(provider)
+    has_key = bool(_openrouter_key())
+    if chosen in {"gemini", "ollama"}:
+        return False
+    if chosen in {"openrouter", "auto"}:
+        return has_key
+    return False
+
+
 def _use_gemini(provider: str | None = None) -> bool:
-    provider = (provider or settings.llm_provider or "auto").strip().lower()
+    if _use_openrouter(provider):
+        return False
+    provider = _chosen_provider(provider)
     has_key = bool((settings.gemini_api_key or "").strip())
     if provider == "ollama":
         return False
     if provider in {"gemini", "auto"}:
         return has_key
     return False
+
+
+def active_chat_model() -> str:
+    """Model name recorded for the provider that will handle the next chat call."""
+    if _use_openrouter():
+        return (settings.openrouter_model or "qwen/qwen4-35b-a3b").strip()
+    if _use_gemini():
+        return (settings.gemini_model or "").strip()
+    return (settings.ollama_model or "").strip()
 
 
 # Models this key can call that still have free-tier quota, checked 17 Dec 2026.
@@ -215,6 +244,64 @@ def _gemini_chat(
     return text
 
 
+def _openrouter_message_text(data: dict[str, Any]) -> str:
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    message = (choices[0] or {}).get("message") or {}
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text") or "") if isinstance(part, dict) else str(part) for part in content
+        )
+    return str(content or "").strip()
+
+
+def _openrouter_chat(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    json_mode: bool = False,
+    temperature: float = 0.1,
+    timeout: float = 45.0,
+    model: str | None = None,
+) -> str:
+    """Call OpenRouter chat completions with the configured API key and model."""
+    key = _openrouter_key()
+    if not key:
+        raise LLMUnavailableError("OpenRouter request requires LLM_API_KEY")
+    chosen_model = (model or settings.openrouter_model or "qwen/qwen4-35b-a3b").strip()
+    payload: dict[str, Any] = {
+        "model": chosen_model,
+        "temperature": temperature,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    try:
+        response = httpx.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://memorypalace.local",
+                "X-Title": "Mimo",
+            },
+            json=payload,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+    except Exception as exc:
+        raise LLMUnavailableError(f"OpenRouter request failed: {exc}") from exc
+    text = _openrouter_message_text(response.json())
+    if not text:
+        raise LLMUnavailableError("OpenRouter returned empty content")
+    return text
+
+
 def _ollama_chat(
     *,
     model: str,
@@ -271,7 +358,7 @@ def extract_memory_from_photo(
     mime_type: str = "image/jpeg",
 ) -> dict[str, Any] | None:
     """Extract structured memory units from an attached photo using Gemini Vision."""
-    if not _use_gemini() or not image_bytes:
+    if not (settings.gemini_api_key or "").strip() or not image_bytes:
         return None
     b64 = base64.b64encode(image_bytes).decode("ascii")
     caption_hint = f" Associated memory text: {caption.strip()}" if caption and caption.strip() else ""
@@ -415,7 +502,15 @@ def reply_conversational(
     )
     chosen = (provider or settings.llm_provider or "auto").strip().lower()
     try:
-        if _use_gemini(chosen):
+        if _use_openrouter(chosen):
+            text = _openrouter_chat(
+                system_prompt,
+                user_prompt,
+                temperature=0.4,
+                timeout=45.0,
+                model=model if chosen == "openrouter" else None,
+            )
+        elif _use_gemini(chosen):
             text = _gemini_chat(
                 system_prompt,
                 user_prompt,

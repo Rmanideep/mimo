@@ -8,7 +8,6 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.database import fts_upsert_entity, fts_upsert_unit, vec_upsert_entity, vec_upsert_unit
 from app.services.lifecycle import close_temporal_row
 from app.models import (
@@ -28,6 +27,7 @@ from app.models import (
 from app.services.profile_canon import repair_person_profiles
 from app.services.llm import (
     LLMUnavailableError,
+    active_chat_model,
     cosine_similarity,
     embed_text,
     call_accepting,
@@ -912,7 +912,7 @@ def extract_source_knowledge(
                 ProcessingRun(
                     source_id=source.id,
                     stage="extract",
-                    model_name=settings.gemini_model,
+                    model_name=active_chat_model(),
                     status="skipped",
                     error_message=str(exc),
                 )
@@ -1302,7 +1302,7 @@ def extract_source_knowledge(
         ProcessingRun(
             source_id=source.id,
             stage="extract",
-            model_name=settings.gemini_model,
+            model_name=active_chat_model(),
             status="succeeded",
             duration_ms=elapsed_ms,
         )

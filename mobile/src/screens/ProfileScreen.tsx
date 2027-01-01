@@ -320,6 +320,7 @@ export function ProfileScreen({ session, onSessionUpdated, onSynced, onSignOut }
               ["auto", "Auto"],
               ["ollama", "On this Mac"],
               ["gemini", "Gemini"],
+              ["openrouter", "OpenRouter"],
             ].map(([value, label]) => (
               <Pressable
                 key={value}

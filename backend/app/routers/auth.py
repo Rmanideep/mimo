@@ -41,7 +41,7 @@ class UserProfileUpdate(BaseModel):
     storage_location: str | None = Field(default=None, max_length=512)
     google_drive_enabled: bool | None = Field(default=None)
     google_drive_folder: str | None = Field(default=None, max_length=128)
-    llm_provider: str | None = Field(default=None, pattern="^(auto|ollama|gemini)$")
+    llm_provider: str | None = Field(default=None, pattern="^(auto|ollama|gemini|openrouter)$")
     llm_model: str | None = Field(default=None, max_length=128)
 
 
