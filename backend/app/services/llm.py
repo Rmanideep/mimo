@@ -547,6 +547,7 @@ def reply_conversational(
         "You help this person capture, organize, and recall their memories. Those memories belong to them. "
         "This turn has no records and no captures attached. Reply in plain speech to a greeting or a remark about the last message. "
         "A greeting stays short. Do not retell their notes, and do not answer a question about their life, people, places, or past from general knowledge. "
+        "You cannot look up live weather, news, scores, prices, or other information from the web. "
         "Do not add a name, a plan, or a feeling that is not already in the conversation."
     )
     chosen = (provider or settings.llm_provider or "auto").strip().lower()
@@ -579,5 +580,4 @@ def reply_conversational(
             return text
     except Exception:
         pass
-    who = f" {user_name}" if user_name else ""
-    return f"Hey{who}! I'm here whenever you want to talk or recall something from your memories."
+    return ""

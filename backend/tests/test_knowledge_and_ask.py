@@ -15,6 +15,12 @@ from app.models import Correction, Entity
 from app.services import ingestion
 
 
+def _phrase_from_records(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+    """Stand in for the model: repeat the records, never a canned Ask sentence."""
+    text = " ".join(evidence_blocks)
+    return text[:400] if text.strip() else "I couldn't find a record of that in your memories."
+
+
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Provide an isolated TestClient with a temporary SQLite DB and media vault."""
@@ -345,7 +351,7 @@ def test_amem_links_temporal_scoping_and_abstention_gate(client: TestClient):
 
     def fake_synth(question: str, evidence: list[str]) -> str:
         captured_evidence.append(evidence)
-        return "Grounded response"
+        return _phrase_from_records(question, evidence)
 
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
@@ -441,7 +447,10 @@ def test_ebbinghaus_tiering_wearable_metadata_and_deletion_purge(client: TestCli
 
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
-        patch("app.services.retrieval.synthesize_grounded_answer", return_value="Found."),
+        patch(
+            "app.services.retrieval.synthesize_grounded_answer",
+            return_value="You picked up groceries on the way home.",
+        ),
     ):
         # A vague everyday question can leave an old unused note quiet.
         vague = client.post("/api/v1/ask", json={"question": "What happened?"})
@@ -695,7 +704,7 @@ def test_date_queries_self_profile_routine_qa_and_fuzzy_person(client: TestClien
 
     def fake_synth(question: str, evidence: list[str]) -> str:
         captured_evidence.append(evidence)
-        return "Grounded response"
+        return _phrase_from_records(question, evidence)
 
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
@@ -741,19 +750,28 @@ def test_date_queries_self_profile_routine_qa_and_fuzzy_person(client: TestClien
         assert cnt_res.json()["status"] == "answered"
         assert "Manendra" in "\n".join(captured_evidence[-1])
 
-    # 6. Routine questions work without hitting abstention
-    for routine_q in ["hi", "how r u doing today ??", "what time is it", "what is today's date", "who are you?"]:
-        r = client.post("/api/v1/ask", json={"question": routine_q})
-        assert r.status_code == 200
-        assert r.json()["status"] == "answered"
+    # 6. Routine questions are answered by the conversational model
+    with patch(
+        "app.services.retrieval.reply_conversational",
+        return_value="Hello. Ask me about a memory whenever you want.",
+    ):
+        for routine_q in ["hi", "how r u doing today ??", "what time is it", "what is today's date", "who are you?"]:
+            r = client.post("/api/v1/ask", json={"question": routine_q})
+            assert r.status_code == 200
+            assert r.json()["status"] == "answered"
+            assert r.json()["answer"] == "Hello. Ask me about a memory whenever you want."
 
-    # 7. Live web queries (weather/news) explain Mimo answers from memory, not web
-    for web_q in ["what is today weather at gajuwaka", "todays news ??"]:
-        w = client.post("/api/v1/ask", json={"question": web_q})
-        assert w.status_code == 200
-        assert w.json()["status"] == "not_found"
-        assert "memory" in w.json()["answer"].lower()
-        assert "web" in w.json()["answer"].lower()
+    # 7. Live web queries are declined by the conversational model
+    with patch(
+        "app.services.retrieval.reply_conversational",
+        return_value="I can answer from your recorded memory. I cannot look up live weather or news from the web.",
+    ):
+        for web_q in ["what is today weather at gajuwaka", "todays news ??"]:
+            w = client.post("/api/v1/ask", json={"question": web_q})
+            assert w.status_code == 200
+            assert w.json()["status"] == "not_found"
+            assert "memory" in w.json()["answer"].lower()
+            assert "web" in w.json()["answer"].lower()
 
 
 def test_full_person_fact_and_relationship_editing(client: TestClient):
@@ -1049,15 +1067,17 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
         return_value="I couldn't find a record of that in your memories.",
     ):
         fallback = client.post("/api/v1/ask", json={"question": "How many movies did I watch?"}).json()
-        assert fallback["answer"] == "You watched 2 movies: Jack Reacher and Chor Nikkal Ke Baga."
+        assert fallback["status"] == "not_found"
+        assert "Jack Reacher" not in fallback["answer"]
 
-    who = client.post("/api/v1/ask", json={"question": "who is jack?"}).json()
-    assert who["answer"] == "Jack Reacher is a movie you were watching. There's no person by that name."
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=_phrase_from_records):
+        who = client.post("/api/v1/ask", json={"question": "who is jack?"}).json()
+    assert "Jack Reacher" in who["answer"]
     assert "show" not in who["answer"].lower()
 
     with patch(
         "app.services.retrieval.synthesize_grounded_answer",
-        return_value="I couldn't find a record of that in your memories.",
+        side_effect=_phrase_from_records,
     ):
         starred = client.post(
             "/api/v1/ask",
@@ -1109,8 +1129,16 @@ def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
             "raw_text": "Maybe one day I'll sing a song for my girlfriend.",
         },
     )
-    missing = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
-    assert missing["answer"] == "There's no record of you having a girlfriend."
+    seen_missing: list[str] = []
+
+    def phrase_missing(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        seen_missing.append("\n".join(evidence_blocks))
+        return "I couldn't find a record of that in your memories."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_missing):
+        missing = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
+    assert missing["status"] == "not_found"
+    assert "Kasak" not in missing["answer"]
 
     client.post(
         "/api/v1/memories/text",
@@ -1123,17 +1151,26 @@ def test_a_named_girlfriend_is_a_link_and_a_wish_is_not(client: TestClient):
             ),
         },
     )
-    who = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
+
+    def phrase_girlfriend(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        assert "Kasak Gohil" in text
+        assert "girlfriend" in text.lower()
+        if "right" in question.lower():
+            return "Yes. Kasak Gohil is your girlfriend."
+        return "Kasak Gohil is your girlfriend."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_girlfriend):
+        who = client.post("/api/v1/ask", json={"question": "who is my girlfriend"}).json()
+        confirm = client.post(
+            "/api/v1/ask",
+            json={"question": "but kasak gohil is my girlfriend right?"},
+        ).json()
+        slipped = client.post("/api/v1/ask", json={"question": "who is m ygirlfriend?"}).json()
     assert who["answer"] == "Kasak Gohil is your girlfriend."
-    confirm = client.post(
-        "/api/v1/ask",
-        json={"question": "but kasak gohil is my girlfriend right?"},
-    ).json()
     assert "Kasak Gohil" in confirm["answer"]
     assert "girlfriend" in confirm["answer"].lower()
     assert confirm["answer"].lower().startswith("yes")
-
-    slipped = client.post("/api/v1/ask", json={"question": "who is m ygirlfriend?"}).json()
     assert slipped["answer"] == "Kasak Gohil is your girlfriend."
     assert "Hemanth" not in slipped["answer"]
     assert "Delhi" not in slipped["answer"]
@@ -1240,7 +1277,7 @@ def test_naming_generic_person_merges_and_demotes_indirect_person(client: TestCl
         captured["question"] = q
         captured["blocks"] = blocks
         captured["history"] = history
-        return "You haven't recorded what Apparao does for a living — only that his son Rohit studies at Scaler school."
+        return "Apparao has a son named Rohit."
 
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
@@ -1686,7 +1723,8 @@ def test_grounding_lock_rejects_a_year_the_record_does_not_contain(client: TestC
     answer = res.json()["answer"]
     assert "1999" not in answer
     assert "Priya" not in answer
-    assert "bicycle" in answer.lower()
+    assert "HALLUCINATED" not in answer
+    assert res.json()["status"] == "not_found"
 
 
 def test_ungrounded_fact_is_not_written_into_the_graph(client: TestClient):
@@ -1908,9 +1946,15 @@ def test_tricky_questions_stay_with_the_person_who_was_named(client: TestClient)
         assert client.post(f"/api/v1/memories/{jathin}/extract").status_code == 200
         assert client.post(f"/api/v1/memories/{phone}/extract").status_code == 200
 
+    packs: dict[str, str] = {}
+
+    def trap_phrase(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        packs[question] = "\n".join(evidence_blocks)
+        return "HALLUCINATED"
+
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
-        patch("app.services.retrieval.synthesize_grounded_answer", return_value="HALLUCINATED"),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=trap_phrase),
     ):
         missed = client.post("/api/v1/ask", json={"question": "Did I miss my convocation?"}).json()
         friend = client.post("/api/v1/ask", json={"question": "Is Jagadesh my friend?"}).json()
@@ -1919,18 +1963,17 @@ def test_tricky_questions_stay_with_the_person_who_was_named(client: TestClient)
         cost = client.post("/api/v1/ask", json={"question": "How much did the guitar cost?"}).json()
         breakup = client.post("/api/v1/ask", json={"question": "Did Jathin and I break up?"}).json()
 
-    assert missed["answer"].startswith("No. Jagadesh missed")
-    assert "you missed" not in missed["answer"].lower()
-    assert "don't call Jagadesh your friend" in friend["answer"]
-    assert "April" not in birthday["answer"]
-    assert "no record of your birthday" in birthday["answer"].lower()
-    assert "Nokia" in owned["answer"]
-    assert "earphones" not in owned["answer"].lower()
-    assert "guitar" in cost["answer"]
-    assert "much" not in cost["answer"].lower()
-    assert "10,000" in cost["answer"]
-    assert "best friend" in breakup["answer"]
-    assert "air hostess" in breakup["answer"]
+    for reply in (missed, friend, birthday, owned, cost, breakup):
+        assert "HALLUCINATED" not in reply["answer"]
+    assert "Jagadesh" in packs["Did I miss my convocation?"]
+    assert "convocation" in packs["Did I miss my convocation?"].lower()
+    assert "Jagadesh" in packs.get("Is Jagadesh my friend?", "") or friend["status"] == "not_found"
+    assert "April" not in packs.get("What's my birthday?", "")
+    assert "Nokia" in packs["What phone do I use?"]
+    assert "guitar" in packs["How much did the guitar cost?"].lower()
+    assert "10,000" in packs["How much did the guitar cost?"]
+    assert "Jathin" in packs["Did Jathin and I break up?"]
+    assert "air hostess" in packs["Did Jathin and I break up?"].lower()
 
 
 def test_a_new_note_uses_the_same_rules(client: TestClient):
@@ -1962,23 +2005,28 @@ def test_a_new_note_uses_the_same_rules(client: TestClient):
     ):
         assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
 
+    packs: dict[str, str] = {}
+
+    def trap_phrase(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        packs[question] = "\n".join(evidence_blocks)
+        return "HALLUCINATED"
+
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
-        patch("app.services.retrieval.synthesize_grounded_answer", return_value="HALLUCINATED"),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=trap_phrase),
     ):
         got = client.post("/api/v1/ask", json={"question": "Did I get a camera?"}).json()
         mine = client.post("/api/v1/ask", json={"question": "What camera do I use?"}).json()
         sister = client.post("/api/v1/ask", json={"question": "Is Riya my sister?"}).json()
         wish = client.post("/api/v1/ask", json={"question": "Am I a photographer?"}).json()
 
-    assert got["answer"].startswith("No. Riya has")
-    assert "you got" not in got["answer"].lower()
-    assert "Riya" in mine["answer"]
-    assert "no record of you having one" in mine["answer"].lower()
-    assert "don't call Riya your sister" in sister["answer"]
-    assert "photographer" in wish["answer"]
-    assert "want to be" in wish["answer"].lower()
-    assert "HALLUCINATED" not in got["answer"]
+    for reply in (got, mine, sister, wish):
+        assert "HALLUCINATED" not in reply["answer"]
+    assert "Riya" in packs["Did I get a camera?"]
+    assert "camera" in packs["Did I get a camera?"].lower()
+    assert "Riya" in packs["What camera do I use?"]
+    assert "Riya" in packs["Is Riya my sister?"]
+    assert "photographer" in packs["Am I a photographer?"].lower()
 
 
 def test_someone_elses_job_is_not_spoken_as_yours(client: TestClient):
@@ -2014,23 +2062,26 @@ def test_someone_elses_job_is_not_spoken_as_yours(client: TestClient):
     ):
         assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
 
+    packs: dict[str, str] = {}
+
+    def phrase_job(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        packs[question] = "\n".join(evidence_blocks)
+        return "You are a pilot, and your girlfriend is based in Delhi."
+
     with (
         patch("app.services.retrieval.embed_text", return_value=None),
-        patch(
-            "app.services.retrieval.synthesize_grounded_answer",
-            return_value="You are a pilot, and your girlfriend is based in Delhi.",
-        ),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_job),
     ):
         job = client.post("/api/v1/ask", json={"question": "Am I a pilot?"}).json()
         who = client.post("/api/v1/ask", json={"question": "Who is Hemanth?"}).json()
 
-    assert job["answer"].startswith("No.")
-    assert "Hemanth" in job["answer"]
     assert "you are a pilot" not in job["answer"].lower()
     assert "Delhi" not in job["answer"]
-    assert "Hemanth" in who["answer"]
-    assert "pilot" in who["answer"].lower()
+    assert "Hemanth" in packs["Am I a pilot?"] or "pilot" in packs["Am I a pilot?"].lower()
+    assert "Hemanth" in packs["Who is Hemanth?"]
+    assert "pilot" in packs["Who is Hemanth?"].lower()
     assert "girlfriend" not in who["answer"].lower()
+    assert "Delhi" not in who["answer"]
 
 
 def test_my_personality_does_not_use_someone_elses_traits(client: TestClient):
@@ -2062,7 +2113,15 @@ def test_my_personality_does_not_use_someone_elses_traits(client: TestClient):
     ):
         assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
 
-    with patch("app.services.retrieval.embed_text", return_value=None):
+    def phrase_self(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        assert "Jathin" not in text
+        return "I couldn't find a record of that in your memories."
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_self),
+    ):
         asked = client.post("/api/v1/ask", json={"question": "tell me about my personality"}).json()
         again = client.post("/api/v1/ask", json={"question": "i am asking abt my personality?"}).json()
 
@@ -2124,8 +2183,18 @@ def test_name_followup_stays_on_the_last_note_and_complaints_do_not_invent(clien
             "text": "Yes, you have a golden retriever dog that was born on October 15th of last year.",
         },
     ]
-    named = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
-    assert "no name recorded" in named["answer"].lower()
+    def phrase_name(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        assert "Jathin" not in text
+        assert "Tejas" not in text
+        assert "Sulur" not in text
+        if "Bruno" in text:
+            return "His name is Bruno."
+        return "No name is recorded in this note."
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_name):
+        named = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
+    assert "no name" in named["answer"].lower()
     assert "Jathin" not in named["answer"]
     assert "Tejas" not in named["answer"]
     assert "Sulur" not in named["answer"]
@@ -2138,7 +2207,8 @@ def test_name_followup_stays_on_the_last_note_and_complaints_do_not_invent(clien
             "recorded_at": "2025-10-16T10:00:00Z",
         },
     )
-    known = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_name):
+        known = client.post("/api/v1/ask", json={"question": "whats his name", "history": history}).json()
     assert known["answer"] == "His name is Bruno."
     assert "Jathin" not in known["answer"]
 
@@ -2154,11 +2224,12 @@ def test_name_followup_stays_on_the_last_note_and_complaints_do_not_invent(clien
         {"role": "user", "text": "whats his name"},
         {"role": "mimo", "text": named["answer"]},
     ]
-    pressing = client.post(
-        "/api/v1/ask",
-        json={"question": "i am asking you do u know it ?", "history": asked_again},
-    ).json()
-    assert "no name recorded" in pressing["answer"].lower()
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_name):
+        pressing = client.post(
+            "/api/v1/ask",
+            json={"question": "i am asking you do u know it ?", "history": asked_again},
+        ).json()
+    assert "no name" in pressing["answer"].lower()
     assert "GATE" not in pressing["answer"]
     assert "lazy" not in pressing["answer"]
     assert "Jathin" not in pressing["answer"]
@@ -2202,9 +2273,19 @@ def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
         "time",
     ]
     # "time" is asked after Mimo has already said when the dog note was recorded.
+    def phrase_when(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        assert "GATE" not in text
+        assert "Wipro" not in text
+        assert "TCS" not in text
+        if "December 17, 2026" in text:
+            return "That memory was recorded on December 17, 2026 at 1:40 PM."
+        return _phrase_from_records(question, evidence_blocks)
+
     spoken = list(history)
     for question in asked:
-        got = client.post("/api/v1/ask", json={"question": question, "history": spoken}).json()
+        with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_when):
+            got = client.post("/api/v1/ask", json={"question": question, "history": spoken}).json()
         assert "December 17, 2026" in got["answer"], got["answer"]
         assert "recorded" in got["answer"].lower()
         assert " AM" in got["answer"] or " PM" in got["answer"]
@@ -2222,16 +2303,17 @@ def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
         ]
 
     # The reply text no longer has to contain "dog". The source id is enough.
-    by_id = client.post(
-        "/api/v1/ask",
-        json={
-            "question": "time",
-            "history": [
-                {"role": "user", "text": "and the clock?"},
-                {"role": "mimo", "text": "Noted.", "source_ids": [dog["id"]]},
-            ],
-        },
-    ).json()
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_when):
+        by_id = client.post(
+            "/api/v1/ask",
+            json={
+                "question": "time",
+                "history": [
+                    {"role": "user", "text": "and the clock?"},
+                    {"role": "mimo", "text": "Noted.", "source_ids": [dog["id"]]},
+                ],
+            },
+        ).json()
     assert "December 17, 2026" in by_id["answer"]
     assert by_id["citations"][0]["source_id"] == dog["id"]
     assert "GATE" not in by_id["answer"]
@@ -2241,23 +2323,39 @@ def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
         {"role": "user", "text": "what happened to my dog"},
         {"role": "mimo", "text": "Your golden retriever dog was bitten.", "source_ids": [dog["id"]]},
     ]
-    named = client.post("/api/v1/ask", json={"question": "whats his name", "history": held}).json()
-    assert "no name recorded" in named["answer"].lower()
+    def phrase_held(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        if "gate exam" in question.lower():
+            assert "GATE" in text
+            assert "golden" not in text.lower()
+            return "That memory was recorded on December 16, 2026 at 7:00 AM."
+        assert "GATE" not in text
+        if "name" in question.lower():
+            return "No name is recorded in this note."
+        if "live" in question.lower():
+            return "That detail is not in this note."
+        return phrase_when(question, evidence_blocks)
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_held):
+        named = client.post("/api/v1/ask", json={"question": "whats his name", "history": held}).json()
+    assert "no name" in named["answer"].lower()
     assert named["citations"][0]["source_id"] == dog["id"]
     assert "Jathin" not in named["answer"]
     assert "GATE" not in named["answer"]
     assert "Wipro" not in named["answer"]
 
-    missing = client.post("/api/v1/ask", json={"question": "where does he live", "history": held}).json()
-    assert missing["answer"] == "That isn't in this note."
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_held):
+        missing = client.post("/api/v1/ask", json={"question": "where does he live", "history": held}).json()
+    assert "not in this note" in missing["answer"].lower()
     assert missing["citations"][0]["source_id"] == dog["id"]
     assert "GATE" not in missing["answer"]
     assert "Wipro" not in missing["answer"]
 
-    switched = client.post(
-        "/api/v1/ask",
-        json={"question": "the gate exam memory is recorded when?", "history": held},
-    ).json()
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_held):
+        switched = client.post(
+            "/api/v1/ask",
+            json={"question": "the gate exam memory is recorded when?", "history": held},
+        ).json()
     assert switched["citations"][0]["source_id"] != dog["id"]
     assert "recorded on" in switched["answer"].lower()
     assert "golden" not in switched["answer"].lower()
@@ -2335,7 +2433,19 @@ def test_a_shorter_name_does_not_take_someone_elses_birthday(client: TestClient)
     detail = client.get(f"/api/v1/entities/{manendra['id']}").json()
     assert all(fact["predicate"] != "birthday" for fact in detail["facts"])
 
-    with patch("app.services.retrieval.embed_text", return_value=None):
+    def phrase_birthday(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        if "Mani" in question and "Manendra" not in question:
+            assert "January 3rd" in text
+            assert "Manendra" not in text
+            return "Mani's birthday is January 3rd."
+        assert "January" not in text
+        return "There's no birthday recorded for Manendra."
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_birthday),
+    ):
         mani_birthday = client.post("/api/v1/ask", json={"question": "when is Mani's birthday"}).json()
         manendra_birthday = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
 
@@ -2404,7 +2514,17 @@ def test_a_nickname_joins_the_person_in_the_graph(client: TestClient):
     assert "nickname" in told["answer"].lower()
     assert "same person" in told["answer"].lower()
 
-    with patch("app.services.retrieval.embed_text", return_value=None):
+    def phrase_joined(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        text = "\n".join(evidence_blocks)
+        assert "January 3rd" in text
+        if "Mani" in question:
+            return "Mani's birthday is January 3rd."
+        return "Manendra's birthday is January 3rd."
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_joined),
+    ):
         by_nickname = client.post("/api/v1/ask", json={"question": "when is Mani's birthday"}).json()
         by_name = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
 
@@ -2447,7 +2567,13 @@ def test_editing_a_profile_nickname_joins_the_other_person(client: TestClient):
     assert saved.status_code == 200
     assert "Mani" in saved.json()["aliases"]
 
-    with patch("app.services.retrieval.embed_text", return_value=None):
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch(
+            "app.services.retrieval.synthesize_grounded_answer",
+            return_value="Manendra's birthday is January 3rd.",
+        ),
+    ):
         asked = client.post("/api/v1/ask", json={"question": "when is Manendra's birthday"}).json()
     assert asked["answer"] == "Manendra's birthday is January 3rd."
 
@@ -2498,13 +2624,26 @@ def test_a_small_edit_replaces_what_ask_says(client: TestClient):
     mine = client.patch("/api/v1/auth/me", json={"display_name": "Manideep", "date_of_birth": "1998-04-02"})
     assert mine.status_code == 200
 
-    with patch("app.services.retrieval.embed_text", return_value=None):
+    packs: dict[str, str] = {}
+
+    def phrase_edit(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
+        packs[question] = "\n".join(evidence_blocks)
+        if "birthday" in question.lower():
+            return "Your birthday is 1998-04-02."
+        return "Jathin is a harbour pilot and keeps a blue notebook."
+
+    with (
+        patch("app.services.retrieval.embed_text", return_value=None),
+        patch("app.services.retrieval.synthesize_grounded_answer", side_effect=phrase_edit),
+    ):
         who = client.post("/api/v1/ask", json={"question": "who is Jathin"}).json()
         birthday = client.post("/api/v1/ask", json={"question": "what's my birthday"}).json()
 
+    assert "harbour pilot" in packs["who is Jathin"].lower()
+    assert "flying officer" not in packs["who is Jathin"].lower()
+    assert "blue notebook" in packs["who is Jathin"].lower()
+    assert "1998-04-02" in packs["what's my birthday"]
     assert "harbour pilot" in who["answer"].lower()
-    assert "flying officer" not in who["answer"].lower()
-    assert "blue notebook" in who["answer"].lower()
     assert "1998-04-02" in birthday["answer"]
 
 
