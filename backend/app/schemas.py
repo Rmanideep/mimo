@@ -60,6 +60,24 @@ class ProcessingRunRead(BaseModel):
     created_at: UTCDatetime
 
 
+class EmotionTag(BaseModel):
+    """One grounded feeling found inside a capture."""
+
+    emotion: str
+    excerpt: str
+    experience: str = ""
+
+
+class EmotionTallyResponse(BaseModel):
+    """Counts of tagged experience emotions across the archive."""
+
+    counts: dict[str, int]
+    total: int
+    distinct: int
+    tagged_memories: int
+    pending_memories: int
+
+
 class MemoryRead(BaseModel):
     """Read schema for a captured Source memory."""
 
@@ -90,6 +108,7 @@ class MemoryRead(BaseModel):
     session_group_id: str | None = None
     processing_status: str
     processing_error: str | None = None
+    emotion_tags: list[EmotionTag] = Field(default_factory=list)
     created_at: UTCDatetime
     updated_at: UTCDatetime | None = None
 

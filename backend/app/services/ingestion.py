@@ -42,6 +42,19 @@ def ensure_default_user(db: Session, user_id: str | None = None) -> User:
     return user
 
 
+def _emotion_tags_for_read(raw: object) -> list[dict]:
+    if isinstance(raw, str):
+        try:
+            import json
+
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(raw, list):
+        return []
+    return [tag for tag in raw if isinstance(tag, dict) and tag.get("emotion") and tag.get("excerpt")]
+
+
 def to_memory_read(source: Source) -> MemoryRead:
     """Convert a Source ORM object into the API response schema."""
     has_audio = bool(source.storage_uri)
@@ -73,6 +86,7 @@ def to_memory_read(source: Source) -> MemoryRead:
         session_group_id=source.session_group_id,
         processing_status=source.processing_status,
         processing_error=source.processing_error,
+        emotion_tags=_emotion_tags_for_read(source.emotion_tags),
         created_at=source.created_at,
         updated_at=source.updated_at,
     )
@@ -371,6 +385,9 @@ def reset_source_knowledge_graph(db: Session, user_id: str, source_id: str) -> N
             db.delete(row)
 
     purge_source_derived_knowledge(db, user_id, source_id)
+    source = db.get(Source, source_id)
+    if source is not None:
+        source.emotion_tags = None
     db.flush()
 
     # Revert merged generic/child entities if the target named entity no longer appears in any remaining linked memory

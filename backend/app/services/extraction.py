@@ -1284,7 +1284,14 @@ def extract_source_knowledge(
                     )
                 )
 
+    from app.services.emotions import tag_source_emotions
     from app.services.learning import absorb_record
+    from app.services.llm import LLMUnavailableError as EmotionTagUnavailable
+
+    try:
+        tag_source_emotions(db, source, force=True)
+    except EmotionTagUnavailable:
+        source.emotion_tags = None
 
     absorb_record(db, source.user_id, text, source.id)
     repair_person_profiles(db, source.user_id)

@@ -1,6 +1,6 @@
 import { Platform } from "react-native";
 import type * as SQLiteTypes from "expo-sqlite";
-import { LocalMemoryItem, RemoteMemory, SyncStatus } from "../types";
+import { EmotionTagItem, LocalMemoryItem, RemoteMemory, SyncStatus } from "../types";
 
 const DB_NAME = "memory_palace_local.db";
 const DEFAULT_SERVER_URL = "http://localhost:8000";
@@ -81,10 +81,25 @@ async function getDb(): Promise<SQLiteTypes.SQLiteDatabase> {
       await db.execAsync("ALTER TABLE memories ADD COLUMN captured_place_name TEXT;").catch(() => undefined);
       await db.execAsync("ALTER TABLE memories ADD COLUMN captured_latitude REAL;").catch(() => undefined);
       await db.execAsync("ALTER TABLE memories ADD COLUMN captured_longitude REAL;").catch(() => undefined);
+      await db.execAsync("ALTER TABLE memories ADD COLUMN emotion_tags TEXT;").catch(() => undefined);
       return db;
     })();
   }
   return dbPromise;
+}
+
+function parseEmotionTags(raw: unknown): EmotionTagItem[] | undefined {
+  if (raw == null || raw === "") return undefined;
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return Array.isArray(parsed) ? (parsed as EmotionTagItem[]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function serializeEmotionTags(tags?: EmotionTagItem[] | null): string | null {
+  return tags ? JSON.stringify(tags) : null;
 }
 
 function rowToMemory(row: Record<string, unknown>): LocalMemoryItem {
@@ -95,6 +110,7 @@ function rowToMemory(row: Record<string, unknown>): LocalMemoryItem {
     title: row.title ? String(row.title) : null,
     rawText: row.raw_text ? String(row.raw_text) : null,
     transcriptText: row.transcript_text ? String(row.transcript_text) : null,
+    emotionTags: parseEmotionTags(row.emotion_tags),
     localAudioUri: row.local_audio_uri ? String(row.local_audio_uri) : null,
     remoteAudioUrl: row.remote_audio_url ? String(row.remote_audio_url) : null,
     localPhotoUri: row.local_photo_uri ? String(row.local_photo_uri) : null,
@@ -222,11 +238,11 @@ export async function saveLocalCapture(item: LocalMemoryItem): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO memories (
-      client_id, server_id, source_type, title, raw_text, transcript_text,
+      client_id, server_id, source_type, title, raw_text, transcript_text, emotion_tags,
       local_audio_uri, remote_audio_url, local_photo_uri, remote_photo_url,
       duration_seconds, recorded_at, captured_timezone, captured_place_name,
       captured_latitude, captured_longitude, sync_status, processing_status, last_error
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(client_id) DO UPDATE SET
       title = excluded.title,
       raw_text = excluded.raw_text,
@@ -234,6 +250,7 @@ export async function saveLocalCapture(item: LocalMemoryItem): Promise<void> {
       captured_place_name = COALESCE(excluded.captured_place_name, memories.captured_place_name),
       captured_latitude = COALESCE(excluded.captured_latitude, memories.captured_latitude),
       captured_longitude = COALESCE(excluded.captured_longitude, memories.captured_longitude),
+      emotion_tags = COALESCE(excluded.emotion_tags, memories.emotion_tags),
       sync_status = excluded.sync_status`,
     item.clientId,
     item.serverId,
@@ -241,6 +258,7 @@ export async function saveLocalCapture(item: LocalMemoryItem): Promise<void> {
     item.title,
     item.rawText,
     item.transcriptText,
+    serializeEmotionTags(item.emotionTags),
     item.localAudioUri,
     item.remoteAudioUrl,
     item.localPhotoUri ?? null,
@@ -307,6 +325,7 @@ export async function markSynced(clientId: string, remote: RemoteMemory): Promis
             ...m,
             serverId: remote.id,
             transcriptText: remote.transcript_text,
+            emotionTags: remote.emotion_tags ?? m.emotionTags,
             localAudioUri: remote.audio_url ? m.localAudioUri : null,
             remoteAudioUrl: remote.audio_url,
             remotePhotoUrl: remote.photo_url ?? m.remotePhotoUrl ?? null,
@@ -324,12 +343,14 @@ export async function markSynced(clientId: string, remote: RemoteMemory): Promis
     `UPDATE memories
      SET server_id = ?, transcript_text = ?, remote_audio_url = ?,
          remote_photo_url = COALESCE(?, remote_photo_url),
+         emotion_tags = COALESCE(?, emotion_tags),
          sync_status = 'synced', processing_status = ?, last_error = NULL
      WHERE client_id = ?`,
     remote.id,
     remote.transcript_text,
     remote.audio_url,
     remote.photo_url ?? null,
+    serializeEmotionTags(remote.emotion_tags),
     remote.processing_status,
     clientId
   );
@@ -363,6 +384,10 @@ export async function upsertRemoteMemories(remotes: RemoteMemory[]): Promise<voi
         title: r.title ?? prev?.title ?? null,
         rawText: r.raw_text ?? prev?.rawText ?? null,
         transcriptText: r.transcript_text ?? prev?.transcriptText ?? null,
+        emotionTags:
+          r.processing_status === "extracted"
+            ? (r.emotion_tags ?? [])
+            : (r.emotion_tags?.length ? r.emotion_tags : prev?.emotionTags),
         localAudioUri: prev?.localAudioUri ?? null,
         remoteAudioUrl: r.audio_url ?? prev?.remoteAudioUrl ?? null,
         localPhotoUri: prev?.localPhotoUri ?? null,
@@ -385,16 +410,17 @@ export async function upsertRemoteMemories(remotes: RemoteMemory[]): Promise<voi
   for (const r of remotes) {
     await db.runAsync(
       `INSERT INTO memories (
-        client_id, server_id, source_type, title, raw_text, transcript_text,
+        client_id, server_id, source_type, title, raw_text, transcript_text, emotion_tags,
         local_audio_uri, remote_audio_url, remote_photo_url, duration_seconds, recorded_at,
         captured_timezone, captured_place_name, captured_latitude, captured_longitude,
         sync_status, processing_status, last_error
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, NULL)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, NULL)
       ON CONFLICT(client_id) DO UPDATE SET
         server_id = excluded.server_id,
         title = COALESCE(excluded.title, memories.title),
         raw_text = COALESCE(excluded.raw_text, memories.raw_text),
         transcript_text = COALESCE(excluded.transcript_text, memories.transcript_text),
+        emotion_tags = COALESCE(excluded.emotion_tags, memories.emotion_tags),
         remote_audio_url = COALESCE(excluded.remote_audio_url, memories.remote_audio_url),
         remote_photo_url = COALESCE(excluded.remote_photo_url, memories.remote_photo_url),
         captured_place_name = COALESCE(excluded.captured_place_name, memories.captured_place_name),
@@ -409,6 +435,9 @@ export async function upsertRemoteMemories(remotes: RemoteMemory[]): Promise<voi
       r.title,
       r.raw_text,
       r.transcript_text,
+      serializeEmotionTags(
+        r.processing_status === "extracted" ? (r.emotion_tags ?? []) : r.emotion_tags
+      ),
       r.audio_url,
       r.photo_url ?? null,
       r.duration_seconds,
