@@ -71,7 +71,9 @@ Build the answer from the records:
 - When the evidence mentions a photo, describe only what the evidence says is in it.
 - If the records answer only part of the question, answer that part in their words as closely as the evidence allows, and say what was not recorded.
 - If two records disagree, say both, including the time of each when the evidence has it. Do not choose one and drop the other.
-- A plan, a joke, a wish, or an intention stays what the capture says it is. It is not something that already happened, and it does not create a relationship the capture did not name.
+- When the question asks what is true now, prefer lines marked current. Keep a Past Fact or Past plan only when they asked for history, or when no current line answers them.
+- A plan, a joke, a wish, or an intention stays what the capture says it is. It is not something that already happened, and it does not create a relationship the capture did not name. A Past plan is no longer upcoming.
+- Standing context is who this person is. Use it to stay oriented. Do not treat it as the answer to a question the records do not support.
 - If a line says more memories exist than the lines you were shown, say how many were filed. Do not fill in the ones you cannot see.
 - If the records do not answer the question, say you couldn't find a record of that in their memories. Do not offer a nearby fact in its place.
 

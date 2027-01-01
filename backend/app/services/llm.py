@@ -413,13 +413,16 @@ def embed_text(text: str) -> list[float] | None:
             response = httpx.post(
                 "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
                 headers={"x-goog-api-key": settings.gemini_api_key.strip()},
-                json={"content": {"parts": [{"text": clean}]}},
+                json={
+                    "content": {"parts": [{"text": clean}]},
+                    "outputDimensionality": 768,
+                },
                 timeout=6.0,
             )
             response.raise_for_status()
             values = (response.json().get("embedding") or {}).get("values")
             if isinstance(values, list) and values:
-                return values
+                return values[:768] if len(values) > 768 else values
         except Exception:
             if (settings.llm_provider or "auto").strip().lower() == "gemini":
                 return None

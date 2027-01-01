@@ -383,6 +383,34 @@ def fts_search_source_ids(db: Session, user_id: str, terms: list[str], limit: in
     return [r[0] for r in rows]
 
 
+def _session_dialect(db: Session) -> str:
+    bind = db.get_bind()
+    return bind.dialect.name if bind is not None else engine.dialect.name
+
+
+def keyword_search_unit_ids(db: Session, user_id: str, terms: list[str], limit: int = 60) -> list[str]:
+    """Bounded LIKE fallback when FTS is unavailable."""
+    cleaned = [t for t in terms if len(t) >= 2][:8]
+    if not cleaned:
+        return []
+    clauses = " OR ".join(f"content_text LIKE :t{i}" for i in range(len(cleaned)))
+    params: dict[str, object] = {"user_id": user_id, "lim": limit}
+    for i, term in enumerate(cleaned):
+        params[f"t{i}"] = f"%{term}%"
+    try:
+        rows = db.execute(
+            text(
+                "SELECT id FROM memory_units WHERE user_id = :user_id AND ("
+                + clauses
+                + ") LIMIT :lim"
+            ),
+            params,
+        ).fetchall()
+        return [r[0] for r in rows]
+    except Exception:
+        return []
+
+
 def fts_search_entity_ids(db: Session, user_id: str, terms: list[str], limit: int = 20) -> list[str]:
     """Query entity nodes with BM25 / keyword ranking."""
     if not terms:
@@ -415,31 +443,109 @@ def fts_search_entity_ids(db: Session, user_id: str, terms: list[str], limit: in
 
 
 def vec_upsert_unit(db: Session, unit_id: str, embedding: list[float] | None) -> None:
-    """Store a unit embedding in sqlite-vec when the dimension matches."""
-    if engine.dialect.name != "sqlite" or not sqlite_vec_available() or not embedding or len(embedding) != 768:
+    """Store a unit embedding in sqlite-vec or pgvector when the dimension matches."""
+    if not embedding or len(embedding) != 768:
         return
-    try:
-        db.execute(text("DELETE FROM memory_units_vec WHERE unit_id = :uid"), {"uid": unit_id})
-        db.execute(
-            text("INSERT INTO memory_units_vec(unit_id, embedding) VALUES (:uid, :emb)"),
-            {"uid": unit_id, "emb": str(embedding)},
-        )
-    except Exception:
-        pass
+    dialect = _session_dialect(db)
+    if dialect == "sqlite":
+        if not sqlite_vec_available():
+            return
+        try:
+            db.execute(text("DELETE FROM memory_units_vec WHERE unit_id = :uid"), {"uid": unit_id})
+            db.execute(
+                text("INSERT INTO memory_units_vec(unit_id, embedding) VALUES (:uid, :emb)"),
+                {"uid": unit_id, "emb": str(embedding)},
+            )
+        except Exception:
+            pass
+        return
+    if dialect == "postgresql":
+        try:
+            db.execute(
+                text("UPDATE memory_units SET embedding_vec = :emb WHERE id = :uid"),
+                {"uid": unit_id, "emb": str(embedding)},
+            )
+        except Exception:
+            pass
 
 
 def vec_upsert_entity(db: Session, entity_id: str, embedding: list[float] | None) -> None:
-    """Store an entity embedding in sqlite-vec when the dimension matches."""
-    if engine.dialect.name != "sqlite" or not sqlite_vec_available() or not embedding or len(embedding) != 768:
+    """Store an entity embedding in sqlite-vec or pgvector when the dimension matches."""
+    if not embedding or len(embedding) != 768:
         return
-    try:
-        db.execute(text("DELETE FROM entities_vec WHERE entity_id = :eid"), {"eid": entity_id})
-        db.execute(
-            text("INSERT INTO entities_vec(entity_id, embedding) VALUES (:eid, :emb)"),
-            {"eid": entity_id, "emb": str(embedding)},
-        )
-    except Exception:
-        pass
+    dialect = _session_dialect(db)
+    if dialect == "sqlite":
+        if not sqlite_vec_available():
+            return
+        try:
+            db.execute(text("DELETE FROM entities_vec WHERE entity_id = :eid"), {"eid": entity_id})
+            db.execute(
+                text("INSERT INTO entities_vec(entity_id, embedding) VALUES (:eid, :emb)"),
+                {"eid": entity_id, "emb": str(embedding)},
+            )
+        except Exception:
+            pass
+        return
+    if dialect == "postgresql":
+        try:
+            db.execute(
+                text("UPDATE entities SET embedding_vec = :emb WHERE id = :eid"),
+                {"eid": entity_id, "emb": str(embedding)},
+            )
+        except Exception:
+            pass
+
+
+def vec_search_unit_ids(
+    db: Session,
+    user_id: str,
+    embedding: list[float] | None,
+    limit: int = 40,
+) -> list[str]:
+    """Return nearest memory-unit ids from the vector index, or [] if unavailable."""
+    if not embedding or len(embedding) != 768:
+        return []
+    dialect = _session_dialect(db)
+    if dialect == "sqlite" and sqlite_vec_available():
+        try:
+            rows = db.execute(
+                text(
+                    "SELECT unit_id FROM memory_units_vec "
+                    "WHERE embedding MATCH :emb AND k = :lim"
+                ),
+                {"emb": str(embedding), "lim": limit},
+            ).fetchall()
+            ids = [r[0] for r in rows]
+            if not ids:
+                return []
+            owned = {
+                row[0]
+                for row in db.execute(
+                    text(
+                        "SELECT id FROM memory_units WHERE user_id = :user_id AND id IN ("
+                        + ",".join(f":id{i}" for i in range(len(ids)))
+                        + ")"
+                    ),
+                    {"user_id": user_id, **{f"id{i}": uid for i, uid in enumerate(ids)}},
+                ).fetchall()
+            }
+            return [uid for uid in ids if uid in owned]
+        except Exception:
+            return []
+    if dialect == "postgresql":
+        try:
+            rows = db.execute(
+                text(
+                    "SELECT id FROM memory_units "
+                    "WHERE user_id = :user_id AND embedding_vec IS NOT NULL "
+                    "ORDER BY embedding_vec <=> :emb LIMIT :lim"
+                ),
+                {"user_id": user_id, "emb": str(embedding), "lim": limit},
+            ).fetchall()
+            return [r[0] for r in rows]
+        except Exception:
+            return []
+    return []
 
 
 def get_db() -> Generator[Session, None, None]:
