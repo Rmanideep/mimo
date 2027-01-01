@@ -79,6 +79,7 @@ class Source(Base):
         String(32), default="pending", index=True, nullable=False
     )  # pending | transcribing | transcribed | extracting | extracted | failed
     processing_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    emotion_tags: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True, nullable=False

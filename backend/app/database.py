@@ -63,6 +63,7 @@ def _run_safe_migrations() -> None:
         ("users", "date_of_birth", "VARCHAR(16)"),
         ("sources", "updated_at", "DATETIME"),
         ("sources", "original_text", "TEXT"),
+        ("sources", "emotion_tags", "JSON"),
         ("sources", "supersedes_id", "VARCHAR(36)"),
         ("sources", "superseded_by_id", "VARCHAR(36)"),
         ("entities", "embedding", "JSON"),
@@ -102,6 +103,7 @@ def _run_safe_migrations() -> None:
             conn.execute(text("UPDATE entities SET mention_count = COALESCE(mention_count, 0)"))
             # Recovered SQLite rows can store empty strings in JSON columns.
             conn.execute(text("UPDATE sources SET transcript_segments = NULL WHERE transcript_segments = ''"))
+            conn.execute(text("UPDATE sources SET emotion_tags = NULL WHERE emotion_tags = ''"))
             conn.execute(text("UPDATE memory_units SET embedding = NULL WHERE embedding = ''"))
             conn.execute(text("UPDATE entities SET embedding = NULL WHERE embedding = ''"))
             conn.execute(text("UPDATE entities SET aliases = '[]' WHERE aliases = '' OR aliases IS NULL"))

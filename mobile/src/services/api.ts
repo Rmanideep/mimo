@@ -2,6 +2,7 @@ import { Platform } from "react-native";
 import { getAuthSession } from "../db/localQueue";
 import {
   AskResponse,
+  EmotionTally,
   EntityDetail,
   EntityItem,
   FactItem,
@@ -122,6 +123,16 @@ export async function uploadMemoryPhoto(
   });
   if (!res.ok) throw new Error(`Photo upload failed (${res.status})`);
   return (await res.json()) as RemoteMemory;
+}
+
+export async function fetchEmotionTally(serverUrl: string): Promise<EmotionTally> {
+  const res = await fetch(`${serverUrl}/api/v1/emotions/tally`, {
+    headers: await authHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch emotion tally (${res.status})`);
+  }
+  return (await res.json()) as EmotionTally;
 }
 
 export async function fetchRemoteMemories(
