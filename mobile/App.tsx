@@ -19,11 +19,16 @@ import { MemoryDetailScreen } from "./src/screens/MemoryDetailScreen";
 import { PeopleScreen } from "./src/screens/PeopleScreen";
 import { ProfileScreen } from "./src/screens/ProfileScreen";
 import { TimelineScreen } from "./src/screens/TimelineScreen";
-import { ExperienceKind, LiquidGlassBackdrop } from "./src/components/LiquidGlassBackdrop";
+import { LiquidGlassBackdrop } from "./src/components/LiquidGlassBackdrop";
 import { TabIcon, TabKey } from "./src/components/TabIcon";
 import { theme } from "./src/theme";
 import { LocalMemoryItem } from "./src/types";
 import { feel, loadSoundsPreference } from "./src/utils/feel";
+import {
+  inferExperienceEmotion,
+  memoryEmotionText,
+  PlutchikEmotion,
+} from "./src/utils/plutchik";
 
 type Tab = TabKey;
 
@@ -80,29 +85,40 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [activityLevel, setActivityLevel] = useState(0);
-  const [experienceCounts, setExperienceCounts] = useState<Partial<Record<ExperienceKind, number>>>({});
+  const [experienceCounts, setExperienceCounts] = useState<Partial<Record<PlutchikEmotion, number>>>({});
   const [memorySignatures, setMemorySignatures] = useState<string[]>([]);
 
   useEffect(() => {
-    getServerUrl()
-      .then((serverUrl) => fetchEntities(serverUrl))
-      .then((entities) => {
+    Promise.all([
+      getServerUrl().then((serverUrl) => fetchEntities(serverUrl)),
+      listLocalMemories().catch(() => [] as LocalMemoryItem[]),
+    ])
+      .then(([entities, memories]) => {
         const graph = entities.filter((entity) => !entity.is_self);
-        setActivityLevel(graph.length);
-        setMemorySignatures(graph.slice(0, 12).map((entity) => `${entity.entity_type}:${entity.canonical_name}`));
-        const counts: Partial<Record<ExperienceKind, number>> = {};
-        for (const entity of graph) {
-          const kind: ExperienceKind =
-            entity.entity_type === "person"
-              ? "social"
-              : entity.entity_type === "place"
-                ? "travel"
-                : entity.entity_type === "goal" || entity.entity_type === "skill"
-                  ? "growth"
-                  : entity.entity_type === "object" || entity.entity_type === "book"
-                    ? "cozy"
-                    : "reflection";
-          counts[kind] = (counts[kind] ?? 0) + 1;
+        setActivityLevel(Math.max(graph.length, memories.length));
+        const memoryTexts = memories
+          .slice(0, 12)
+          .map((item) => memoryEmotionText(item))
+          .filter(Boolean);
+        const entityTexts = graph
+          .slice(0, 12)
+          .map((entity) => `${entity.entity_type}:${entity.canonical_name} ${entity.description || ""}`);
+        setMemorySignatures(memoryTexts.length > 0 ? memoryTexts : entityTexts);
+
+        const counts: Partial<Record<PlutchikEmotion, number>> = {};
+        if (memories.length > 0) {
+          for (const item of memories) {
+            const emotion = inferExperienceEmotion(memoryEmotionText(item));
+            counts[emotion] = (counts[emotion] ?? 0) + 1;
+          }
+        } else {
+          for (const entity of graph) {
+            const emotion = inferExperienceEmotion(
+              `${entity.canonical_name} ${entity.description || ""}`,
+              entity.entity_type
+            );
+            counts[emotion] = (counts[emotion] ?? 0) + 1;
+          }
         }
         setExperienceCounts(counts);
       })

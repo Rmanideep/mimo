@@ -2,12 +2,18 @@ import React, { useMemo } from "react";
 import { StyleSheet, View } from "react-native";
 import Svg, { Defs, RadialGradient, Rect, Stop } from "react-native-svg";
 
-export type ExperienceKind = "social" | "travel" | "growth" | "cozy" | "reflection";
+import {
+  inferExperienceEmotion,
+  PLUTCHIK_WHEEL,
+  PlutchikEmotion,
+} from "../utils/plutchik";
+
+export type { PlutchikEmotion };
 
 interface Props {
   userSeed?: string;
   activityLevel?: number;
-  experienceCounts?: Partial<Record<ExperienceKind, number>>;
+  experienceCounts?: Partial<Record<PlutchikEmotion, number>>;
   memorySignatures?: string[];
 }
 
@@ -36,21 +42,14 @@ function hslToHex(h: number, s: number, l: number): string {
 }
 
 function inferEmotionHue(text: string, fallbackHue: number): number {
-  const t = text.toLowerCase();
-  if (/\b(happy|joy|excited|proud|grateful|amazing|great|celebrate|birthday|laugh)\b/.test(t)) return 38;   // warm gold / sunlit amber
-  if (/\b(love|friend|family|grandma|cute|care|missed|kind|close|best)\b/.test(t)) return 345;            // warm rose / blush
-  if (/\b(sad|depress|lonely|anxious|stress|worry|fever|unwell|tired|injury|fracture|jobless)\b/.test(t)) return 216; // calm slate blue
-  if (/\b(angry|annoyed|frustrat|disliked|hate|unsolicited)\b/.test(t)) return 12;                       // muted terracotta / coral
-  if (/\b(trip|visit|travel|ride|bike|fly|aircraft|beach|sunset|nature)\b/.test(t)) return 186;           // serene seafoam / cerulean
-  if (/\b(goal|build|startup|app|exam|study|career|dream|idea|learn|book)\b/.test(t)) return 262;         // thoughtful violet / indigo
-  if (/\b(calm|peace|relax|coffee|tea|food|walk|morning|sleep|rest)\b/.test(t)) return 146;               // peaceful sage
-  return fallbackHue;
+  if (!text.trim()) return fallbackHue;
+  return PLUTCHIK_WHEEL[inferExperienceEmotion(text)].hue;
 }
 
 /**
  * Living Apple-26 Liquid Glass backdrop:
  * - Starts plain white when the knowledge graph is empty (0 memories).
- * - Gradually adds unique, emotion- and experience-driven colors as memories & the graph grow.
+ * - Gradually adds Plutchik-wheel colors as tagged experiences grow.
  */
 export function LiquidGlassBackdrop({
   userSeed = "mimo-founder",
@@ -66,29 +65,28 @@ export function LiquidGlassBackdrop({
     const progress = Math.min(1, totalMemories / 24);
     const layerCount = Math.min(10, totalMemories);
 
-    const moodHueBias: Record<ExperienceKind, number> = {
-      social: 142,
-      travel: 196,
-      growth: 262,
-      cozy: 34,
-      reflection: 214,
-    };
-    const topMood = (Object.keys(moodHueBias) as ExperienceKind[]).sort(
+    const moodHueBias = Object.fromEntries(
+      (Object.keys(PLUTCHIK_WHEEL) as PlutchikEmotion[]).map((emotion) => [
+        emotion,
+        PLUTCHIK_WHEEL[emotion].hue,
+      ])
+    ) as Record<PlutchikEmotion, number>;
+    const ranked = (Object.keys(moodHueBias) as PlutchikEmotion[]).sort(
       (a, b) => (experienceCounts?.[b] ?? 0) - (experienceCounts?.[a] ?? 0)
-    )[0];
-    const baseHue = ((userHash % 360) * 0.4 + moodHueBias[topMood] * 0.6) % 360;
+    );
+    const topMood = ranked[0] ?? "trust";
+    const baseHue = ((userHash % 360) * 0.25 + moodHueBias[topMood] * 0.75) % 360;
 
     return Array.from({ length: layerCount }, (_, idx) => {
       const sig = memorySignatures[idx] ?? `${userSeed}-${idx}-${totalMemories}`;
       const h = hashSeed(`${userSeed}:${idx}:${sig}`);
-      const emoHue = inferEmotionHue(sig, (baseHue + idx * 137.508) % 360);
-      const hue = (emoHue + (h % 36) - 18) % 360;
-      const saturation = 36 + ((h >> 3) % 24) + Math.round(progress * 20);
-      const lightness = 74 + ((h >> 6) % 12);
+      const emoHue = inferEmotionHue(sig, (baseHue + idx * 45) % 360);
+      const hue = (emoHue + (h % 16) - 8 + 360) % 360;
+      const saturation = 38 + ((h >> 3) % 18) + Math.round(progress * 16);
+      const lightness = 74 + ((h >> 6) % 10);
       const cx = `${12 + (h % 76)}%`;
       const cy = `${10 + ((h >> 8) % 80)}%`;
       const r = `${38 + ((h >> 12) % 26)}%`;
-      // Gentle hint at 1–2 memories, gradually richer as knowledge graph grows
       const opacity = Number(
         Math.max(0.14, Math.min(0.62, 0.14 + progress * 0.44 - idx * 0.02)).toFixed(2)
       );

@@ -23,6 +23,7 @@ import {
   updateRemoteTextMemory,
   uploadMemoryPhoto,
 } from "../services/api";
+import { ExperienceTag } from "../components/ExperienceTag";
 import { theme } from "../theme";
 import { feel } from "../utils/feel";
 import { LocalMemoryItem, SourceKnowledge } from "../types";
@@ -211,6 +212,7 @@ export function MemoryDetailScreen({ memory, onBack, onChanged }: Props) {
       <Text style={styles.metaText}>
         {new Date(memory.recordedAt).toLocaleString()} · {memory.sourceType.toUpperCase()}
       </Text>
+      <ExperienceTag memory={memory} />
 
       {photoUri ? (
         <View style={styles.photoCard}>
