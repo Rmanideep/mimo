@@ -10,6 +10,34 @@ from app.services.extraction import cosine_similarity, embed_text, extract_sourc
 from app.services.semantic_links import semantic_neighbor_scores
 
 
+def rebuild_knowledge_graph(db: Session, user_id: str) -> dict[str, object]:
+    """Re-file every kept note, then repair profiles and keyword links."""
+    from app.services.graph_index import refresh_graph_links
+    from app.services.profile_canon import repair_person_profiles
+
+    sources = db.scalars(
+        select(Source)
+        .where(
+            Source.user_id == user_id,
+            Source.deleted_at.is_(None),
+            Source.superseded_by_id.is_(None),
+            Source.source_type != "chat",
+        )
+        .order_by(Source.recorded_at.asc())
+    ).all()
+    rebuilt = 0
+    failed: list[str] = []
+    for source in sources:
+        if run_cognify(db, source):
+            rebuilt += 1
+        else:
+            failed.append(source.id)
+    repair_person_profiles(db, user_id)
+    refresh_graph_links(db, user_id)
+    db.commit()
+    return {"rebuilt": rebuilt, "failed": failed, "sources": len(sources)}
+
+
 def run_cognify(db: Session, source: Source) -> bool:
     """Run the 4-step Cognify pipeline on one stored episode."""
     if source.deleted_at is not None or source.superseded_by_id is not None:

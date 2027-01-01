@@ -739,6 +739,7 @@ def get_emotion_tally(
             Source.user_id == user_id,
             Source.deleted_at.is_(None),
             Source.superseded_by_id.is_(None),
+            Source.source_type != "chat",
         )
     ).all()
     return EmotionTallyResponse(**tally_emotion_tags(list(sources)))
@@ -799,7 +800,11 @@ def get_self_profile(
                         "building an app", "building a ", "second app", "motivation", "advice", "career",
                     )
                 )
-                if not is_abstract and f.object_value not in likes:
+                if (
+                    not is_abstract
+                    and f.object_value not in likes
+                    and val_low not in {"her", "him", "them", "it", "she", "he", "they"}
+                ):
                     likes.append(f.object_value)
             elif pred in {"dislike", "dislikes"} or pred.startswith("dislikes_"):
                 val_low = f.object_value.strip().lower()

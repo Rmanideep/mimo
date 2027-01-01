@@ -2840,3 +2840,159 @@ def test_ask_survives_facts_pointing_at_missing_memory_units(client: TestClient)
 
     assert answer["status"] in {"answered", "not_found", "needs_clarification"}
     assert "Internal Server Error" not in str(answer)
+
+
+def test_grandmother_and_grandma_are_the_same_person(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "grandma-synonym",
+            "raw_text": "My grandma is staying at our home. Her name is Sanyasamma.",
+            "recorded_at": "2026-12-16T18:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "My grandma is staying at our home. Her name is Sanyasamma.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Sanyasamma", "type": "person", "is_named": True}],
+            "facts": [],
+            "relationships": [
+                {"from": "SELF", "to": "Sanyasamma", "relation_type": "grandma", "epistemic_status": "stated", "confidence": 0.95},
+            ],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    grandma = client.post("/api/v1/ask", json={"question": "Who is my grandma?"}).json()
+    grandmother = client.post("/api/v1/ask", json={"question": "Who is my grandmother?"}).json()
+    assert grandma["status"] == "answered"
+    assert grandmother["status"] == "answered"
+    assert "Sanyasamma" in grandma["answer"]
+    assert "Sanyasamma" in grandmother["answer"]
+    assert grandma["citations"]
+    assert all(citation["source_id"] == source_id for citation in grandma["citations"])
+    assert all(citation["source_id"] == source_id for citation in grandmother["citations"])
+
+
+def test_likes_question_returns_every_recorded_like(client: TestClient):
+    first = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "like-all-1", "raw_text": "I like cheese maggi.", "recorded_at": "2026-12-01T10:00:00Z"},
+    ).json()["id"]
+    second = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "like-all-2", "raw_text": "I like how she used to smell.", "recorded_at": "2026-12-02T10:00:00Z"},
+    ).json()["id"]
+    extracts = [
+        {
+            "memory_units": [{
+                "content_text": "I like cheese maggi.",
+                "knowledge_domain": "self",
+                "entities": [],
+                "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "cheese maggi", "epistemic_status": "stated", "confidence": 0.95}],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": "I like how she used to smell.",
+                "knowledge_domain": "self",
+                "entities": [],
+                "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "how she used to smell", "epistemic_status": "stated", "confidence": 0.95}],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{first}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{second}/extract").status_code == 200
+
+    asked = client.post("/api/v1/ask", json={"question": "What do I like?"}).json()
+    assert asked["status"] == "answered"
+    assert "cheese maggi" in asked["answer"].lower()
+    assert "how she used to smell" in asked["answer"].lower()
+
+
+def test_own_personality_stays_empty_when_only_other_people_have_traits(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "other-personality",
+            "raw_text": "Jathin is witty and happy.",
+            "recorded_at": "2026-12-17T11:00:00Z",
+        },
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "Jathin is witty and happy.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Jathin", "type": "person", "is_named": True}],
+            "facts": [
+                {"subject": "Jathin", "predicate": "personality", "object_value": "witty", "epistemic_status": "stated", "confidence": 0.9},
+                {"subject": "Jathin", "predicate": "personality", "object_value": "happy", "epistemic_status": "stated", "confidence": 0.9},
+            ],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+
+    asked = client.post("/api/v1/ask", json={"question": "What is my personality?"}).json()
+    assert asked["status"] == "not_found"
+    assert "Jathin" not in asked["answer"]
+    assert "witty" not in asked["answer"].lower()
+    assert "personality" in asked["answer"].lower()
+
+
+def test_rebuild_knowledge_graph_refiles_kept_notes(client: TestClient):
+    source_id = client.post(
+        "/api/v1/memories/text",
+        json={"client_id": "rebuild-note", "raw_text": "I like cheese maggi.", "recorded_at": "2026-12-01T10:00:00Z"},
+    ).json()["id"]
+    extracted = {
+        "memory_units": [{
+            "content_text": "I like cheese maggi.",
+            "knowledge_domain": "self",
+            "entities": [],
+            "facts": [{"subject": "SELF", "predicate": "likes", "object_value": "cheese maggi", "epistemic_status": "stated", "confidence": 0.95}],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", return_value=extracted),
+    ):
+        assert client.post(f"/api/v1/memories/{source_id}/extract").status_code == 200
+        from app.services.cognify import rebuild_knowledge_graph
+
+        db = client.session_factory()
+        try:
+            report = rebuild_knowledge_graph(db, settings.default_user_id)
+        finally:
+            db.close()
+
+    assert report["rebuilt"] == 1
+    assert report["failed"] == []
+    likes = client.get("/api/v1/self-profile").json()["likes"]
+    assert "cheese maggi" in likes

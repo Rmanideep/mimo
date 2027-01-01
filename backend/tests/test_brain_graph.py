@@ -137,3 +137,27 @@ def test_openrouter_extraction_uses_the_configured_key_and_model():
     assert seen["json_mode"] is True
     assert "Hemanth" in str(payload)
     assert "gate" in str(payload)
+
+
+def test_a_bare_extraction_unit_is_kept():
+    from app.services.brain import _normalize_extraction_payload
+
+    wrapped = _normalize_extraction_payload({
+        "content_text": "I have a Royal Enfield bike.",
+        "facts": [{"subject": "SELF", "predicate": "owns", "object_value": "a Royal Enfield bike"}],
+        "entities": [{"name": "Royal Enfield bike", "type": "object"}],
+    })
+    assert wrapped["memory_units"][0]["content_text"] == "I have a Royal Enfield bike."
+    assert wrapped["memory_units"][0]["facts"][0]["object_value"] == "a Royal Enfield bike"
+
+
+def test_cover_does_not_treat_stray_payload_keys_as_filed_claims():
+    note = "I have a Royal Enfield bike."
+    covered = _cover_claims_node({
+        "text": note,
+        "claims": [note],
+        "payload": {"/tmp/audit.log": note},
+    })
+    units = covered["payload"]["memory_units"]
+    assert units
+    assert "Royal Enfield" in str(units)
