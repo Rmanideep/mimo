@@ -27,7 +27,12 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import fts_search_unit_ids, keyword_search_unit_ids, vec_search_unit_ids
+from app.database import (
+    fts_search_source_ids,
+    fts_search_unit_ids,
+    keyword_search_unit_ids,
+    vec_search_unit_ids,
+)
 from app.services.profile_canon import fully_supported, self_portrait_lines
 from app.models import (
     Entity,
@@ -385,11 +390,17 @@ def _linked_neighbor_blocks(
             ),
         )
     ).all()
-    opened: list[tuple[str, Source, str]] = []
+    chosen_times = [
+        _ensure_utc(src.recorded_at)
+        for unit_id in chosen_ids
+        if (unit := db.get(MemoryUnit, unit_id)) is not None
+        and (src := db.get(Source, unit.source_id)) is not None
+        and src.recorded_at is not None
+    ]
+    newest_chosen = max(chosen_times) if chosen_times else None
+    candidates: list[tuple[float, datetime, MemoryLink, MemoryUnit, Source, str]] = []
     seen = set(chosen)
     for link in links:
-        if len(opened) >= limit:
-            break
         if skip_state_updates and link.link_type == "state_update":
             continue
         if link.from_unit_id in chosen and link.to_unit_id in chosen:
@@ -401,15 +412,33 @@ def _linked_neighbor_blocks(
         if other is None or other.user_id != user_id:
             continue
         src = db.get(Source, other.source_id)
-        if src is None or src.deleted_at is not None:
+        if src is None or src.deleted_at is not None or src.superseded_by_id is not None:
             continue
         seen.add(other_id)
-        reason = link.link_type.replace("_", " ")
+        excerpt = (src.original_text or src.raw_text or src.transcript_text or other.content_text or "").strip()
+        recorded = _ensure_utc(src.recorded_at) if src.recorded_at is not None else datetime.now(timezone.utc)
+        candidates.append((float(link.weight or 0.0), recorded, link, other, src, excerpt))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    picked = candidates[:limit]
+    if newest_chosen is not None and candidates:
+        oldest = min(candidates, key=lambda item: item[1])
+        year_apart = (newest_chosen - oldest[1]).days >= 180
+        already = any(item[3].id == oldest[3].id for item in picked)
+        if year_apart and not already:
+            if len(picked) >= limit and picked:
+                picked[-1] = oldest
+            else:
+                picked.append(oldest)
+
+    opened: list[tuple[str, Source, str]] = []
+    for _weight, _recorded, link, _other, src, excerpt in picked:
+        reason = (link.connection_reason or link.reason or link.link_type.replace("_", " ")).strip()
         block = (
             f"[{src.id}] (linked memory, {reason}, recorded {src.recorded_at.date()}) "
-            f"Memory: {other.content_text}"
+            f"Memory: {excerpt}"
         )
-        opened.append((block, src, other.content_text))
+        opened.append((block, src, excerpt))
     return opened
 
 
@@ -1822,6 +1851,19 @@ def _load_candidate_units(
     fts_ranked_ids = fts_search_unit_ids(db, user_id, terms, limit=60)
     if not fts_ranked_ids and terms:
         fts_ranked_ids = keyword_search_unit_ids(db, user_id, terms, limit=60)
+    source_ids = fts_search_source_ids(db, user_id, terms, limit=40) if terms else []
+    if source_ids:
+        source_unit_ids = list(
+            db.scalars(
+                select(MemoryUnit.id).where(
+                    MemoryUnit.user_id == user_id,
+                    MemoryUnit.source_id.in_(source_ids),
+                )
+            ).all()
+        )
+        for unit_id in source_unit_ids:
+            if unit_id not in fts_ranked_ids:
+                fts_ranked_ids.append(unit_id)
     fts_rank_map = {
         uid: (len(fts_ranked_ids) - idx) / max(len(fts_ranked_ids), 1)
         for idx, uid in enumerate(fts_ranked_ids)
@@ -3719,19 +3761,22 @@ def answer_question(
         if temporal_intent.mode == "current" and unit.id in superseded_unit_ids:
             continue
 
-        # Selective Forgetting (RSPM / FSFM): skip cold_archive units during broad everyday
-        # queries unless explicitly asking about historical years/evolution or matched entities.
-        if (
-            unit.memory_tier == "cold_archive"
-            and temporal_intent.mode not in {"year_scoped", "evolution"}
-            and not matched_entities
-        ):
-            continue
-
         ppr_u = ppr_unit_scores.get(unit.id, 0.0)
         kw_u = unit_kw_scores.get(unit.id, 0.0)
         vec_u = unit_vec_scores.get(unit.id, 0.0)
         hits_u = unit_kw_hits.get(unit.id, 0)
+
+        # Old memories stay stored. A vague question can leave them quiet.
+        # A question that names the person, place, year, or topic still opens them.
+        topic_hit = bool(terms) and hits_u >= min(2, len(terms))
+        if (
+            unit.memory_tier == "cold_archive"
+            and temporal_intent.mode not in {"year_scoped", "evolution"}
+            and not matched_entities
+            and not topic_hit
+            and vec_u < 0.55
+        ):
+            continue
 
         # LongMemEval Abstention Gate: reject weak single generic word overlap when no graph/vector support
         has_strong_lexical = bool(terms) and (hits_u >= min(2, len(terms)))
@@ -3953,7 +3998,11 @@ def answer_question(
             question,
             terms,
             include_historical=temporal_intent.mode != "current",
-            include_cold=temporal_intent.mode in {"year_scoped", "evolution"} or bool(matched_entities),
+            include_cold=(
+                temporal_intent.mode in {"year_scoped", "evolution"}
+                or bool(matched_entities)
+                or bool(terms)
+            ),
             hops=3,
         )
         palace_blocks = [

@@ -238,7 +238,11 @@ export default function App() {
             }}
           />
         ) : activeTab === "people" ? (
-          <PeopleScreen userName={session.displayName || "Manideep"} userGender={session.gender} />
+          <PeopleScreen
+            userName={session.displayName || "Manideep"}
+            userGender={session.gender}
+            onOpenSourceId={openMemoryBySourceId}
+          />
         ) : activeTab === "globe" ? (
           <GlobeScreen onOpenSourceId={openMemoryBySourceId} />
         ) : activeTab === "ask" ? (

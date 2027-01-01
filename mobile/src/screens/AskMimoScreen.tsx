@@ -41,16 +41,11 @@ function recentHistory(messages: ChatMessage[]) {
   }));
 }
 
-function wantsTheRecord(question?: string): boolean {
-  return /\b(when|what day|which day|what date|show me|the notes)\b/i.test(question || "");
-}
-
-function uniqueDays(citations: EvidenceCitation[]): EvidenceCitation[] {
+function uniqueCitations(citations: EvidenceCitation[]): EvidenceCitation[] {
   const seen = new Set<string>();
   return citations.filter((citation) => {
-    const day = new Date(citation.recorded_at).toDateString();
-    if (seen.has(day)) return false;
-    seen.add(day);
+    if (seen.has(citation.source_id)) return false;
+    seen.add(citation.source_id);
     return true;
   });
 }
@@ -264,20 +259,24 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                   </View>
                 ) : null}
 
-                {m.response && m.response.citations.length > 0 && wantsTheRecord(m.originalQuestion) ? (
-                  <View style={styles.chipRow}>
-                    {uniqueDays(m.response.citations).slice(0, 3).map((cit) => (
+                {m.response && m.response.citations.length > 0 ? (
+                  <View style={styles.citationsBox}>
+                    <Text style={styles.sectionLabel}>From your memories</Text>
+                    {uniqueCitations(m.response.citations).slice(0, 4).map((cit) => (
                       <Pressable
                         key={cit.source_id}
-                        style={styles.chip}
+                        style={styles.citationItem}
                         onPress={() => onOpenSourceId(cit.source_id)}
                       >
-                        <Text style={styles.chipText}>
+                        <Text style={styles.citationMeta}>
                           {new Date(cit.recorded_at).toLocaleDateString(undefined, {
                             month: "short",
                             day: "numeric",
                             year: "numeric",
                           })}
+                        </Text>
+                        <Text style={styles.citationExcerpt} numberOfLines={2}>
+                          {cit.excerpt}
                         </Text>
                       </Pressable>
                     ))}

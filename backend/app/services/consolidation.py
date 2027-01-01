@@ -478,27 +478,66 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
         (l.from_unit_id, l.to_unit_id)
         for l in db.scalars(select(MemoryLink).where(MemoryLink.user_id == user_id)).all()
     }
+    units_by_id = {
+        unit.id: unit
+        for unit in db.scalars(select(MemoryUnit).where(MemoryUnit.user_id == user_id)).all()
+    }
+    sources_by_id = {
+        src.id: src
+        for src in db.scalars(select(Source).where(Source.user_id == user_id)).all()
+    }
+    entity_names = {
+        ent.id: ent.canonical_name
+        for ent in db.scalars(select(Entity).where(Entity.user_id == user_id)).all()
+    }
+
+    def _unit_time(unit_id: str) -> datetime:
+        unit = units_by_id.get(unit_id)
+        if unit is None:
+            return datetime.now(timezone.utc)
+        src = sources_by_id.get(unit.source_id)
+        stamp = (src.recorded_at if src is not None else None) or unit.event_time_start or unit.created_at
+        return _ensure_utc(stamp) if stamp is not None else datetime.now(timezone.utc)
+
+    def _add_shared_link(u1: str, u2: str, ent_id: str) -> None:
+        if u1 == u2 or (u1, u2) in existing_link_pairs or (u2, u1) in existing_link_pairs:
+            return
+        name = entity_names.get(ent_id, "the same person or place")
+        reason = f"Both memories mention {name}."
+        db.add(
+            MemoryLink(
+                id=str(uuid4()),
+                user_id=user_id,
+                from_unit_id=u1,
+                to_unit_id=u2,
+                link_type="shared_entity",
+                weight=0.75,
+                reason=reason,
+                connection_reason=reason,
+            )
+        )
+        existing_link_pairs.add((u1, u2))
+        stats["connected_units"] += 1
+
     for ent_id, unit_ids in units_by_entity.items():
-        if len(unit_ids) < 2:
+        live_ids = [uid for uid in unit_ids if uid in units_by_id]
+        if len(live_ids) < 2:
             continue
-        for i in range(len(unit_ids)):
-            for j in range(i + 1, min(i + 4, len(unit_ids))):
-                u1, u2 = unit_ids[i], unit_ids[j]
-                if (u1, u2) in existing_link_pairs or (u2, u1) in existing_link_pairs:
-                    continue
-                db.add(
-                    MemoryLink(
-                        id=str(uuid4()),
-                        user_id=user_id,
-                        from_unit_id=u1,
-                        to_unit_id=u2,
-                        link_type="shared_entity",
-                        weight=0.75,
-                        reason="Weekly deep cleanup associative link",
-                    )
-                )
-                existing_link_pairs.add((u1, u2))
-                stats["connected_units"] += 1
+        ordered = sorted(live_ids, key=_unit_time)
+        if len(ordered) <= 40:
+            for i in range(len(ordered)):
+                for j in range(i + 1, len(ordered)):
+                    _add_shared_link(ordered[i], ordered[j], ent_id)
+            continue
+        for i, unit_id in enumerate(ordered):
+            neighbors = {ordered[0], ordered[-1]}
+            for offset in range(1, 4):
+                if i - offset >= 0:
+                    neighbors.add(ordered[i - offset])
+                if i + offset < len(ordered):
+                    neighbors.add(ordered[i + offset])
+            for other_id in neighbors:
+                _add_shared_link(unit_id, other_id, ent_id)
 
     # 4b. Backfill missing semantic embeddings (capped per run so background stays fast)
     from app.services.llm import embed_text

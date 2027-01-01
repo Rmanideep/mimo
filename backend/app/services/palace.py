@@ -63,6 +63,18 @@ def locate_and_walk(
     q_embed = _embed(question)
     if not unit_ids and terms:
         unit_ids = keyword_search_unit_ids(db, user_id, terms, limit=40)
+    if source_ids:
+        source_unit_ids = list(
+            db.scalars(
+                select(MemoryUnit.id).where(
+                    MemoryUnit.user_id == user_id,
+                    MemoryUnit.source_id.in_(source_ids),
+                )
+            ).all()
+        )
+        for unit_id in source_unit_ids:
+            if unit_id not in unit_ids:
+                unit_ids.append(unit_id)
     vector_ids = vec_search_unit_ids(db, user_id, q_embed, limit=24)
     recent_ids = list(
         db.scalars(

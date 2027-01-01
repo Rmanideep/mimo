@@ -431,3 +431,204 @@ def test_today_memory_connects_to_last_years_note_about_the_same_person(client: 
         cited = {citation["source_id"] for citation in body["citations"]}
         assert older["id"] in cited
         assert newer["id"] in cited
+
+
+def test_cleanup_links_year_apart_memories_that_share_a_person(client: TestClient):
+    from app.models import Entity, MemoryLink, MemoryUnit, MemoryUnitEntity
+
+    db = client.session_factory()
+    user_id = settings.default_user_id
+    try:
+        user = db.get(User, user_id)
+        if user is None:
+            db.add(User(id=user_id, email=settings.default_user_email))
+            db.flush()
+        person = Entity(
+            id=str(uuid4()),
+            user_id=user_id,
+            entity_type="person",
+            canonical_name="Kasak",
+            is_named=True,
+        )
+        db.add(person)
+        older_text = "Met Kasak at the dock last winter."
+        newer_text = "Kasak called today about the same dock."
+        older = Source(
+            id=str(uuid4()),
+            user_id=user_id,
+            client_id="cleanup-kasak-2026",
+            source_type="text",
+            raw_text=older_text,
+            original_text=older_text,
+            content_hash=compute_sha256(older_text.encode("utf-8")),
+            recorded_at=datetime(2026, 1, 12, tzinfo=timezone.utc),
+            processing_status="extracted",
+        )
+        newer = Source(
+            id=str(uuid4()),
+            user_id=user_id,
+            client_id="cleanup-kasak-2027",
+            source_type="text",
+            raw_text=newer_text,
+            original_text=newer_text,
+            content_hash=compute_sha256(newer_text.encode("utf-8")),
+            recorded_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+            processing_status="extracted",
+        )
+        db.add_all([older, newer])
+        db.flush()
+        older_unit = MemoryUnit(
+            id=str(uuid4()),
+            user_id=user_id,
+            source_id=older.id,
+            content_text=older_text,
+            created_at=datetime(2026, 1, 12, tzinfo=timezone.utc),
+        )
+        newer_unit = MemoryUnit(
+            id=str(uuid4()),
+            user_id=user_id,
+            source_id=newer.id,
+            content_text=newer_text,
+            created_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        )
+        db.add_all([older_unit, newer_unit])
+        db.flush()
+        db.add_all([
+            MemoryUnitEntity(
+                id=str(uuid4()),
+                user_id=user_id,
+                memory_unit_id=older_unit.id,
+                entity_id=person.id,
+            ),
+            MemoryUnitEntity(
+                id=str(uuid4()),
+                user_id=user_id,
+                memory_unit_id=newer_unit.id,
+                entity_id=person.id,
+            ),
+        ])
+        db.commit()
+        unit_ids = {older_unit.id, newer_unit.id}
+    finally:
+        db.close()
+
+    with patch("app.services.llm.embed_text", return_value=None):
+        cleanup = client.post("/api/v1/deep-cleanup")
+        assert cleanup.status_code == 200
+
+    db = client.session_factory()
+    try:
+        links = db.query(MemoryLink).all()
+        assert any({link.from_unit_id, link.to_unit_id} <= unit_ids for link in links)
+        assert any("Kasak" in (link.connection_reason or link.reason or "") for link in links)
+    finally:
+        db.close()
+
+
+def test_recalled_memory_opens_the_year_old_linked_note(client: TestClient):
+    from app.models import MemoryLink, MemoryUnit
+    from app.services.retrieval import _linked_neighbor_blocks
+
+    db = client.session_factory()
+    user_id = settings.default_user_id
+    try:
+        user = db.get(User, user_id)
+        if user is None:
+            db.add(User(id=user_id, email=settings.default_user_email))
+            db.flush()
+        older_text = "Met Kasak at the dock last winter."
+        newer_text = "Kasak called today about the same dock."
+        older = Source(
+            id=str(uuid4()),
+            user_id=user_id,
+            client_id="neighbor-kasak-2026",
+            source_type="text",
+            raw_text=older_text,
+            original_text=older_text,
+            content_hash=compute_sha256(older_text.encode("utf-8")),
+            recorded_at=datetime(2026, 1, 12, tzinfo=timezone.utc),
+            processing_status="extracted",
+        )
+        newer = Source(
+            id=str(uuid4()),
+            user_id=user_id,
+            client_id="neighbor-kasak-2027",
+            source_type="text",
+            raw_text=newer_text,
+            original_text=newer_text,
+            content_hash=compute_sha256(newer_text.encode("utf-8")),
+            recorded_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+            processing_status="extracted",
+        )
+        db.add_all([older, newer])
+        db.flush()
+        older_unit = MemoryUnit(
+            id=str(uuid4()),
+            user_id=user_id,
+            source_id=older.id,
+            content_text="Kasak dock visit.",
+            created_at=datetime(2026, 1, 12, tzinfo=timezone.utc),
+        )
+        newer_unit = MemoryUnit(
+            id=str(uuid4()),
+            user_id=user_id,
+            source_id=newer.id,
+            content_text=newer_text,
+            created_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        )
+        db.add_all([older_unit, newer_unit])
+        db.flush()
+        recent_units = []
+        for i in range(4):
+            text = f"Kasak sent a short note {i}."
+            src = Source(
+                id=str(uuid4()),
+                user_id=user_id,
+                client_id=f"neighbor-recent-{i}",
+                source_type="text",
+                raw_text=text,
+                original_text=text,
+                content_hash=compute_sha256(text.encode("utf-8")),
+                recorded_at=datetime(2026, 12, 20 + i, tzinfo=timezone.utc),
+                processing_status="extracted",
+            )
+            db.add(src)
+            db.flush()
+            unit = MemoryUnit(
+                id=str(uuid4()),
+                user_id=user_id,
+                source_id=src.id,
+                content_text=text,
+                created_at=datetime(2026, 12, 20 + i, tzinfo=timezone.utc),
+            )
+            db.add(unit)
+            db.flush()
+            recent_units.append(unit)
+            db.add(MemoryLink(
+                id=str(uuid4()),
+                user_id=user_id,
+                from_unit_id=newer_unit.id,
+                to_unit_id=unit.id,
+                link_type="ASSOCIATED_WITH",
+                weight=0.9,
+                reason="Both memories mention Kasak.",
+                connection_reason="Both memories mention Kasak.",
+            ))
+        db.add(MemoryLink(
+            id=str(uuid4()),
+            user_id=user_id,
+            from_unit_id=newer_unit.id,
+            to_unit_id=older_unit.id,
+            link_type="ASSOCIATED_WITH",
+            weight=0.6,
+            reason="Both memories mention Kasak.",
+            connection_reason="Both memories mention Kasak.",
+        ))
+        db.commit()
+        opened = _linked_neighbor_blocks(db, user_id, [newer_unit.id], limit=3)
+        excerpts = [excerpt for _block, _src, excerpt in opened]
+        source_ids = {src.id for _block, src, _excerpt in opened}
+        assert older.id in source_ids
+        assert older_text in excerpts
+    finally:
+        db.close()

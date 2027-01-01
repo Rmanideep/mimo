@@ -30,14 +30,8 @@ import { theme } from "../theme";
 import { feel } from "../utils/feel";
 import { EntityDetail, EntityItem, FactItem, RelationshipItem, SelfProfile } from "../types";
 
-const WARM_SIGNALS = ["great", "good", "kind", "funny", "fun", "helped", "happy", "inspired", "friend", "warm", "amazing", "love"];
-const DIFFICULT_SIGNALS = ["bad", "hurt", "stressed", "conflict", "argument", "disappointed", "difficult", "angry", "failed", "tense"];
-
 interface AuraSummary {
-  goodPct: number;
-  neutralPct: number;
-  badPct: number;
-  fillPct: number; // 20% -> 100% as you get to know them
+  fillPct: number;
   dominantColor: string;
   softBg: string;
   borderTint: string;
@@ -64,54 +58,15 @@ function colorForRole(
   return null;
 }
 
-function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null): AuraSummary {
+function computeAura(detail?: EntityDetail | null, _fallbackDesc?: string | null): AuraSummary {
   const facts = detail?.facts ?? [];
   const sources = detail?.sources ?? [];
   const rels = detail?.relationships ?? [];
-  const vibeTag = (detail?.entity.description ?? fallbackDesc ?? "").toLowerCase();
-
-  let good = vibeTag === "warm" ? 3 : 0;
-  let bad = vibeTag === "difficult" ? 3 : 0;
-  let neutral = vibeTag === "neutral" ? 2 : 0;
-  let closeRelBonus = 0;
-
-  for (const r of rels) {
-    const rt = r.relation_type.toLowerCase();
-    if (/(friend|family|brother|sister|partner|best|close)/.test(rt)) {
-      good += 2;
-      closeRelBonus += 8;
-    }
-  }
-
-  for (const f of facts) {
-    const t = `${f.predicate} ${f.object_value}`.toLowerCase();
-    if (WARM_SIGNALS.some((w) => t.includes(w))) {
-      good += 1;
-      if (t.includes("friend")) closeRelBonus += 6;
-    } else if (DIFFICULT_SIGNALS.some((w) => t.includes(w))) {
-      bad += 1;
-    } else {
-      neutral += 1;
-    }
-  }
-  for (const s of sources) {
-    const t = (s.raw_text || s.transcript_text || "").toLowerCase();
-    const g = WARM_SIGNALS.filter((w) => t.includes(w)).length;
-    const b = DIFFICULT_SIGNALS.filter((w) => t.includes(w)).length;
-    if (g > b) good += 1;
-    else if (b > g) bad += 1;
-    else neutral += 1;
-  }
-
-  const total = good + bad + neutral;
-  const goodPct = total === 0 ? 0 : Math.round((good / total) * 100);
-  const badPct = total === 0 ? 0 : Math.round((bad / total) * 100);
-  const neutralPct = total === 0 ? 100 : Math.max(0, 100 - goodPct - badPct);
 
   const roleColor = colorForRole(rels);
   // Color follows the role the notes name. A pile of facts does not paint someone.
   const fillPct = roleColor
-    ? Math.min(100, Math.max(42, sources.length * 10 + facts.length * 3 + closeRelBonus))
+    ? Math.min(100, Math.max(42, sources.length * 10 + facts.length * 3))
     : 0;
 
   let dominantColor = "#6E7E78";
@@ -186,7 +141,7 @@ function computeAura(detail?: EntityDetail | null, fallbackDesc?: string | null)
       : statedHighlight.object_value.replace(/_/g, " ").trim()
     : null;
 
-  return { goodPct, neutralPct, badPct, fillPct, dominantColor, softBg, borderTint, topTrait };
+  return { fillPct, dominantColor, softBg, borderTint, topTrait };
 }
 
 interface DossierRow {
@@ -577,7 +532,15 @@ function AnimatedPersonCard({
   );
 }
 
-export function PeopleScreen({ userName, userGender }: { userName?: string; userGender?: string | null }) {
+export function PeopleScreen({
+  userName,
+  userGender,
+  onOpenSourceId,
+}: {
+  userName?: string;
+  userGender?: string | null;
+  onOpenSourceId?: (sourceId: string) => void;
+}) {
   const [people, setPeople] = useState<EntityItem[]>([]);
   const [detailsMap, setDetailsMap] = useState<Record<string, EntityDetail>>({});
   const [selected, setSelected] = useState<EntityDetail | null>(null);
@@ -1283,6 +1246,36 @@ export function PeopleScreen({ userName, userGender }: { userName?: string; user
           </View>
         ) : null}
 
+        {selected.sources.length > 0 ? (
+          <View style={styles.card}>
+            <Text style={styles.sectionLabel}>Memories</Text>
+            {selected.sources.map((memory) => {
+              const excerpt = (memory.raw_text || memory.transcript_text || memory.title || "").trim();
+              return (
+                <Pressable
+                  key={memory.id}
+                  style={styles.memoryRow}
+                  onPress={() => {
+                    feel("open");
+                    onOpenSourceId?.(memory.id);
+                  }}
+                >
+                  <Text style={styles.memoryDate}>
+                    {new Date(memory.recorded_at).toLocaleDateString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                      year: "numeric",
+                    })}
+                  </Text>
+                  <Text style={styles.memoryExcerpt} numberOfLines={3}>
+                    {excerpt || "Open this memory"}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+
         {links.others.length > 0 ? (
           <View style={styles.card}>
             <Text style={styles.sectionLabel}>Connections</Text>
@@ -1569,6 +1562,24 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
   },
   legendText: { fontSize: 12, color: theme.colors.textSecondary },
+  memoryRow: {
+    gap: 4,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.border,
+  },
+  memoryDate: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.4,
+    color: theme.colors.accentSage,
+  },
+  memoryExcerpt: {
+    fontSize: 15,
+    lineHeight: 21,
+    fontFamily: theme.fonts.serif,
+    color: theme.colors.textPrimary,
+  },
   pillWrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   factGrid: {
     flexDirection: "row",
