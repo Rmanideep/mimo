@@ -182,6 +182,32 @@ def _ensure_sqlite_vec(conn) -> None:
     )
 
 
+def _rebuild_sqlite_vec_index(conn) -> None:
+    """Reload sqlite-vec from stored JSON embeddings after a restore or restart."""
+    if not sqlite_vec_available():
+        return
+    import json
+
+    rows = conn.execute(text("SELECT id, embedding FROM memory_units WHERE embedding IS NOT NULL")).fetchall()
+    for unit_id, embedding in rows:
+        vector = embedding
+        if isinstance(vector, str):
+            try:
+                vector = json.loads(vector)
+            except Exception:
+                continue
+        if not isinstance(vector, list) or len(vector) != 768:
+            continue
+        try:
+            conn.execute(text("DELETE FROM memory_units_vec WHERE unit_id = :uid"), {"uid": unit_id})
+            conn.execute(
+                text("INSERT INTO memory_units_vec(unit_id, embedding) VALUES (:uid, :emb)"),
+                {"uid": unit_id, "emb": str(vector)},
+            )
+        except Exception:
+            continue
+
+
 def init_db() -> None:
     """Create database tables, apply additive migrations, and ensure FTS5/pgvector."""
     if engine.dialect.name == "postgresql":
@@ -194,6 +220,7 @@ def init_db() -> None:
             with engine.begin() as conn:
                 _ensure_sqlite_fts(conn)
                 _ensure_sqlite_vec(conn)
+                _rebuild_sqlite_vec_index(conn)
         except Exception:
             # SQLite build without FTS5 falls back gracefully to LIKE search
             pass

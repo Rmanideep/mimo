@@ -76,6 +76,19 @@ def locate_and_walk(
             if unit_id not in unit_ids:
                 unit_ids.append(unit_id)
     vector_ids = vec_search_unit_ids(db, user_id, q_embed, limit=24)
+    if not vector_ids and q_embed:
+        scored_vec: list[tuple[float, str]] = []
+        for unit_id, embedding in db.execute(
+            select(MemoryUnit.id, MemoryUnit.embedding).where(
+                MemoryUnit.user_id == user_id,
+                MemoryUnit.embedding.is_not(None),
+            )
+        ).all():
+            score = cosine_similarity(q_embed, embedding) if embedding else 0.0
+            if score >= 0.35:
+                scored_vec.append((score, unit_id))
+        scored_vec.sort(key=lambda item: item[0], reverse=True)
+        vector_ids = [unit_id for _score, unit_id in scored_vec[:24]]
     recent_ids = list(
         db.scalars(
             select(MemoryUnit.id)

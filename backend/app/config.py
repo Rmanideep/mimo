@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.8-flash"
     openrouter_api_key: str = ""
     openrouter_model: str = "qwen/qwen4-35b-a3b"
+    openrouter_embed_model: str = "google/gemini-embedding-2"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3.5:9b"
     ollama_extract_model: str = "qwen3.5:4b"
@@ -65,6 +66,9 @@ else:
     _openrouter_model = _dotenv_value("OPENROUTER_MODEL")
     if _openrouter_model:
         settings.openrouter_model = _openrouter_model
+    _openrouter_embed_model = _dotenv_value("OPENROUTER_EMBED_MODEL")
+    if _openrouter_embed_model:
+        settings.openrouter_embed_model = _openrouter_embed_model
     _provider = _dotenv_value("LLM_PROVIDER")
     if _provider:
         settings.llm_provider = _provider

@@ -403,11 +403,57 @@ def extract_memory_from_photo(
     return None
 
 
+_EMBED_DIM = 768
+
+
+def _fit_embedding(values: object) -> list[float] | None:
+    """Keep a 768-d vector so SQLite vec search and stored memories stay comparable."""
+    if not isinstance(values, list) or not values:
+        return None
+    try:
+        vector = [float(item) for item in values]
+    except (TypeError, ValueError):
+        return None
+    if len(vector) > _EMBED_DIM:
+        vector = vector[:_EMBED_DIM]
+    if len(vector) != _EMBED_DIM:
+        return None
+    return vector
+
+
+def _openrouter_embed(text: str) -> list[float] | None:
+    """Embed one note through OpenRouter at the palace's 768-d size."""
+    key = _openrouter_key()
+    if not key:
+        return None
+    model = (settings.openrouter_embed_model or "google/gemini-embedding-2").strip()
+    try:
+        response = httpx.post(
+            "https://openrouter.ai/api/v1/embeddings",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://memorypalace.local",
+                "X-Title": "Mimo",
+            },
+            json={"model": model, "input": text, "dimensions": _EMBED_DIM},
+            timeout=12.0,
+        )
+        response.raise_for_status()
+        rows = response.json().get("data") or []
+        values = (rows[0] or {}).get("embedding") if rows else None
+        return _fit_embedding(values)
+    except Exception:
+        return None
+
+
 def embed_text(text: str) -> list[float] | None:
-    """Generate a dense embedding vector using Gemini (when configured) or Ollama."""
+    """Generate a dense embedding vector using OpenRouter, Gemini, or Ollama."""
     clean = (text or "").strip()
     if not clean:
         return None
+    if _use_openrouter():
+        return _openrouter_embed(clean)
     if _use_gemini():
         try:
             response = httpx.post(
@@ -421,8 +467,9 @@ def embed_text(text: str) -> list[float] | None:
             )
             response.raise_for_status()
             values = (response.json().get("embedding") or {}).get("values")
-            if isinstance(values, list) and values:
-                return values[:768] if len(values) > 768 else values
+            fitted = _fit_embedding(values)
+            if fitted is not None:
+                return fitted
         except Exception:
             if (settings.llm_provider or "auto").strip().lower() == "gemini":
                 return None
@@ -433,8 +480,7 @@ def embed_text(text: str) -> list[float] | None:
             timeout=2.0,
         )
         response.raise_for_status()
-        embedding = response.json().get("embedding")
-        return embedding if isinstance(embedding, list) else None
+        return _fit_embedding(response.json().get("embedding"))
     except Exception:
         return None
 

@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import os
+import sys
 import threading
 import time
 
@@ -47,8 +48,10 @@ def _weekly_cleanup_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings.vault_dir.mkdir(parents=True, exist_ok=True)
-    init_db()
-    if "PYTEST_CURRENT_TEST" not in os.environ:
+    # Tests use their own SQLite files. Do not open the live palace during pytest.
+    running_tests = "pytest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ
+    if not running_tests:
+        init_db()
         threading.Thread(target=recover_pending_jobs, daemon=True).start()
         threading.Thread(target=_weekly_cleanup_loop, daemon=True).start()
     yield
