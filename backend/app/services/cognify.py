@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Entity, Fact, MemoryLink, MemoryUnit, MemoryUnitEntity, Relationship, Source
 from app.services.extraction import cosine_similarity, embed_text, extract_source_knowledge
+from app.services.semantic_links import semantic_neighbor_scores
 
 
 def run_cognify(db: Session, source: Source) -> bool:
@@ -53,7 +54,28 @@ def _associate_cross_memory_links(db: Session, source: Source) -> None:
 
     from uuid import uuid4
 
+    other_by_id = {other.id: other for other in other_units}
+
+    def _add_link(unit: MemoryUnit, other: MemoryUnit, link_type: str, weight: float, reason: str) -> None:
+        key = (unit.id, other.id, link_type)
+        if key in existing:
+            return
+        db.add(
+            MemoryLink(
+                id=str(uuid4()),
+                user_id=source.user_id,
+                from_unit_id=unit.id,
+                to_unit_id=other.id,
+                link_type=link_type,
+                weight=weight,
+                reason=reason,
+                connection_reason=reason,
+            )
+        )
+        existing.add(key)
+
     for unit in units:
+        linked_ids: set[str] = set()
         for other in other_units:
             shared = unit_entities.get(unit.id, set()) & unit_entities.get(other.id, set())
             shared_named = [
@@ -61,39 +83,32 @@ def _associate_cross_memory_links(db: Session, source: Source) -> None:
                 for eid in shared
                 if entities.get(eid) is not None and not entities[eid].is_self
             ]
+            if not shared_named:
+                continue
             sim = 0.0
             if unit.embedding and other.embedding:
                 sim = cosine_similarity(unit.embedding, other.embedding)
-            # Time does not make the link. A shared person, place, or close meaning does.
-            linked = bool(shared_named) or sim >= 0.78
-            if not linked:
-                continue
+            names = [
+                entities[eid].canonical_name
+                for eid in shared_named[:3]
+                if eid in entities
+            ]
+            reason = f"Both memories mention {', '.join(names)}."
             link_type = "EXTENDS" if sim >= 0.86 or len(shared_named) >= 2 else "ASSOCIATED_WITH"
-            key = (unit.id, other.id, link_type)
-            if key in existing:
+            _add_link(unit, other, link_type, round(max(sim, 0.55 + 0.1 * len(shared_named)), 3), reason)
+            linked_ids.add(other.id)
+
+        # Meaning can connect notes that never share a name, including last year's paraphrase.
+        for other_id, sim in semantic_neighbor_scores(db, source.user_id, unit):
+            if other_id in linked_ids:
                 continue
-            if shared_named:
-                names = [
-                    entities[eid].canonical_name
-                    for eid in shared_named[:3]
-                    if eid in entities
-                ]
-                reason = f"Both memories mention {', '.join(names)}."
-            else:
-                reason = f"These memories share a close semantic neighborhood ({sim:.2f})."
-            db.add(
-                MemoryLink(
-                    id=str(uuid4()),
-                    user_id=source.user_id,
-                    from_unit_id=unit.id,
-                    to_unit_id=other.id,
-                    link_type=link_type,
-                    weight=round(max(sim, 0.55 + 0.1 * len(shared_named)), 3),
-                    reason=reason,
-                    connection_reason=reason,
-                )
-            )
-            existing.add(key)
+            other = other_by_id.get(other_id) or db.get(MemoryUnit, other_id)
+            if other is None or other.source_id == source.id:
+                continue
+            link_type = "EXTENDS" if sim >= 0.86 else "ASSOCIATED_WITH"
+            reason = f"These memories share a close meaning ({sim:.2f})."
+            _add_link(unit, other, link_type, round(sim, 3), reason)
+            linked_ids.add(other.id)
 
 
 def _score_source_graph(db: Session, source: Source) -> None:

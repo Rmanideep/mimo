@@ -502,6 +502,9 @@ def _create_amem_links(
         for row in shared_rows:
             counts[row.memory_unit_id] = counts.get(row.memory_unit_id, 0) + 1
         for other_uid, count in counts.items():
+            other_unit = db.get(MemoryUnit, other_uid)
+            if other_unit is None or other_unit.source_id == new_unit.source_id:
+                continue
             if other_uid not in linked_targets:
                 weight = round(min(0.95, 0.4 + 0.2 * count), 2)
                 linked_targets[other_uid] = (
@@ -511,23 +514,16 @@ def _create_amem_links(
                 )
 
     if new_unit.embedding:
-        other_units = db.scalars(
-            select(MemoryUnit).where(
-                MemoryUnit.user_id == user_id,
-                MemoryUnit.id != new_unit.id,
-                MemoryUnit.embedding.is_not(None),
-            )
-        ).all()
-        for other in other_units:
-            if other.id in linked_targets or not other.embedding:
+        from app.services.semantic_links import semantic_neighbor_scores
+
+        for other_uid, sim in semantic_neighbor_scores(db, user_id, new_unit):
+            if other_uid in linked_targets:
                 continue
-            sim = cosine_similarity(new_unit.embedding, other.embedding)
-            if sim >= 0.78:
-                linked_targets[other.id] = (
-                    "semantic_neighbor",
-                    round(sim, 3),
-                    f"Semantic similarity {sim:.2f}",
-                )
+            linked_targets[other_uid] = (
+                "semantic_neighbor",
+                round(sim, 3),
+                f"These memories share a close meaning ({sim:.2f}).",
+            )
 
     for target_uid, (ltype, weight, reason) in linked_targets.items():
         db.add(
@@ -539,6 +535,7 @@ def _create_amem_links(
                 link_type=ltype,
                 weight=weight,
                 reason=reason,
+                connection_reason=reason,
             )
         )
 

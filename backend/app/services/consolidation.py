@@ -315,6 +315,7 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
         "deduped_relationships": 0,
         "connected_units": 0,
         "backfilled_embeddings": 0,
+        "semantic_links": 0,
         "interpretations_updated": 0,
     }
 
@@ -463,7 +464,26 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
         else:
             seen_rels.add(key)
 
-    # 4. Strengthen associative MemoryLinks between MemoryUnits sharing non-SELF entities
+    # 4. Backfill missing semantic embeddings before linking, so older notes can match by meaning.
+    from app.services.llm import embed_text
+    from app.services.semantic_links import semantic_neighbor_scores
+
+    missing_embed_units = db.scalars(
+        select(MemoryUnit)
+        .where(MemoryUnit.user_id == user_id, MemoryUnit.embedding.is_(None))
+        .order_by(MemoryUnit.created_at.desc())
+        .limit(25)
+    ).all()
+    for unit in missing_embed_units:
+        vec = embed_text(unit.content_text)
+        if vec is not None:
+            unit.embedding = vec
+            from app.database import vec_upsert_unit
+
+            vec_upsert_unit(db, unit.id, vec)
+            stats["backfilled_embeddings"] += 1
+
+    # 5. Strengthen associative MemoryLinks between MemoryUnits sharing non-SELF entities
     non_self_links = db.scalars(
         select(MemoryUnitEntity)
         .join(Entity, Entity.id == MemoryUnitEntity.entity_id)
@@ -539,23 +559,30 @@ def deep_cleanup_user_knowledge(db: Session, user_id: str) -> dict[str, int]:
             for other_id in neighbors:
                 _add_shared_link(unit_id, other_id, ent_id)
 
-    # 4b. Backfill missing semantic embeddings (capped per run so background stays fast)
-    from app.services.llm import embed_text
-
-    missing_embed_units = db.scalars(
-        select(MemoryUnit)
-        .where(MemoryUnit.user_id == user_id, MemoryUnit.embedding.is_(None))
-        .order_by(MemoryUnit.created_at.desc())
-        .limit(25)
-    ).all()
-    for unit in missing_embed_units:
-        vec = embed_text(unit.content_text)
-        if vec is not None:
-            unit.embedding = vec
-            from app.database import vec_upsert_unit
-
-            vec_upsert_unit(db, unit.id, vec)
-            stats["backfilled_embeddings"] += 1
+    # 6. Link notes whose meaning is close even when they never share a name.
+    for unit in units_by_id.values():
+        for other_id, sim in semantic_neighbor_scores(db, user_id, unit):
+            if (unit.id, other_id) in existing_link_pairs or (other_id, unit.id) in existing_link_pairs:
+                continue
+            other = units_by_id.get(other_id)
+            if other is None or other.source_id == unit.source_id:
+                continue
+            reason = f"These memories share a close meaning ({sim:.2f})."
+            db.add(
+                MemoryLink(
+                    id=str(uuid4()),
+                    user_id=user_id,
+                    from_unit_id=unit.id,
+                    to_unit_id=other_id,
+                    link_type="semantic_neighbor",
+                    weight=round(sim, 3),
+                    reason=reason,
+                    connection_reason=reason,
+                )
+            )
+            existing_link_pairs.add((unit.id, other_id))
+            stats["semantic_links"] += 1
+            stats["connected_units"] += 1
 
     db.commit()
 
