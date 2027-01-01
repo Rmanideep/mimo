@@ -443,9 +443,13 @@ def test_ebbinghaus_tiering_wearable_metadata_and_deletion_purge(client: TestCli
         patch("app.services.retrieval.embed_text", return_value=None),
         patch("app.services.retrieval.synthesize_grounded_answer", return_value="Found."),
     ):
-        # Broad everyday query skips cold_archive
-        broad = client.post("/api/v1/ask", json={"question": "Did I pick up groceries?"})
-        assert broad.json()["status"] == "not_found"
+        # A vague everyday question can leave an old unused note quiet.
+        vague = client.post("/api/v1/ask", json={"question": "What happened?"})
+        assert vague.json()["status"] == "not_found"
+
+        # Naming the topic still opens the preserved 2020 memory.
+        topic = client.post("/api/v1/ask", json={"question": "Did I pick up groceries?"})
+        assert topic.json()["status"] == "answered"
 
         # Year-scoped query still retrieves the preserved 2020 memory!
         y2020 = client.post("/api/v1/ask", json={"question": "Did I pick up groceries in 2020?"})

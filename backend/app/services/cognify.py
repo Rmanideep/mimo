@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Entity, Fact, MemoryLink, MemoryUnit, MemoryUnitEntity, Relationship, Source
@@ -46,8 +46,10 @@ def _associate_cross_memory_links(db: Session, source: Source) -> None:
     unit_entities: dict[str, set[str]] = {}
     for mue in db.scalars(select(MemoryUnitEntity).where(MemoryUnitEntity.user_id == source.user_id)).all():
         unit_entities.setdefault(mue.memory_unit_id, set()).add(mue.entity_id)
-
-    hop_neighbors = _two_hop_unit_ids(db, source.user_id, [u.id for u in units])
+    entities = {
+        entity.id: entity
+        for entity in db.scalars(select(Entity).where(Entity.user_id == source.user_id)).all()
+    }
 
     from uuid import uuid4
 
@@ -57,12 +59,13 @@ def _associate_cross_memory_links(db: Session, source: Source) -> None:
             shared_named = [
                 eid
                 for eid in shared
-                if db.get(Entity, eid) is not None and not db.get(Entity, eid).is_self
+                if entities.get(eid) is not None and not entities[eid].is_self
             ]
             sim = 0.0
             if unit.embedding and other.embedding:
                 sim = cosine_similarity(unit.embedding, other.embedding)
-            linked = other.id in hop_neighbors or bool(shared_named) or sim >= 0.78
+            # Time does not make the link. A shared person, place, or close meaning does.
+            linked = bool(shared_named) or sim >= 0.78
             if not linked:
                 continue
             link_type = "EXTENDS" if sim >= 0.86 or len(shared_named) >= 2 else "ASSOCIATED_WITH"
@@ -71,15 +74,13 @@ def _associate_cross_memory_links(db: Session, source: Source) -> None:
                 continue
             if shared_named:
                 names = [
-                    db.get(Entity, eid).canonical_name
+                    entities[eid].canonical_name
                     for eid in shared_named[:3]
-                    if db.get(Entity, eid) is not None
+                    if eid in entities
                 ]
                 reason = f"Both memories mention {', '.join(names)}."
-            elif sim >= 0.78:
-                reason = f"These memories share a close semantic neighborhood ({sim:.2f})."
             else:
-                reason = "These memories sit within two hops of the same people or places."
+                reason = f"These memories share a close semantic neighborhood ({sim:.2f})."
             db.add(
                 MemoryLink(
                     id=str(uuid4()),
@@ -93,34 +94,6 @@ def _associate_cross_memory_links(db: Session, source: Source) -> None:
                 )
             )
             existing.add(key)
-
-
-def _two_hop_unit_ids(db: Session, user_id: str, seed_unit_ids: list[str]) -> set[str]:
-    entity_ids = set(
-        db.scalars(
-            select(MemoryUnitEntity.entity_id).where(MemoryUnitEntity.memory_unit_id.in_(seed_unit_ids))
-        ).all()
-    )
-    if not entity_ids:
-        return set()
-    neighbor_entities = set(entity_ids)
-    for rel in db.scalars(
-        select(Relationship).where(
-            Relationship.user_id == user_id,
-            Relationship.valid_until.is_(None),
-            or_(
-                Relationship.from_entity_id.in_(entity_ids),
-                Relationship.to_entity_id.in_(entity_ids),
-            ),
-        )
-    ).all():
-        neighbor_entities.add(rel.from_entity_id)
-        neighbor_entities.add(rel.to_entity_id)
-    return set(
-        db.scalars(
-            select(MemoryUnitEntity.memory_unit_id).where(MemoryUnitEntity.entity_id.in_(neighbor_entities))
-        ).all()
-    )
 
 
 def _score_source_graph(db: Session, source: Source) -> None:
