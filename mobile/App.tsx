@@ -264,7 +264,6 @@ export default function App() {
           <PeopleScreen
             userName={session.displayName || "Manideep"}
             userGender={session.gender}
-            onOpenSourceId={openMemoryBySourceId}
           />
         ) : activeTab === "globe" ? (
           <GlobeScreen onOpenSourceId={openMemoryBySourceId} />

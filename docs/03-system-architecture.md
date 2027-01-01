@@ -55,7 +55,7 @@ flowchart TB
 ### 1. Mobile Application (React Native + Expo + TypeScript)
 - **Why needed:** Primary capture and retrieval surface on iOS/Android from a single codebase.
 - **Responsibilities:**
-  - Instant audio recording (`expo-av` / `expo-audio`) streaming directly to local disk so crashes don't lose audio.
+  - Voice capture for transcription. The kept record is the transcript; the audio file may be discarded after speech-to-text.
   - Local **SQLite** (`expo-sqlite`) storing pending uploads, offline text notes, and a read cache of recent memories/people.
   - Background upload queue with client-generated UUIDs (`client_memory_id`) and SHA-256 content hashes to prevent duplicates on retry.
 
@@ -70,8 +70,8 @@ flowchart TB
 - **Why needed:** Single source of truth for structured records, bitemporal facts, graph edges, FTS (`GIN` index on `tsvector`), and semantic embeddings (`HNSW` index on `pgvector`).
 - **RAM Note for M4 16 GB:** If running PostgreSQL + Whisper (`small`/`medium` ~1–2 GB) + Ollama Qwen (e.g., `qwen2.5:7b` or `qwen3:8b` Q4 ~5–6 GB) + SentenceTransformers (~0.5 GB) concurrently on a 16 GB MacBook Air, memory stays within ~9–11 GB if models are loaded cleanly, or ~6–7 GB if Ollama unloads idle models (`OLLAMA_KEEP_ALIVE=5m`).
 
-### 4. File Storage (Original Media)
-- **Why needed:** Preserves raw `.m4a`/`.wav`/photos/PDFs outside the database.
+### 4. File Storage
+- **Why needed:** Holds photos and later documents. Voice audio is only needed until transcription finishes.
 - **Options:** Local filesystem/S3-compatible MinIO for pure local Mac server, or **Supabase Storage** (private bucket with signed URLs) when hosted in the cloud.
 
 ### 5. Security & Auth

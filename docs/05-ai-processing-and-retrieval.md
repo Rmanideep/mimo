@@ -5,8 +5,8 @@ A core rule of Memory Palace: **do not use an LLM for what deterministic code ca
 
 ```
 Input (Voice or Text)
-  ├──[1. Deterministic] Save raw file/text + SHA-256 hash + client_id idempotency check
-  ├──[2. ASR Model]     Transcribe audio via Whisper (word/segment timestamps preserved)
+  ├──[1. Deterministic] Save text or voice capture + SHA-256 hash + client_id idempotency check
+  ├──[2. ASR Model]     Transcribe audio via Whisper, keep the transcript, then the audio file may be deleted
   ├──[3. Deterministic] Normalize whitespace, split long text into candidate paragraphs/segments
   ├──[4. LLM Extraction] Structured JSON extraction (segments, entities, facts, relations, event vs plan)
   ├──[5. Deterministic] Schema validation (Pydantic), date normalization (dateparser/ISO), epistemic checks
@@ -81,7 +81,7 @@ Notice how **"Goa next week"** is explicitly marked `event_status: "planned"` an
 ## 5.4 Temporal & Contradiction Handling
 - **Ambiguous dates** (*"last summer"*, *"when I was 20"*): Stored with `time_precision = 'vague' | 'season' | 'year'` and an approximate `[occurred_start, occurred_end]` range, preserving the original phrase (`"last summer"`).
 - **Contradictions / Evolving State:** When a new `fact` shares `(subject_entity_id, predicate)` with an active fact (`valid_until IS NULL`) but has a different value (e.g., `career_ambition` changes from `"software engineer"` to `"entrepreneurship"`), the pipeline sets `valid_until = new_event_time` on the old fact and inserts the new fact with `valid_from = new_event_time`. Both remain queryable.
-- **Explicit User Correction** (*"Actually, I met Rahul in 2022, not 2023"*): Updates the target `fact`/`event` date, inserts a row in `corrections` with `previous_value` and `new_value`, and keeps the original 2023 audio/text intact.
+- **Explicit User Correction** (*"Actually, I met Rahul in 2022, not 2023"*): Updates the target `fact`/`event` date, inserts a row in `corrections` with `previous_value` and `new_value`, and keeps the original 2023 note or transcript intact.
 
 ## 5.5 Hybrid Retrieval & Grounded Q&A
 Never rely on vector similarity alone. Retrieval executes a 4-stage plan:

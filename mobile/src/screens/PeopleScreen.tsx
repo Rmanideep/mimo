@@ -535,11 +535,9 @@ function AnimatedPersonCard({
 export function PeopleScreen({
   userName,
   userGender,
-  onOpenSourceId,
 }: {
   userName?: string;
   userGender?: string | null;
-  onOpenSourceId?: (sourceId: string) => void;
 }) {
   const [people, setPeople] = useState<EntityItem[]>([]);
   const [detailsMap, setDetailsMap] = useState<Record<string, EntityDetail>>({});
@@ -1246,36 +1244,6 @@ export function PeopleScreen({
           </View>
         ) : null}
 
-        {selected.sources.length > 0 ? (
-          <View style={styles.card}>
-            <Text style={styles.sectionLabel}>Memories</Text>
-            {selected.sources.map((memory) => {
-              const excerpt = (memory.raw_text || memory.transcript_text || memory.title || "").trim();
-              return (
-                <Pressable
-                  key={memory.id}
-                  style={styles.memoryRow}
-                  onPress={() => {
-                    feel("open");
-                    onOpenSourceId?.(memory.id);
-                  }}
-                >
-                  <Text style={styles.memoryDate}>
-                    {new Date(memory.recorded_at).toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      year: "numeric",
-                    })}
-                  </Text>
-                  <Text style={styles.memoryExcerpt} numberOfLines={3}>
-                    {excerpt || "Open this memory"}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
-
         {links.others.length > 0 ? (
           <View style={styles.card}>
             <Text style={styles.sectionLabel}>Connections</Text>
@@ -1562,24 +1530,6 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
   },
   legendText: { fontSize: 12, color: theme.colors.textSecondary },
-  memoryRow: {
-    gap: 4,
-    paddingVertical: 8,
-    borderTopWidth: 1,
-    borderTopColor: theme.colors.border,
-  },
-  memoryDate: {
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: 0.4,
-    color: theme.colors.accentSage,
-  },
-  memoryExcerpt: {
-    fontSize: 15,
-    lineHeight: 21,
-    fontFamily: theme.fonts.serif,
-    color: theme.colors.textPrimary,
-  },
   pillWrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   factGrid: {
     flexDirection: "row",

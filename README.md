@@ -1,12 +1,12 @@
 # Memory Palace (Mimo)
 
-A lifelong, AI-powered personal memory archive that preserves original voice recordings and notes as the immutable source of truth, organizes them into interconnected temporal knowledge graphs, and enables evidence-linked natural-language retrieval.
+A lifelong, AI-powered personal memory archive that keeps the notes and transcripts you capture, organizes them into interconnected temporal knowledge graphs, and enables evidence-linked natural-language retrieval. Voice is a way to capture a memory; the kept record is the text.
 
 ## Repository Structure
 
 - `docs/` — Product Understanding, PRD, System Architecture, Data Model, AI Spec, UI Requirements, Competitor Analysis, Roadmap, and Open Questions.
-- `backend/` — Python + FastAPI backend, SQLAlchemy data model (PostgreSQL + `pgvector` / SQLite dev fallback), immutable media storage, and Whisper transcription pipeline.
-- `mobile/` — React Native + Expo (TypeScript) mobile app with local SQLite offline capture queue, voice recording, timeline, and original audio playback.
+- `backend/` — Python + FastAPI backend, SQLAlchemy data model (PostgreSQL + `pgvector` / SQLite dev fallback), note storage, and Whisper transcription pipeline.
+- `mobile/` — React Native + Expo (TypeScript) mobile app with local SQLite offline capture queue, voice capture, timeline, and people profiles.
 
 ## Quick Start (Local Backend)
 

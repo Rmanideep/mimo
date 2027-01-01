@@ -4,7 +4,7 @@
 **Memory Palace** is a lifelong, AI-assisted personal memory archive and retrieval system. It acts as an external extension of an individual's biological memory: a private, chronological, and interconnected record of lived experiences, people met, relationships, knowledge learned, decisions made, and how the user's thinking and life evolve over years or decades.
 
 Crucially, **the AI is not the memory**.
-- **The original archive** (voice recordings, raw text notes, transcripts, photos, documents) is the permanent source of truth.
+- **The original archive** (raw text notes and voice transcripts, plus later photos and documents) is the permanent source of truth. Voice is a capture method. After transcription, the audio file does not need to be kept.
 - **The knowledge graphs** (Self-Knowledge, People & Relationships, Knowledge & Experience) organize extracted facts, entities, and temporal states.
 - **The retrieval engine** combines deterministic database queries, graph traversal, temporal filtering, and semantic search.
 - **The AI assistant** is a grounded conversational interface that plans retrieval and synthesizes answers strictly from retrieved evidence—never from hallucinated priors.
@@ -33,10 +33,10 @@ Existing tools fragment this life record across voice memos, Apple/Google Notes,
 - **Calm, private, and unhurried:** No streaks, no gamification, no cluttered dashboards, no "AI hype" styling.
 - **Zero-friction capture:** Open app → speak or type → save. A 15-second voice note while walking or a 2-sentence thought at midnight is first-class. Silence for three weeks is normal and unpunished.
 - **Blank mind at day one:** No onboarding personality quizzes or forced categories. Understanding emerges organically from accumulated evidence.
-- **Trustworthy and inspectable:** Every answer shows *why* the system believes it, linking back to the exact original audio, transcript, or note—and clearly separating confirmed facts from tentative inferences.
+- **Trustworthy and inspectable:** Every answer shows *why* the system believes it, linking back to the transcript or note—and clearly separating confirmed facts from tentative inferences.
 
 ## 1.6 What the System Must Never Do
-1. **Never overwrite or destroy original inputs** with AI summaries, edits, or re-interpretations.
+1. **Never overwrite or destroy original notes or transcripts** with AI summaries, edits, or re-interpretations. Audio may be discarded after the transcript is saved.
 2. **Never invent a memory, person, date, or relationship** to give a satisfying answer. If it wasn't recorded, say so honestly.
 3. **Never present an inference or weak pattern as a confirmed fact.**
 4. **Never force daily journaling, streaks, or mandatory categorization.**

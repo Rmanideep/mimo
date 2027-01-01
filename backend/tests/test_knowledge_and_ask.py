@@ -2795,3 +2795,48 @@ def test_people_list_uses_people_on_the_graph(client: TestClient):
         assert "People recorded: " in pack
         assert "Manideep" not in pack
         assert "uncle" not in pack.lower()
+
+
+def test_ask_survives_facts_pointing_at_missing_memory_units(client: TestClient):
+    """Ask must rebuild graph links even when a fact still names a deleted memory unit."""
+    with client.session_factory() as db:  # type: ignore[attr-defined]
+        from app.models import Fact, Source
+        from app.services.graph_index import refresh_graph_links
+        from app.services.ingestion import ensure_default_user
+
+        ensure_default_user(db, settings.default_user_id)
+        db.add(Source(
+            id="src-orphan-unit",
+            user_id=settings.default_user_id,
+            client_id="c-orphan-unit",
+            source_type="text",
+            raw_text="Jathin is in the Indian Air Force.",
+            content_hash="h-orphan-unit",
+        ))
+        db.add(Entity(
+            id="ent-jathin-orphan",
+            user_id=settings.default_user_id,
+            entity_type="person",
+            canonical_name="Jathin",
+        ))
+        db.add(Fact(
+            id="f-orphan-unit",
+            user_id=settings.default_user_id,
+            subject_entity_id="ent-jathin-orphan",
+            predicate="occupation",
+            object_value="Indian Air Force",
+            source_id="src-orphan-unit",
+            memory_unit_id="missing-unit-id",
+        ))
+        db.commit()
+        refresh_graph_links(db, settings.default_user_id)
+        db.commit()
+        repaired = db.get(Fact, "f-orphan-unit")
+        assert repaired is not None
+        assert repaired.memory_unit_id is None
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=_phrase_from_records):
+        answer = client.post("/api/v1/ask", json={"question": "Who is Jathin?"}).json()
+
+    assert answer["status"] in {"answered", "not_found", "needs_clarification"}
+    assert "Internal Server Error" not in str(answer)
