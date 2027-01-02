@@ -614,9 +614,67 @@ def _sentence_fills_slot(sentence: str, question: str) -> bool:
     return any(_term_in_text(sentence, term) or _category_hit(term, sentence) for term in terms)
 
 
+def _question_wants_time(question: str) -> bool:
+    """True when the answer itself is a time, date, or when."""
+    q = (question or "").lower()
+    if _asks_when_recorded(question):
+        return True
+    return bool(
+        re.search(
+            r"\b(when|what time|which time|what date|which date|what day|which day|"
+            r"birthday|born)\b",
+            q,
+        )
+    )
+
+
+def _plain_answer(text: str, question: str) -> str:
+    """Drop recording talk so the reply is the answer itself."""
+    cleaned = text
+    if not _question_wants_time(question):
+        cleaned = re.sub(
+            r"\s*,?\s*recorded (?:with that note|on [A-Z][a-z]+ \d{1,2}, \d{4}(?: at \d{1,2}:\d{2} [AP]M)?)",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"\b(?:you|they) recorded (?:her|him|them|that|this)?\s*(?:as\s+)?",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"\b(?:your|the) records (?:list|say|show|note)\s+",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"\baccording to (?:your|the) (?:notes|records|memories),?\s*",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\s*[—-]\s*noted as\s+", " — ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bnoted as\s+", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\byou describe[sd]? (?:him|her|them) as\s+", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r'\s*[—-]\s*"[^"]+"', "", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        cleaned = re.sub(r"\s+([,.!?])", r"\1", cleaned)
+        if cleaned:
+            cleaned = cleaned[0].upper() + cleaned[1:]
+            cleaned = re.sub(
+                r"([.!?]\s+)([a-z])",
+                lambda match: match.group(1) + match.group(2).upper(),
+                cleaned,
+            )
+    return cleaned
+
+
 def _neat_answer(text: str, question: str) -> str:
     """Keep a short answer built from the records already retrieved."""
-    cleaned = _polish_answer(text)
+    cleaned = _plain_answer(_polish_answer(text), question)
     if re.search(r"\b(Fact|Relationship|Capture|Memory|Source):", cleaned):
         return cleaned
     sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", cleaned) if part.strip()]

@@ -78,68 +78,7 @@ function computeAura(detail?: EntityDetail | null, _fallbackDesc?: string | null
     borderTint = roleColor.borderTint;
   }
 
-  const activeFacts = facts.filter((f) => {
-    if (f.valid_until) return false;
-    if (!["stated", "extracted"].includes(f.epistemic_status)) return false;
-    const v = f.object_value.replace(/_/g, " ").trim();
-    const vl = v.toLowerCase();
-    if (!vl || ["true", "false", "yes", "no", "self"].includes(vl)) return false;
-    // Skip bare numbers, bare dates, or raw location-only fragments
-    if (/^\d+$/.test(vl)) return false;
-    if (/^(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d+/i.test(vl)) {
-      return false;
-    }
-    return true;
-  });
-
-  // A card shows a recorded detail only. It does not turn that detail into a new sentence.
-  const traitOrFillerPreds = new Set([
-    "personality_trait",
-    "has_trait",
-    "trait",
-    "personality",
-    "physical_trait",
-    "height",
-    "appearance",
-    "age_category",
-    "attempt_count",
-  ]);
-
-  const factsByNewest = [...activeFacts].sort(
-    (a, b) => new Date(b.valid_from).getTime() - new Date(a.valid_from).getTime()
-  );
-  const meaningfulFacts = factsByNewest.filter((f) => {
-    const pred = f.predicate.toLowerCase();
-    if (traitOrFillerPreds.has(pred)) return false;
-    if (/relationship|girlfriend|boyfriend/.test(pred)) return false;
-    return true;
-  });
-  const cardPriority = [
-    "occupation",
-    "works_as",
-    "profession",
-    "organization",
-    "work_status",
-    "preparing_for",
-    "has_condition",
-    "location",
-    "current_location",
-    "hometown",
-    "staying_at",
-  ];
-  const highlightFact =
-    cardPriority
-      .map((pred) => meaningfulFacts.find((f) => f.predicate.toLowerCase() === pred))
-      .find((fact) => fact != null) ?? meaningfulFacts[0];
-  const statedHighlight =
-    highlightFact && ["stated", "extracted"].includes(highlightFact.epistemic_status)
-      ? highlightFact
-      : null;
-  const topTrait: string | null = statedHighlight
-    ? statedHighlight.predicate.toLowerCase() === "staying_at"
-      ? `Staying at ${statedHighlight.object_value.replace(/_/g, " ").trim()}`
-      : statedHighlight.object_value.replace(/_/g, " ").trim()
-    : null;
+  const topTrait = personalityTraits(facts)[0] ?? null;
 
   return { fillPct, dominantColor, softBg, borderTint, topTrait };
 }
@@ -193,7 +132,110 @@ const ROW_LABELS: Record<string, string> = {
   visited_from: "Visited from",
 };
 
-const TRAIT_PREDS = new Set(["personality_trait", "has_trait", "trait", "personality", "leadership_quality"]);
+const TRAIT_PREDS = new Set([
+  "personality_trait",
+  "has_trait",
+  "trait",
+  "personality",
+  "leadership_quality",
+  "character",
+  "has_quality_of",
+  "describes_self_as",
+]);
+const TRAIT_SOURCE_PREDS = new Set([
+  ...TRAIT_PREDS,
+  "description",
+  "described_as",
+  "is_described_as",
+  "is",
+  "is_also",
+  "is_always",
+  "is_kind_of",
+  "is_sometimes",
+]);
+const PERSONALITY_WORDS = [
+  "overconfident",
+  "confident",
+  "disciplined",
+  "talkative",
+  "leadership",
+  "friendly",
+  "impatient",
+  "generous",
+  "patient",
+  "honest",
+  "caring",
+  "funny",
+  "happy",
+  "witty",
+  "picky",
+  "quiet",
+  "smart",
+  "loyal",
+  "naive",
+  "brave",
+  "calm",
+  "cool",
+  "cute",
+  "kind",
+  "lazy",
+  "loud",
+  "shy",
+];
+const NOT_PERSONALITY =
+  /\b(old|uneducated|short|tall|young|beautiful|home|job|shop|birthday|inches|feet|smell|pilot|officer)\b/i;
+
+function titleTrait(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function normalizeTrait(raw: string, fromTraitPred: boolean): string | null {
+  let value = raw.replace(/_/g, " ").trim().toLowerCase();
+  value = value
+    .replace(/\btoo\b/g, "")
+    .replace(/\bkind of\b/g, "")
+    .replace(/\balways\b/g, "")
+    .replace(/\bsometimes\b/g, "")
+    .replace(/\bqualitied\b/g, "")
+    .replace(/\bqualities\b/g, "")
+    .replace(/\bquality\b/g, "")
+    .trim();
+  if (!value) return null;
+  const hit = PERSONALITY_WORDS.find((word) => new RegExp(`\\b${word}\\b`).test(value));
+  if (hit) return titleTrait(hit);
+  if (NOT_PERSONALITY.test(value)) return null;
+  if (fromTraitPred && value.split(/\s+/).length <= 3) return titleTrait(value);
+  return null;
+}
+
+function personalityTraits(facts: FactItem[]): string[] {
+  const traits: string[] = [];
+  for (const fact of facts) {
+    if (fact.valid_until) continue;
+    if (!["stated", "extracted"].includes(fact.epistemic_status)) continue;
+    const pred = fact.predicate.toLowerCase();
+    if (!TRAIT_SOURCE_PREDS.has(pred)) continue;
+    const fromTraitPred = TRAIT_PREDS.has(pred);
+    for (const part of fact.object_value.split(/,| and /)) {
+      const trait = normalizeTrait(part, fromTraitPred);
+      if (trait && !traits.some((item) => item.toLowerCase() === trait.toLowerCase())) {
+        traits.push(trait);
+      }
+    }
+  }
+  return traits;
+}
+
+function isPersonalityFact(fact: FactItem): boolean {
+  if (fact.valid_until) return false;
+  if (!["stated", "extracted"].includes(fact.epistemic_status)) return false;
+  const pred = fact.predicate.toLowerCase();
+  if (!TRAIT_SOURCE_PREDS.has(pred)) return false;
+  return fact.object_value
+    .split(/,| and /)
+    .some((part) => normalizeTrait(part, TRAIT_PREDS.has(pred)) != null);
+}
+
 const IDENTITY_PREDS = new Set(["occupation", "works_as", "profession", "rank", "role"]);
 
 function composeDossier(
@@ -221,66 +263,13 @@ function composeDossier(
       return rank(b) - rank(a);
     })[0];
 
-  const occupation = active.find((fact) => IDENTITY_PREDS.has(fact.predicate.toLowerCase()));
-  const identity = [relToYou, occupation?.object_value.replace(/_/g, " ").replace(/\s*\/\s*/g, " · ").trim()]
-    .filter((part): part is string => Boolean(part))
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" · ");
+  const identity = relToYou
+    ? relToYou.charAt(0).toUpperCase() + relToYou.slice(1)
+    : null;
 
-  const noteFacts = active.filter((fact) => {
-    const pred = fact.predicate.toLowerCase();
-    return pred === "relationship_note" || pred === "past_relationship" || /^(girlfriend|boyfriend|wife|husband|partner)_/.test(pred);
-  });
-  const bareRole = active.find(
-    (fact) =>
-      ["has_relationship_with", "had_relationship_with"].includes(fact.predicate.toLowerCase()) &&
-      ["girlfriend", "boyfriend", "partner"].includes(fact.object_value.trim().toLowerCase())
-  );
-  const noteParts = noteFacts.map((fact) => fact.object_value.replace(/_/g, " ").trim());
-  if (bareRole && noteParts.length === 0) noteParts.push(bareRole.object_value.replace(/_/g, " ").trim());
-  const note = noteParts.length ? noteParts.join(". ").replace(/\.\./g, ".") : null;
+  const traits = personalityTraits(active);
 
-  const traits = active
-    .filter((fact) => TRAIT_PREDS.has(fact.predicate.toLowerCase()))
-    .map((fact) => fact.object_value.replace(/_/g, " ").trim())
-    .filter((value, index, all) => all.findIndex((item) => item.toLowerCase() === value.toLowerCase()) === index);
-
-  const used = new Set<string>([
-    ...(occupation ? [occupation.id] : []),
-    ...noteFacts.map((fact) => fact.id),
-    ...(bareRole ? [bareRole.id] : []),
-    ...active.filter((fact) => TRAIT_PREDS.has(fact.predicate.toLowerCase())).map((fact) => fact.id),
-  ]);
-
-  const rowOrder = Object.keys(ROW_LABELS);
-  const rows = active
-    .filter((fact) => !used.has(fact.id))
-    .filter((fact) => !["has_relationship_with", "had_relationship_with", "mentioned", "relation", "role"].includes(fact.predicate.toLowerCase()))
-    .map((fact) => ({
-      fact,
-      label: ROW_LABELS[fact.predicate.toLowerCase()] ?? fact.predicate.replace(/_/g, " "),
-      value: fact.object_value.replace(/_/g, " ").trim(),
-    }))
-    .filter((row, index, all) => all.findIndex((item) => item.value.toLowerCase() === row.value.toLowerCase()) === index)
-    .sort((a, b) => {
-      const ai = rowOrder.indexOf(a.fact.predicate.toLowerCase());
-      const bi = rowOrder.indexOf(b.fact.predicate.toLowerCase());
-      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
-    })
-    .map(({ label, value }) => ({ label, value }))
-    .reduce<DossierRow[]>((merged, row) => {
-      const existing = merged.find((item) => item.label === row.label);
-      if (existing) {
-        if (!existing.value.toLowerCase().includes(row.value.toLowerCase())) {
-          existing.value = `${existing.value} · ${row.value}`;
-        }
-        return merged;
-      }
-      merged.push(row);
-      return merged;
-    }, []);
-
-  return { identity: identity || null, note, traits, rows };
+  return { identity, note: null, traits, rows: [] };
 }
 
 const ROW_SECTION: Record<string, string> = {
@@ -681,10 +670,15 @@ export function PeopleScreen({
   };
 
   const handleAddPersonDetail = async () => {
-    if (!selected || !newFactLabel.trim() || !newFactValue.trim()) return;
+    if (!selected || !newFactValue.trim()) return;
     try {
       const serverUrl = await getServerUrl();
-      await addEntityFact(serverUrl, selected.entity.id, newFactLabel.trim(), newFactValue.trim());
+      await addEntityFact(
+        serverUrl,
+        selected.entity.id,
+        newFactLabel.trim() || "has_trait",
+        newFactValue.trim(),
+      );
       const fresh = await fetchEntityDetail(serverUrl, selected.entity.id);
       setSelected(fresh);
       setDetailsMap((prev) => ({ ...prev, [fresh.entity.id]: fresh }));
@@ -797,28 +791,11 @@ export function PeopleScreen({
   if (viewingSelf) {
     const youTitle = userName ? `${userName} (You)` : "You";
     const family = selfProfile.family ?? [];
-    const portrait = selfProfile.portrait ?? [];
+    const youTraits = (selfProfile.personality ?? [])
+      .map((value) => normalizeTrait(value, true))
+      .filter((value): value is string => Boolean(value))
+      .filter((value, index, all) => all.findIndex((item) => item.toLowerCase() === value.toLowerCase()) === index);
     const youColor = family.length > 0 ? "#8C4A3A" : "#2F5E4E";
-    const ownedGroups = new Map<string, string[]>();
-    const ownOrder = ["Ride", "Desk", "Phone", "Books", "Other"];
-    for (const possession of selfProfile.possessions) {
-      const low = possession.item.toLowerCase();
-      const group = /\b(bike|enfield|motorcycle|scooter)\b/.test(low)
-        ? "Ride"
-        : /\b(book|never lie|hurt me)\b/.test(low)
-          ? "Books"
-          : /\b(nokia|phone|mobile)\b/.test(low)
-            ? "Phone"
-            : /\b(macbook|ipad|mouse|earphones|earphone|headphones|headphone|laptop)\b/.test(low)
-              ? "Desk"
-              : "Other";
-      const current = ownedGroups.get(group) ?? [];
-      current.push(possession.item);
-      ownedGroups.set(group, current);
-    }
-    const ownedSections = ownOrder
-      .filter((group) => ownedGroups.has(group))
-      .map((group) => ({ group, items: ownedGroups.get(group) ?? [] }));
 
     return (
       <ScrollView style={styles.container} contentContainerStyle={[styles.content, styles.youContent]}>
@@ -845,9 +822,9 @@ export function PeopleScreen({
           <Text style={styles.profileName}>{youTitle}</Text>
         </View>
 
-        {family.length === 0 && portrait.length === 0 ? (
+        {family.length === 0 && youTraits.length === 0 ? (
           <View style={styles.card}>
-            <Text style={styles.legendText}>Important details from your notes will show up here.</Text>
+            <Text style={styles.legendText}>Personality from your notes will show up here.</Text>
           </View>
         ) : null}
         {family.length > 0 ? (
@@ -860,62 +837,16 @@ export function PeopleScreen({
             ))}
           </ProfileSection>
         ) : null}
-        {portrait.length > 0 ? (
-          <ProfileSection title="Right now">
-            {portrait.map((line) => (
-              <View key={`${line.label}-${line.value}`} style={styles.youMoment}>
-                <Text style={styles.youMomentLabel}>{line.label}</Text>
-                <Text style={styles.youMomentValue}>{line.value.replace(", and", " and")}</Text>
-              </View>
-            ))}
-          </ProfileSection>
-        ) : null}
-
-        <View style={styles.youPair}>
-          <View style={[styles.card, styles.youPairCard, styles.youLikes]}>
-            <Text style={[styles.sectionLabel, { color: theme.colors.accentSage }]}>Likes</Text>
-            {selfProfile.likes.length === 0 ? (
-              <Text style={styles.youQuiet}>Nothing yet</Text>
-            ) : (
-              selfProfile.likes.map((like) => (
-                <Text key={like} style={styles.youTaste}>{like}</Text>
-              ))
-            )}
-          </View>
-          <View style={[styles.card, styles.youPairCard, styles.youDislikes]}>
-            <Text style={[styles.sectionLabel, { color: theme.colors.danger }]}>Dislikes</Text>
-            {selfProfile.dislikes.length === 0 ? (
-              <Text style={styles.youQuiet}>Nothing yet</Text>
-            ) : (
-              selfProfile.dislikes.map((dislike) => (
-                <Text key={dislike} style={styles.youTaste}>{dislike}</Text>
-              ))
-            )}
-          </View>
-        </View>
-
-        <View style={styles.card}>
-          <Text style={styles.sectionLabel}>Things You Own</Text>
-          {selfProfile.possessions.length === 0 ? (
-            <Text style={styles.legendText}>Books, tech, rides, and gear you own appear here.</Text>
-          ) : (
-            ownedSections.map(({ group, items }) => (
-              <View key={group} style={styles.youMoment}>
-                <Text style={styles.youMomentLabel}>{group}</Text>
-                {items.map((item) => (
-                  <Text key={item} style={styles.youMomentValue}>{item}</Text>
-                ))}
-              </View>
-            ))
-          )}
-        </View>
-
-        {selfProfile.habits.length > 0 ? (
+        {youTraits.length > 0 ? (
           <View style={styles.card}>
-            <Text style={styles.sectionLabel}>Habits</Text>
-            {selfProfile.habits.map((h) => (
-              <Text key={h} style={styles.bodyText}>• {h}</Text>
-            ))}
+            <Text style={styles.sectionLabel}>Personality</Text>
+            <View style={styles.pillWrap}>
+              {youTraits.map((trait) => (
+                <View key={trait} style={styles.traitPill}>
+                  <Text style={styles.traitPillText}>{trait}</Text>
+                </View>
+              ))}
+            </View>
           </View>
         ) : null}
       </ScrollView>
@@ -932,7 +863,6 @@ export function PeopleScreen({
       selected.entity.id,
     );
     const links = groupedPeers(selected.relationships, selected.entity.id);
-    const sections = groupRows(dossier.rows);
 
     return (
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -990,20 +920,20 @@ export function PeopleScreen({
               <Text style={styles.saveEditText}>Save Profile</Text>
             </Pressable>
 
-            <Text style={[styles.sectionLabel, { marginTop: 6 }]}>Add Detail</Text>
+            <Text style={[styles.sectionLabel, { marginTop: 6 }]}>Add Trait</Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <TextInput
                 style={[styles.searchInput, { flex: 1 }]}
                 value={newFactLabel}
                 onChangeText={setNewFactLabel}
-                placeholder="Label (e.g. works at)"
+                placeholder="Label (e.g. has trait)"
                 placeholderTextColor={theme.colors.textMuted}
               />
               <TextInput
                 style={[styles.searchInput, { flex: 1 }]}
                 value={newFactValue}
                 onChangeText={setNewFactValue}
-                placeholder="Value (e.g. Google)"
+                placeholder="Trait (e.g. witty)"
                 placeholderTextColor={theme.colors.textMuted}
               />
             </View>
@@ -1011,7 +941,7 @@ export function PeopleScreen({
               style={[styles.photoBtn, { alignSelf: "flex-start" }]}
               onPress={handleAddPersonDetail}
             >
-              <Text style={styles.photoBtnText}>+ Add Detail</Text>
+              <Text style={styles.photoBtnText}>+ Add Trait</Text>
             </Pressable>
           </View>
         ) : null}
@@ -1061,11 +991,6 @@ export function PeopleScreen({
               Also known as: {selected.entity.aliases.join(", ")}
             </Text>
           ) : null}
-          {selected.entity.description ? (
-            <Text style={[styles.bodyText, { textAlign: "center" }]}>
-              {selected.entity.description}
-            </Text>
-          ) : null}
           <Pressable style={styles.photoBtn} onPress={pickPhoto}>
             <Text style={styles.photoBtnText}>
               {selected.entity.avatar_url ? "Change Photo" : "+ Add Photo"}
@@ -1092,23 +1017,14 @@ export function PeopleScreen({
           const fmt = (s: string) => s.replace(/_/g, " ").trim();
           const seenVals = new Set<string>();
           const cleanFacts = selected.facts.filter((f, idx, arr) => {
-            if (f.valid_until) return false;
-            if (!["stated", "extracted"].includes(f.epistemic_status)) return false;
-            const predLow = f.predicate.toLowerCase();
-            if (
-              /(?:_cost|_fee|_fees|_price|_budget|_amount)$/.test(predLow) ||
-              predLow.startsWith("son_education_") ||
-              predLow.startsWith("daughter_education_")
-            ) {
-              return false;
-            }
+            if (!isPersonalityFact(f)) return false;
             const val = fmt(f.object_value).toLowerCase();
             if (!val || ["true", "false", "yes", "no", "none", "null"].includes(val)) return false;
             if (seenVals.has(val)) return false;
             const isSubset = arr.some(
               (other, j) =>
                 j !== idx &&
-                !other.valid_until &&
+                isPersonalityFact(other) &&
                 fmt(other.object_value).length > fmt(f.object_value).length &&
                 fmt(other.object_value).toLowerCase().includes(val)
             );
@@ -1117,16 +1033,16 @@ export function PeopleScreen({
             return true;
           });
 
-          if (!editMode && !dossier.note && dossier.traits.length === 0) return null;
+          if (!editMode && dossier.traits.length === 0) return null;
 
           return (
             <View style={styles.card}>
               <Text style={styles.sectionLabel}>
-                {editMode ? `About ${selected.entity.canonical_name} (tap any detail to edit)` : "About"}
+                {editMode ? `Personality of ${selected.entity.canonical_name} (tap a trait to edit)` : "Personality"}
               </Text>
               {editMode ? (
                 cleanFacts.length === 0 ? (
-                  <Text style={styles.legendText}>No details recorded yet.</Text>
+                  <Text style={styles.legendText}>No personality recorded yet.</Text>
                 ) : (
                   <View style={styles.factGrid}>
                     {cleanFacts.map((f) => {
@@ -1154,11 +1070,10 @@ export function PeopleScreen({
                     })}
                   </View>
                 )
-              ) : !dossier.note && dossier.traits.length === 0 ? (
-                <Text style={styles.legendText}>No details recorded yet.</Text>
+              ) : dossier.traits.length === 0 ? (
+                <Text style={styles.legendText}>No personality recorded yet.</Text>
               ) : (
                 <View style={{ gap: 12 }}>
-                  {dossier.note ? <Text style={styles.noteText}>{dossier.note}</Text> : null}
                   {dossier.traits.length > 0 ? (
                     <View style={styles.pillWrap}>
                       {dossier.traits.map((trait) => (
@@ -1211,40 +1126,15 @@ export function PeopleScreen({
           );
         })()}
 
-        {!editMode
-          ? sections.map((group) => (
-              <ProfileSection key={group.title} title={group.title}>
-                {group.title === "Likes" ? (
-                  <View style={styles.pillWrap}>
-                    {group.rows.map((row) => (
-                      <View key={row.value} style={[styles.traitPill, { backgroundColor: aura.softBg, borderColor: aura.borderTint }]}>
-                        <Text style={styles.traitPillText}>{row.value}</Text>
-                      </View>
-                    ))}
-                  </View>
-                ) : (
-                  group.rows.map((row) => (
-                    <View key={`${row.label}-${row.value}`} style={styles.dossierRow}>
-                      {group.title === "Owns" ? null : <Text style={styles.dossierLabel}>{row.label}</Text>}
-                      <Text style={styles.dossierValue}>{row.value}</Text>
-                    </View>
-                  ))
-                )}
-              </ProfileSection>
-            ))
-          : null}
-
         {!editMode &&
         links.family.length === 0 &&
-        !dossier.note &&
-        dossier.traits.length === 0 &&
-        sections.length === 0 ? (
+        dossier.traits.length === 0 ? (
           <View style={styles.card}>
-            <Text style={styles.legendText}>No details recorded yet.</Text>
+            <Text style={styles.legendText}>No personality recorded yet.</Text>
           </View>
         ) : null}
 
-        {links.others.length > 0 ? (
+        {editMode && links.others.length > 0 ? (
           <View style={styles.card}>
             <Text style={styles.sectionLabel}>Connections</Text>
             <View style={styles.pillWrap}>
@@ -1333,9 +1223,9 @@ export function PeopleScreen({
             {userName || "You"}
             {userName ? <Text style={styles.youTag}> (You)</Text> : null}
           </Text>
-          {(selfProfile.portrait ?? [])[0] ? (
+          {(selfProfile.personality ?? [])[0] ? (
             <Text style={styles.personMeta} numberOfLines={1}>
-              {(selfProfile.portrait ?? [])[0].value}
+              {normalizeTrait((selfProfile.personality ?? [])[0], true) ?? (selfProfile.personality ?? [])[0]}
             </Text>
           ) : null}
         </View>

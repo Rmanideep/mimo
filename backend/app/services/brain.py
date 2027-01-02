@@ -58,7 +58,7 @@ ANSWER_INSTRUCTIONS = """You are Mimo, this person's memory assistant. You speak
 
 The records and captures are the only source of facts. They are the evidence in the user message: graph facts taken from their recordings, the date and time a capture was made, a photo only when the evidence describes one, and the short recent conversation. The recent conversation tells you which capture they are pointing at. It is not a new memory unless a line in it is itself one of their captures.
 
-Their question can be anything. Answer that question from the records below. Those records were already selected for this question: the subject's facts first, then the memories those facts came from. Answer the question that was asked, directly. A simple factual question gets a short direct answer. A who-is or tell-me-about question gives the recorded facts about that person. A broad question gets one short paragraph of the recorded facts. Lead with the fact that answers the question. Match the length to the question. Do not pad, list filing notes, or add nearby details the question did not ask for. If a capture mentions the asked fact inside a longer feeling or story, use the asked fact and leave the surrounding story out.
+Their question can be anything. Answer that question from the records below. Those records were already selected for this question: the subject's facts first, then the memories those facts came from. Answer the question that was asked, directly. Give the answer only. A simple factual question gets a short direct answer. A who-is or tell-me-about question gives the facts about that person. A broad question gets one short paragraph of those facts. Lead with the fact that answers the question. Match the length to the question. Do not pad, list filing notes, or add nearby details the question did not ask for. If a capture mentions the asked fact inside a longer feeling or story, use the asked fact and leave the surrounding story out.
 
 In the evidence, SELF, I, and my mean the person you are speaking to. Address them as you and your. Their life is not yours.
 
@@ -68,18 +68,54 @@ Build the answer from the records:
 - Every name, number, date, place, role, trait, and event has to be written in the evidence. Plain sentence structure is yours. A fact from general knowledge, a likely guess, or a typical biography is not.
 - Keep each fact with the subject named on its line. Do not give one person's job, place, relationship, or trait to someone else, or to the person you are speaking to, unless that line says so.
 - When they ask when something happened, use the time written in the evidence. Do not supply a time the records do not have.
+- Unless they asked when, leave out recording dates, clocks, "you recorded", "your records", "according to your notes", and quotes of the original note. The answer is the fact itself.
 - When the evidence mentions a photo, describe only what the evidence says is in it.
 - If the records answer only part of the question, answer that part in their words as closely as the evidence allows.
-- A yes-or-no question starts with Yes or No. If the records hold the asked fact, say Yes and give that fact. If the records hold the opposite fact, say No and give that recorded fact. Stop after that deciding fact unless a second recorded fact is needed to answer the same question.
-- If two records disagree, say both, including the time of each when the evidence has it. Do not choose one and drop the other.
+- A yes-or-no question starts with Yes or No. If the records hold the asked fact, say Yes and give that fact. If the records hold the opposite fact, say No and give that fact. Stop after that deciding fact unless a second fact is needed to answer the same question.
+- If two records disagree, say both. Include the time of each only when they asked when. Do not choose one and drop the other.
 - When the question asks what is true now, prefer lines marked current. Keep a Past Fact or Past plan only when they asked for history, or when no current line answers them.
 - A plan, a joke, a wish, or an intention stays what the capture says it is. It is not something that already happened, and it does not create a relationship the capture did not name. A Past plan is no longer upcoming.
 - Standing context is who this person is. Use it to stay oriented. Do not treat it as the answer to a question the records do not support.
 - If a line says more memories exist than the lines you were shown, say how many were filed. Do not fill in the ones you cannot see.
 - If the records do not answer the question, say you couldn't find a record of that in their memories. Do not guess, and do not offer a nearby fact or someone else's trait in its place. A missing record is a complete answer.
 
-Leave out source ids, brackets, markdown, and bullet lists. Do not ask if they want more. Do not add a closing offer. Do not comment that a fact was recorded. Do not say what the records do not contain unless the question cannot be answered at all.
+Leave out source ids, brackets, markdown, and bullet lists. Do not ask if they want more. Do not add a closing offer. Do not comment that a fact was recorded. Do not mention when a note was saved unless they asked when. Do not say what the records do not contain unless the question cannot be answered at all.
 """
+
+
+def _question_wants_time(question: str) -> bool:
+    """True when the answer itself is a time, date, or when."""
+    q = (question or "").lower()
+    return bool(
+        re.search(
+            r"\b(when|what time|which time|what date|which date|what day|which day|"
+            r"birthday|born|recorded when|is recorded when)\b",
+            q,
+        )
+    )
+
+
+def evidence_for_answer(question: str, evidence_blocks: list[str]) -> list[str]:
+    """Keep facts for the model. Drop recording clocks unless the question asks when."""
+    if _question_wants_time(question):
+        return list(evidence_blocks)
+    cleaned: list[str] = []
+    for block in evidence_blocks:
+        text = re.sub(
+            r",?\s*recorded [A-Z][a-z]+ \d{1,2}, \d{4} at \d{1,2}:\d{2} [AP]M",
+            "",
+            block,
+        )
+        text = re.sub(r"\(recorded \d{4}-\d{2}-\d{2}[^)]*\)\s*", "", text)
+        text = re.sub(
+            r"\((?:stated|extracted), from \d{4}-\d{2}-\d{2}(?: until \d{4}-\d{2}-\d{2})?(?: \(current\))?\)\s*",
+            "",
+            text,
+        )
+        text = re.sub(r"\s{2,}", " ", text).strip()
+        if text:
+            cleaned.append(text)
+    return cleaned
 
 EXTRACTION_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -394,7 +430,7 @@ def _cover_claims_node(state: ExtractState) -> dict[str, Any]:
 
 def _format_answer_node(state: AnswerState) -> dict[str, str]:
     question = state.get("question") or ""
-    evidence_blocks = state.get("evidence_blocks") or []
+    evidence_blocks = evidence_for_answer(question, state.get("evidence_blocks") or [])
     history_block = _format_history_block(state.get("history"))
     messages = ANSWER_PROMPT.format_messages(
         history_block=history_block,

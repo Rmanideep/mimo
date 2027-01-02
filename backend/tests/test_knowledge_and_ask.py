@@ -1058,7 +1058,8 @@ def test_how_many_movies_counts_a_film_as_well_as_a_movie(client: TestClient):
                 ],
             },
         ).json()
-        assert cast["answer"] == "Yes. Chor Nikkal Ke Baga stars Yami Gautram Dal, recorded with that note."
+        assert "Yami Gautram Dal" in cast["answer"]
+        assert "Chor Nikkal Ke Baga" in cast["answer"]
         assert len(cast["citations"]) == 1
 
     with patch(
@@ -3418,3 +3419,32 @@ def test_a_pronoun_note_adds_the_fact_to_the_person_just_named(client: TestClien
     assert "short" in asked["answer"].lower()
     assert follow["status"] == "answered"
     assert "short" in follow["answer"].lower()
+
+
+def test_ask_answers_leave_out_recording_time_unless_asked():
+    from app.services.brain import evidence_for_answer
+    from app.services.retrieval import _plain_answer
+
+    blocks = [
+        "[abc] (stated, from 2026-12-17 (current)) Fact: Sanyasamma has_trait = cute",
+        "[abc] Capture: she is cute. recorded December 17, 2026 at 1:40 PM, no photo.",
+    ]
+    cleaned = evidence_for_answer("Is my grandma cute?", blocks)
+    joined = " ".join(cleaned)
+    assert "December 17" not in joined
+    assert "2026-12-17" not in joined
+    assert "cute" in joined
+    kept = evidence_for_answer("when was this memory recorded?", blocks)
+    assert any("December 17" in block or "2026-12-17" in block for block in kept)
+
+    plain = _plain_answer(
+        'Yes. Your grandma is Sanyasamma, and you recorded her as short — "too short too.".',
+        "Is my grandma short?",
+    )
+    assert "recorded" not in plain.lower()
+    assert "short" in plain.lower()
+    timed = _plain_answer(
+        "That memory was recorded on December 17, 2026 at 1:40 PM.",
+        "when was this memory recorded?",
+    )
+    assert "December 17" in timed
