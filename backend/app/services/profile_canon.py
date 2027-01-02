@@ -576,7 +576,7 @@ def repair_person_profiles(db: Session, user_id: str) -> list[str]:
                 )
             ).all()
         )
-        ground = sentences_about(person.canonical_name, texts, names) or role_window(person.canonical_name, texts, names) or blob
+        ground = blob
         spoken = ground.lower()
         for rel in rels:
             current = rel.relation_type.lower()
@@ -610,6 +610,31 @@ def repair_person_profiles(db: Session, user_id: str) -> list[str]:
                 report.append(f"closed duplicate trait {person.canonical_name}: {fact.object_value}")
             else:
                 trait_values.add(key)
+
+        families = (
+            ({"has_trait", "trait", "personality", "personality_trait", "is", "is_kind_of", "is_sometimes", "is_cute", "is_always", "is_also"}, "has_trait"),
+            ({"staying_at", "is_staying_at"}, "staying_at"),
+            ({"birthday", "birthday_is_on"}, "birthday"),
+            ({"height", "is_height", "physical_attribute"}, "height"),
+            ({"background", "is_uneducated"}, "background"),
+        )
+        for predicates, preferred in families:
+            kept_values: dict[str, Fact] = {}
+            family_facts = [
+                fact
+                for fact in _active_facts(db, user_id, person.id)
+                if fact.predicate.lower() in predicates
+            ]
+            family_facts.sort(key=lambda item: 0 if item.predicate.lower() == preferred else 1)
+            for fact in family_facts:
+                key = re.sub(r"[^a-z0-9]+", " ", fact.object_value.lower()).strip()
+                if not key:
+                    continue
+                if key not in kept_values:
+                    kept_values[key] = fact
+                    continue
+                _retract_fact(fact)
+                report.append(f"closed duplicate {person.canonical_name}: {fact.predicate} = {fact.object_value}")
 
     bare_names = {"friend", "girlfriend", "boyfriend", "girl", "boy"}
     for person in people:

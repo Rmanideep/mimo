@@ -143,6 +143,7 @@ _DISCOURSE = {
     "overall", "settle", "broke", "guessed", "support", "thought",
 }
 
+_SLOT_FILLER = {"but", "yes", "just", "really", "actually", "please", "right"}
 _FIRST_PERSON = re.compile(r"\b(i|i'm|im|i am|my|me|myself)\b", re.IGNORECASE)
 _SELF_ASK = re.compile(
     r"\b(my|myself|am i|do i|did i|have i|was i|are my|about me|abt me|who am i)\b",
@@ -569,12 +570,16 @@ def _knowledge_strips(blocks: list[str]) -> list[str]:
 def _strip_fills_slot(question: str, subjects: list[Entity], strip: str) -> bool:
     """True when this strip can help fill the asked slot."""
     roles = asked_roles(question)
+    terms = [term for term in slot_terms(question, subjects) if term not in {"type", "kind", "name"}]
+    role_words = {word for role in roles for word in role.split()}
+    slot_only = [term for term in terms if term not in role_words and term not in _SLOT_FILLER]
+    if slot_only:
+        return any(_term_in_text(strip, term) or _category_hit(term, strip) for term in slot_only)
     if roles:
         return any(
             _term_in_text(strip, role) or all(_term_in_text(strip, word) for word in role.split())
             for role in roles
         )
-    terms = [term for term in slot_terms(question, subjects) if term not in {"type", "kind", "name"}]
     if not terms:
         return True
     return any(_term_in_text(strip, term) or _category_hit(term, strip) for term in terms)
@@ -736,13 +741,22 @@ def context_is_sufficient(question: str, subjects: list[Entity], blocks: list[st
     blob = "\n".join(blocks)
     roles = asked_roles(question)
     named = [subject for subject in subjects if not subject.is_self]
+    role_words = {word for role in roles for word in role.split()}
+    slot_only = [
+        term
+        for term in terms
+        if term not in role_words and term not in _SLOT_FILLER and term not in {"type", "kind", "name"}
+    ]
     if roles:
-        if all(
+        role_ok = all(
             _term_in_text(blob, role) or all(_term_in_text(blob, word) for word in role.split())
             for role in roles
-        ):
+        ) or (bool(named) and bool(re.search(r"\brelationship:", blob, flags=re.IGNORECASE)))
+        if not role_ok:
+            return False
+        if not slot_only:
             return True
-        return bool(named) and bool(re.search(r"\brelationship:", blob, flags=re.IGNORECASE))
+        return all(_term_in_text(blob, term) or _category_hit(term, blob) for term in slot_only)
     required = [term for term in terms if term not in {"type", "kind", "name"}]
     if not required:
         return True

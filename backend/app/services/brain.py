@@ -405,7 +405,6 @@ def _format_answer_node(state: AnswerState) -> dict[str, str]:
     user_prompt = str(messages[1].content)
     chosen = (state.get("provider") or settings.llm_provider or "auto").strip().lower()
     model = state.get("model")
-    bullets = "Based on your recorded memories:\n" + "\n".join(f"- {block}" for block in evidence_blocks[:5])
     if _use_openrouter(chosen):
         try:
             text = _openrouter_chat(
@@ -419,7 +418,7 @@ def _format_answer_node(state: AnswerState) -> dict[str, str]:
                 return {"answer": text}
         except Exception:
             if chosen == "openrouter":
-                return {"answer": bullets}
+                return {"answer": ""}
     if _use_gemini(chosen):
         try:
             text = _gemini_chat(
@@ -433,7 +432,7 @@ def _format_answer_node(state: AnswerState) -> dict[str, str]:
                 return {"answer": text}
         except Exception:
             if chosen == "gemini":
-                return {"answer": bullets}
+                return {"answer": ""}
     try:
         text = _ollama_chat(
             model=(model or settings.ollama_model) if chosen == "ollama" else settings.ollama_model,
@@ -446,7 +445,7 @@ def _format_answer_node(state: AnswerState) -> dict[str, str]:
             return {"answer": text}
     except Exception:
         pass
-    return {"answer": bullets}
+    return {"answer": ""}
 
 
 def _build_extraction_graph():

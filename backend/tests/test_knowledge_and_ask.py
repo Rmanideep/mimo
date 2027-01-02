@@ -2362,12 +2362,11 @@ def test_when_and_time_stay_on_the_memory_just_discussed(client: TestClient):
 
 def test_a_shorter_name_does_not_take_someone_elses_birthday(client: TestClient):
     """Mani and Manendra both have a tiffin shop. Mani's birthday stays Mani's."""
-    from app.services.retrieval import _fact_sentence, _name_the_record_uses, _text_term_hits
+    from app.services.retrieval import _name_the_record_uses, _text_term_hits
 
     assert _text_term_hits("Manendra birthday is January 3rd", ["mani"]) == 0
     assert _text_term_hits("cheese maggie", ["maggi"]) == 1
     assert _text_term_hits("Manendra", ["manindra"]) == 1
-    assert _fact_sentence("Jathin", "flies", "Tejas") == "Jathin flies Tejas."
     mani_note = "Mani actually owns a Tiffin shop and his birthday is on January 3rd every year."
     assert _name_the_record_uses("Manendra", mani_note, "January 3rd") == "Mani"
     assert (
@@ -2509,8 +2508,8 @@ def test_a_nickname_joins_the_person_in_the_graph(client: TestClient):
         assert client.post(f"/api/v1/memories/{mani_id}/extract").status_code == 200
 
     told = client.post("/api/v1/ask", json={"question": "Manendra's nickname is Mani"}).json()
-    assert "nickname" in told["answer"].lower()
-    assert "same person" in told["answer"].lower()
+    assert told["status"] == "answered"
+    assert told["answer"] == "Got it."
 
     def phrase_joined(question: str, evidence_blocks: list[str], **_kwargs: object) -> str:
         text = "\n".join(evidence_blocks)
@@ -3342,3 +3341,80 @@ def test_answers_do_not_swap_roles_jobs_or_self_states(client: TestClient):
     assert "Hemanth" in friends["answer"]
     assert "Jathin" in friends["answer"]
     assert "only friend" not in friends["answer"].lower()
+
+
+def test_a_pronoun_note_adds_the_fact_to_the_person_just_named(client: TestClient):
+    """'She is short too' updates the person from the previous note."""
+    grandma = {
+        "memory_units": [{
+            "content_text": "My grandma Sanyasamma is staying at our home.",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Sanyasamma", "type": "person", "is_named": True, "personally_known": True}],
+            "facts": [{"subject": "Sanyasamma", "predicate": "staying_at", "object_value": "our home", "epistemic_status": "stated", "confidence": 0.9}],
+            "relationships": [{"from": "SELF", "to": "Sanyasamma", "relation_type": "grandma", "epistemic_status": "stated", "confidence": 0.9}],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    follow = {
+        "memory_units": [{
+            "content_text": "she is short too",
+            "knowledge_domain": "people",
+            "entities": [{"name": "Sanyasamma", "type": "person", "is_named": True, "personally_known": True}],
+            "facts": [{"subject": "Sanyasamma", "predicate": "height", "object_value": "short", "epistemic_status": "stated", "confidence": 0.9}],
+            "relationships": [],
+            "events": [],
+            "reminders": [],
+        }]
+    }
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=[grandma, follow]),
+    ):
+        first = client.post(
+            "/api/v1/memories/text",
+            json={
+                "client_id": "grandma-home",
+                "raw_text": "My grandma Sanyasamma is staying at our home.",
+                "recorded_at": "2026-12-16T12:20:56Z",
+            },
+        ).json()
+        second = client.post(
+            "/api/v1/memories/text",
+            json={
+                "client_id": "grandma-short",
+                "raw_text": "she is short too",
+                "recorded_at": "2026-12-16T12:36:53Z",
+            },
+        ).json()
+        assert client.post(f"/api/v1/memories/{first['id']}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{second['id']}/extract").status_code == 200
+
+    people = client.get("/api/v1/entities", params={"entity_type": "person"}).json()
+    grandma_person = next(person for person in people if person["canonical_name"] == "Sanyasamma")
+    profile = client.get(f"/api/v1/entities/{grandma_person['id']}").json()
+    values = " ".join(fact["object_value"].lower() for fact in profile.get("facts", []) if not fact.get("valid_until"))
+    assert "short" in values
+    assert "our home" in values
+    assert any(rel["relation_type"] in {"grandma", "grandmother"} for rel in profile.get("relationships", []))
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=_phrase_from_records):
+        asked = client.post("/api/v1/ask", json={"question": "Is my grandma short?"}).json()
+        follow = client.post(
+            "/api/v1/ask",
+            json={
+                "question": "Is she short?",
+                "history": [
+                    {"role": "user", "text": "Tell me about my grandma"},
+                    {
+                        "role": "mimo",
+                        "text": "Your grandma is Sanyasamma. She is staying at our home.",
+                        "source_ids": [first["id"]],
+                    },
+                ],
+            },
+        ).json()
+    assert asked["status"] == "answered"
+    assert "short" in asked["answer"].lower()
+    assert follow["status"] == "answered"
+    assert "short" in follow["answer"].lower()

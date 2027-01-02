@@ -859,16 +859,6 @@ _MONTHS = {
 
 
 
-def _and_join(parts: list[str]) -> str:
-    if not parts:
-        return ""
-    if len(parts) == 1:
-        return parts[0]
-    if len(parts) == 2:
-        return f"{parts[0]}, and {parts[1]}"
-    return f"{', '.join(parts[:-1])}, and {parts[-1]}"
-
-
 # Words that mean the same thing across a new note. The groups are meanings, not people's names.
 _WORD_GROUPS = (
     {"phone", "mobile", "nokia"},
@@ -899,47 +889,6 @@ def _term_recorded(text: str, term: str) -> bool:
 
 
 
-
-
-def _fact_sentence(subject: str, predicate: str, value: str) -> str:
-    """One sentence that keeps a graph fact on the person it was recorded for."""
-    text = value.strip().rstrip(".")
-    if not text:
-        return ""
-    who = "You" if subject.upper() in {"SELF", "USER"} else subject
-    pred = predicate.lower()
-    if pred in {"occupation", "works_as", "profession", "rank", "role"}:
-        if re.match(r"^(?:a|an)\b", text, flags=re.IGNORECASE):
-            verb = "are" if who == "You" else "is"
-            return f"{who} {verb} {text}."
-        article = "an" if text[0].lower() in "aeiou" else "a"
-        verb = "are" if who == "You" else "is"
-        return f"{who} {verb} {article} {text}."
-    if pred == "owns":
-        verb = "have" if who == "You" else "has"
-        return f"{who} {verb} {text}."
-    if pred in {"flies", "flies_aircraft", "aircraft"}:
-        return f"{who} flies {text}."
-    if pred == "birthday":
-        return f"{who}'s birthday is {text}."
-    if pred in {"likes", "like"}:
-        verb = "like" if who == "You" else "likes"
-        return f"{who} {verb} {text}."
-    if pred in {"location", "current_location", "hometown", "staying_at", "based_in"}:
-        if who == "You":
-            return f"You're in {text}."
-        return f"{who} is in {text}."
-    if pred in {"background", "description"}:
-        return f"{who}: {text}."
-    if pred in {"relationship_note", "recent_note"}:
-        bit = text[0].lower() + text[1:] if text[0].isupper() else text
-        if who == "You":
-            return bit[0].upper() + bit[1:] + "."
-        return f"{who} {bit}."
-    label = pred.replace("_", " ")
-    if who == "You":
-        return f"Your {label} is {text}."
-    return f"{who}'s {label} is {text}."
 
 
 def _graph_facts(blocks: list[str]) -> list[tuple[str, str, str]]:
@@ -1119,29 +1068,13 @@ def _evidence_about_people(blocks: list[str], people: list[Entity]) -> list[str]
     return kept
 
 
-def _ground_user_answer(answer: str, blocks: list[str]) -> str:
-    """Drop a sentence about you that uses words the record does not contain."""
-    evidence = " ".join(blocks).lower()
-    skip = {"based", "records", "record", "there", "about", "which", "would", "could", "their"}
-    kept: list[str] = []
-    for sentence in re.split(r"(?<=[.!?])\s+", answer.strip()):
-        words = [word for word in re.findall(r"[a-z]{5,}", sentence.lower()) if word not in skip]
-        if not words or all(word in evidence for word in words):
-            kept.append(sentence)
-    if kept:
-        return " ".join(kept)
-    return _speak_record(blocks)
-
-
-def _repair_mixed_graph_answer(question: str, blocks: list[str], answer: str) -> str | None:
-    """If a reply uses someone's fact without their name, put the fact back on them."""
+def _answer_mixes_graph_facts(blocks: list[str], answer: str) -> bool:
+    """True when a reply uses someone's fact without naming that person."""
     facts = _graph_facts(blocks)
     if not facts:
-        return None
+        return False
     lowered = answer.lower()
-    about_self = bool(re.search(r"\b(am i|do i|did i|have i)\b", question.lower()))
-    sentences: list[str] = []
-    for subject, predicate, value in facts:
+    for subject, _predicate, value in facts:
         if subject.upper() in {"SELF", "USER"}:
             continue
         words = [word for word in re.findall(r"[a-z0-9]+", value.lower()) if len(word) >= 5]
@@ -1152,80 +1085,8 @@ def _repair_mixed_graph_answer(question: str, blocks: list[str], answer: str) ->
             continue
         if re.search(rf"\b{re.escape(subject.lower())}\b", lowered):
             continue
-        sentence = _fact_sentence(subject, predicate, value)
-        if not sentence:
-            continue
-        if about_self:
-            sentence = f"No. {sentence}"
-        if sentence not in sentences:
-            sentences.append(sentence)
-        if len(sentences) == 2:
-            break
-    if not sentences:
-        return None
-    return " ".join(sentences)
-
-
-def _speak_record(evidence_blocks: list[str]) -> str:
-    """Turn retrieved lines into a short answer without graph syntax."""
-    lines: list[str] = []
-    for block in evidence_blocks:
-        if block.startswith(("[corridor:", "[directory:", "[profile:", "[pattern:")):
-            text = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
-            if text.startswith("Nothing was recorded") or "memories are filed" in text[:90]:
-                continue
-        else:
-            text = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
-            while text.startswith("("):
-                depth = 0
-                end = None
-                for index, char in enumerate(text):
-                    if char == "(":
-                        depth += 1
-                    elif char == ")":
-                        depth -= 1
-                        if depth == 0:
-                            end = index
-                            break
-                if end is None:
-                    break
-                text = text[end + 1 :].strip()
-        relation = re.match(r"Relationship:\s*(.+?)\s*--\[(.+?)\]-->\s*(.+)", text)
-        if relation:
-            left, role, right = relation.groups()
-            role_words = role.replace("_", " ")
-            if left == "SELF":
-                text = f"{right} is your {role_words}."
-            elif right == "SELF":
-                text = f"{left} is your {role_words}."
-            else:
-                text = f"{left} — {role_words} — {right}."
-        elif text.startswith("Fact:"):
-            fact = re.match(r"Fact:\s+(\S+)\s+(.+?)\s*=\s*(.+)", text)
-            if fact:
-                subject, predicate, value = fact.groups()
-                sentence = _fact_sentence(subject, predicate, value)
-                if sentence:
-                    text = sentence
-        elif text.startswith("Memory:"):
-            text = text[len("Memory:") :].strip()
-        if text and text not in lines:
-            lines.append(text[:400])
-        if len(lines) >= 4:
-            break
-    lines = [line for line in lines if not re.search(r":\s+\w[\w\s]+ is ", line)]
-    kept: list[str] = []
-    for line in sorted(lines, key=len, reverse=True):
-        if any(line[:48].lower() in other.lower() for other in kept):
-            continue
-        kept.append(line)
-    lines = kept[:2]
-    if not lines:
-        return "I couldn't find a record of that in your memories."
-    spoken = [line if line.endswith((".", "!", "?")) else f"{line}." for line in lines]
-    if len(spoken) == 1:
-        return spoken[0]
-    return " ".join(spoken)
+        return True
+    return False
 
 
 def _palace_route(
@@ -1679,15 +1540,6 @@ def _recorded_name(text: str) -> str | None:
     return name
 
 
-def _missing_name_reply(question: str) -> str:
-    q = question.lower()
-    if re.search(r"\b(she|her|hers)\b", q):
-        return "There's no name recorded for her."
-    if re.search(r"\b(they|them|their)\b", q):
-        return "There's no name recorded for them."
-    return "There's no name recorded for him."
-
-
 _CLARIFY = "I didn't understand that. Could you ask the question again?"
 _NOT_FOUND = "I couldn't find a record of that in your memories."
 
@@ -2000,17 +1852,26 @@ def _focus_evidence(
     if not _lock_to_cited(question, cited):
         return None
     source = cited[0]
-    citation = [_citation_for(source)]
+    citation = [_citation_for(item) for item in cited]
     body = (source.raw_text or source.transcript_text or "").strip()
     if _asks_when_recorded(question) and source.recorded_at is not None:
-        return [_note_evidence(source, f"This memory was recorded on {_recorded_clock(source)}.")], citation
+        return [_note_evidence(source, f"This memory was recorded on {_recorded_clock(source)}.")], [_citation_for(source)]
     if _asks_for_a_name(question):
         recorded = _recorded_name(body)
         extra = f"The name recorded in this note is {recorded}." if recorded else "No name is recorded in this note."
-        return [_note_evidence(source, extra)], citation
-    spoken = _sentences_about(body, _topic_words(question))
+        return [_note_evidence(source, extra)], [_citation_for(source)]
+    topic = _topic_words(question)
+    chosen = source
+    spoken = _sentences_about(body, topic)
+    if not spoken:
+        for item in cited[1:]:
+            other = (item.raw_text or item.transcript_text or "").strip()
+            spoken = _sentences_about(other, topic)
+            if spoken:
+                chosen = item
+                break
     extra = "" if spoken else "That detail is not in this note."
-    return [_note_evidence(source, extra)], citation
+    return [_note_evidence(chosen, extra)], [_citation_for(chosen)]
 
 
 def _named_source_for_focus(
@@ -2829,7 +2690,7 @@ def _phrase_records(
     conflicted = bool(
         answer_text and _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text)
     )
-    mixed = bool(answer_text and _repair_mixed_graph_answer(question, evidence_blocks, answer_text))
+    mixed = bool(answer_text and _answer_mixes_graph_facts(evidence_blocks, answer_text))
     unsupported = bool(answer_text and not _answer_supported(answer_text, evidence_text, question))
     unattributed = bool(
         answer_text
@@ -2958,9 +2819,13 @@ def answer_question(
     )
     if followup:
         blocks, citations = followup
+        missing_from_cited = any("That detail is not in this note." in block for block in blocks)
+        follow_subjects = resolve_subjects(db, user_id, question, matched_entities)
+        person_followup = missing_from_cited and any(not subject.is_self for subject in follow_subjects)
         if not blocks:
             return AskResponse(answer=_NOT_FOUND, status="not_found", citations=[])
-        return _phrase_records(db, user_id, question, blocks, citations, history)
+        if not person_followup:
+            return _phrase_records(db, user_id, question, blocks, citations, history)
     described = _describe_person_reply(db, user_id, question, history)
     if described:
         return described
@@ -3890,7 +3755,7 @@ def answer_question(
         answer_text
         and _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text)
     )
-    mixed = bool(answer_text and _repair_mixed_graph_answer(question, evidence_blocks, answer_text))
+    mixed = bool(answer_text and _answer_mixes_graph_facts(evidence_blocks, answer_text))
     unsupported = bool(answer_text and not _answer_supported(answer_text, evidence_text, question))
     unattributed = bool(
         answer_text

@@ -271,7 +271,6 @@ export default function App() {
           <AskMimoScreen
             messages={chatMessages}
             setMessages={setChatMessages}
-            onOpenSourceId={openMemoryBySourceId}
           />
         ) : (
           <ProfileScreen
