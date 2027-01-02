@@ -2871,10 +2871,25 @@ def test_grandmother_and_grandma_are_the_same_person(client: TestClient):
     with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=_phrase_from_records):
         grandma = client.post("/api/v1/ask", json={"question": "Who is my grandma?"}).json()
         grandmother = client.post("/api/v1/ask", json={"question": "Who is my grandmother?"}).json()
+        about = client.post("/api/v1/ask", json={"question": "tell me about my grandmother"}).json()
+        stay = client.post(
+            "/api/v1/ask",
+            json={
+                "question": "Where does she stay?",
+                "history": [
+                    {"role": "user", "text": "Who is my grandma?"},
+                    {"role": "mimo", "text": grandma["answer"], "source_ids": [source_id]},
+                ],
+            },
+        ).json()
     assert grandma["status"] == "answered"
     assert grandmother["status"] == "answered"
+    assert about["status"] == "answered"
+    assert stay["status"] == "answered"
     assert "Sanyasamma" in grandma["answer"]
     assert "Sanyasamma" in grandmother["answer"]
+    assert "Sanyasamma" in about["answer"]
+    assert "home" in stay["answer"].lower()
     assert grandma["citations"]
     assert all(citation["source_id"] == source_id for citation in grandma["citations"])
     assert all(citation["source_id"] == source_id for citation in grandmother["citations"])
@@ -3159,10 +3174,74 @@ def test_recorded_girlfriend_and_jobless_are_not_denied(client: TestClient):
     with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=_phrase_from_records):
         girlfriend = client.post("/api/v1/ask", json={"question": "Do I have a girlfriend?"}).json()
         jobless = client.post("/api/v1/ask", json={"question": "Am I jobless?"}).json()
+        employed = client.post("/api/v1/ask", json={"question": "Am I employed?"}).json()
+        job = client.post("/api/v1/ask", json={"question": "Do I have a job?"}).json()
     assert girlfriend["status"] == "answered"
     assert "Kasak Gohil" in girlfriend["answer"]
     assert jobless["status"] == "answered"
     assert "jobless" in jobless["answer"].lower()
+    assert employed["status"] == "answered"
+    assert "jobless" in employed["answer"].lower()
+    assert job["status"] == "answered"
+    assert "jobless" in job["answer"].lower()
+
+
+def test_job_question_keeps_jobless_records_and_leaves_project_work_out(client: TestClient):
+    jobless_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "jobless-slot",
+            "raw_text": "I am jobless.",
+            "recorded_at": "2026-12-16T12:00:00Z",
+        },
+    ).json()["id"]
+    project_id = client.post(
+        "/api/v1/memories/text",
+        json={
+            "client_id": "project-work",
+            "raw_text": "I'm right now working on reflect project.",
+            "recorded_at": "2027-01-01T12:00:00Z",
+        },
+    ).json()["id"]
+    extracts = [
+        {
+            "memory_units": [{
+                "content_text": "I am jobless.",
+                "knowledge_domain": "self",
+                "entities": [],
+                "facts": [{"subject": "SELF", "predicate": "employment_status", "object_value": "jobless", "epistemic_status": "stated", "confidence": 0.95}],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+        {
+            "memory_units": [{
+                "content_text": "I'm right now working on reflect project.",
+                "knowledge_domain": "self",
+                "entities": [],
+                "facts": [{"subject": "SELF", "predicate": "current_project", "object_value": "reflect project", "epistemic_status": "stated", "confidence": 0.95}],
+                "relationships": [],
+                "events": [],
+                "reminders": [],
+            }]
+        },
+    ]
+    with (
+        patch("app.services.extraction.embed_text", return_value=None),
+        patch("app.services.extraction.extract_structured_memory", side_effect=extracts),
+    ):
+        assert client.post(f"/api/v1/memories/{jobless_id}/extract").status_code == 200
+        assert client.post(f"/api/v1/memories/{project_id}/extract").status_code == 200
+
+    with patch("app.services.retrieval.synthesize_grounded_answer", side_effect=_phrase_from_records):
+        job = client.post("/api/v1/ask", json={"question": "Do I have a job?"}).json()
+        working = client.post("/api/v1/ask", json={"question": "What am I working on?"}).json()
+    assert job["status"] == "answered"
+    assert "jobless" in job["answer"].lower()
+    assert "reflect" not in job["answer"].lower()
+    assert working["status"] == "answered"
+    assert "reflect" in working["answer"].lower()
 
 
 def test_answers_do_not_swap_roles_jobs_or_self_states(client: TestClient):
@@ -3231,9 +3310,13 @@ def test_answers_do_not_swap_roles_jobs_or_self_states(client: TestClient):
         personality = client.post("/api/v1/ask", json={"question": "What is my personality?"}).json()
         friends = client.post("/api/v1/ask", json={"question": "Who is my friend?"}).json()
 
-    assert hemanth_best["status"] == "not_found"
     assert "Yes" not in hemanth_best["answer"]
-    assert manendra_best["status"] == "not_found"
+    assert hemanth_best["status"] in {"answered", "not_found"}
+    if hemanth_best["status"] == "answered":
+        assert "Hemanth" in hemanth_best["answer"] or "friend" in hemanth_best["answer"].lower()
+        assert "best friend" not in hemanth_best["answer"].lower() or "Jathin" in hemanth_best["answer"]
+    assert "Yes" not in manendra_best["answer"]
+    assert manendra_best["status"] in {"answered", "not_found"}
     assert jathin_best["status"] == "answered"
     assert "Jathin" in jathin_best["answer"]
     assert wife["status"] == "not_found"

@@ -103,6 +103,9 @@ _WORD_GROUPS = (
     {"habit", "habits"},
     {"break", "breakup", "broke"},
     {"family", "relatives", "grandma", "grandmother", "grandpa", "grandfather", "mother", "father", "mom", "dad", "brother", "sister"},
+    {"job", "jobs", "employed", "employment", "unemployed", "jobless"},
+    {"work", "works", "working", "worked"},
+    {"stay", "stays", "staying", "stayed", "live", "lives", "living", "lived"},
 )
 
 _PERSONALITY_MARKERS = {
@@ -216,17 +219,31 @@ def _word_group(word: str) -> set[str]:
     return {word}
 
 
+def _token_hit(blob: str, word: str) -> bool:
+    """Match a slot word, including a simple inflection such as stay/staying."""
+    if re.search(rf"\b{re.escape(word)}\b", blob):
+        return True
+    if len(word) < 4:
+        return False
+    for token in set(re.findall(r"[a-z0-9]+", blob)):
+        if len(token) < 4:
+            continue
+        if token.startswith(word) or word.startswith(token):
+            return True
+    return False
+
+
 def _term_in_text(text: str, term: str) -> bool:
     blob = text.lower().replace("_", " ")
     needle = term.lower().replace("_", " ")
     if " " in needle:
-        return all(re.search(rf"\b{re.escape(word)}\b", blob) for word in needle.split())
+        return all(_token_hit(blob, word) for word in needle.split())
     for synonym in _word_group(needle):
         if " " in synonym:
-            if all(re.search(rf"\b{re.escape(word)}\b", blob) for word in synonym.split()):
+            if all(_token_hit(blob, word) for word in synonym.split()):
                 return True
             continue
-        if re.search(rf"\b{re.escape(synonym)}\b", blob):
+        if _token_hit(blob, synonym):
             return True
     return False
 
@@ -505,9 +522,14 @@ def subject_evidence(db: Session, user_id: str, subjects: list[Entity]) -> Groun
             for subject in subjects:
                 if subject.is_self:
                     continue
-                scoped = sentences_about(subject.canonical_name, [body], other_names).strip()
-                if scoped:
-                    add_block(f"[{source.id}] Capture: {scoped}")
+                names = [subject.canonical_name, *[str(alias) for alias in (subject.aliases or []) if alias]]
+                scoped_parts: list[str] = []
+                for name in names:
+                    scoped = sentences_about(name, [body], other_names).strip()
+                    if scoped and scoped not in scoped_parts:
+                        scoped_parts.append(scoped)
+                if scoped_parts:
+                    add_block(f"[{source.id}] Capture: {' '.join(scoped_parts)}")
 
     return GroundedPack(subjects=subjects, blocks=blocks, sources=sources)
 
@@ -558,6 +580,58 @@ def _strip_fills_slot(question: str, subjects: list[Entity], strip: str) -> bool
     return any(_term_in_text(strip, term) or _category_hit(term, strip) for term in terms)
 
 
+def _capture_clauses(text: str) -> list[str]:
+    return [part.strip(" ,;") for part in re.split(r"(?<=[.!?])\s+|[,;]\s+", text) if part.strip(" ,;")]
+
+
+def _self_memory_fills_slot(question: str, subjects: list[Entity], strip: str) -> bool:
+    """A self memory counts only when the speaker is the one who fills the slot."""
+    match = re.match(r"^\[[^\]]+\]\s*(?:Capture|Memory|Source):\s*(.+)$", strip, flags=re.IGNORECASE | re.DOTALL)
+    body = match.group(1) if match else strip
+    clauses = _capture_clauses(body) or [body]
+    for clause in clauses:
+        if not _strip_fills_slot(question, subjects, clause):
+            continue
+        third_person = bool(re.search(r"\b(he|she|they|him|her|his|their)\b", clause, flags=re.IGNORECASE))
+        if third_person and not _FIRST_PERSON.search(clause):
+            continue
+        if third_person and re.search(r"\b(friend|best friend)\b", clause, flags=re.IGNORECASE) and not re.search(
+            r"\b(i|i'm|i am|my status|myself)\b", clause, flags=re.IGNORECASE
+        ):
+            continue
+        return True
+    return False
+
+
+def _trim_capture_strip(question: str, subjects: list[Entity], strip: str) -> str:
+    """Keep the clauses of a note that fill the asked slot."""
+    match = re.match(
+        r"^(\[[^\]]+\]\s*(?:Capture|Memory|Source):\s*)(.+)$",
+        strip,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not match or _BROAD_ASK.search(question):
+        return strip
+    prefix, body = match.group(1), match.group(2)
+    named = [subject.canonical_name.lower() for subject in subjects if not subject.is_self and subject.canonical_name]
+    kept: list[str] = []
+    for clause in _capture_clauses(body):
+        about_subject = (not named) or any(name in clause.lower() for name in named) or bool(
+            re.search(r"\b(he|she|they|him|her|his|their)\b", clause, flags=re.IGNORECASE)
+        )
+        if named and not about_subject:
+            continue
+        if named:
+            if _strip_fills_slot(question, subjects, clause):
+                kept.append(clause)
+            continue
+        if _self_memory_fills_slot(question, subjects, f"{prefix}{clause}"):
+            kept.append(clause)
+    if not kept:
+        return strip
+    return prefix + ", ".join(kept)
+
+
 def refine_to_slot(question: str, subjects: list[Entity], blocks: list[str]) -> list[str]:
     """Keep only the knowledge strips that can answer this question.
 
@@ -570,47 +644,68 @@ def refine_to_slot(question: str, subjects: list[Entity], blocks: list[str]) -> 
         return []
     terms = slot_terms(question, subjects)
     roles = asked_roles(question)
+    only_self = bool(subjects) and all(subject.is_self for subject in subjects)
     if not terms and not roles:
         return strips
-    if _BROAD_ASK.search(question) and not roles:
-        distinctive = [term for term in terms if term not in {"personality", "trait", "traits", "character"}]
-        if not distinctive:
-            return [strip for strip in strips if _strip_fills_slot(question, subjects, strip)]
+    if _BROAD_ASK.search(question) and (not roles or any(not subject.is_self for subject in subjects)):
         return strips
     kept = [strip for strip in strips if _strip_fills_slot(question, subjects, strip)]
-    kept_text = " ".join(kept).lower()
-    for strip in strips:
-        if strip in kept or not re.search(r"\b(Fact|Relationship):", strip):
-            continue
-        labels = re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b", strip)
-        skip_labels = {"fact", "relationship", "capture", "memory", "source", "past", "you", "self", "user"}
-        if any(
-            label.lower() in kept_text
-            or (
-                (parts := [part for part in re.findall(r"[a-z0-9]+", label.lower()) if len(part) >= 4])
-                and all(part in kept_text for part in parts)
-            )
-            for label in labels
-            if len(label) >= 4 and label.lower() not in skip_labels
-        ):
-            kept.append(strip)
+    if only_self:
+        kept = [
+            strip
+            for strip in kept
+            if not re.search(r"\b(Capture|Memory|Source):", strip)
+            or _self_memory_fills_slot(question, subjects, strip)
+        ]
+    if not kept:
+        predicate_terms = [
+            term
+            for term in terms
+            if term not in {"type", "kind", "name"} and len(_word_group(term)) > 1
+        ]
+        if predicate_terms:
+            kept = [
+                strip
+                for strip in strips
+                if any(_term_in_text(strip, term) for term in predicate_terms)
+            ]
+            if only_self:
+                kept = [
+                    strip
+                    for strip in kept
+                    if not re.search(r"\b(Capture|Memory|Source):", strip)
+                    or _self_memory_fills_slot(question, subjects, strip)
+                ]
+    if roles and any(not subject.is_self for subject in subjects):
+        for strip in strips:
+            if strip not in kept and re.search(r"\bRelationship:", strip):
+                kept.append(strip)
     kept_sources: set[str] = set()
     for strip in kept:
         match = re.match(r"^\[([^\]]+)\]", strip)
         if match:
             kept_sources.add(match.group(1))
+
     def _strip_body(strip: str) -> str:
         return re.sub(r"^\[[^\]]+\]\s*", "", strip).lower()
 
+    subject_names = []
+    for subject in subjects:
+        if subject.canonical_name:
+            subject_names.append(subject.canonical_name.lower())
+        for alias in subject.aliases or []:
+            if alias:
+                subject_names.append(str(alias).lower())
+    subject_tokens = {token for name in subject_names for token in re.findall(r"[a-z0-9]+", name)}
     kept_words = {
         word
         for strip in kept
         if re.search(r"\b(Fact|Relationship):", strip)
         for word in re.findall(r"[a-z0-9]+", _strip_body(strip))
-        if len(word) >= 5 and word not in _STOP and word not in _DISCOURSE
+        if len(word) >= 5 and word not in _STOP and word not in _DISCOURSE and word not in subject_tokens
     }
-    subject_names = [subject.canonical_name.lower() for subject in subjects if subject.canonical_name]
-    only_self = bool(subjects) and all(subject.is_self for subject in subjects)
+    # Keep the source memory behind a kept fact, intact. The model reads that
+    # memory the way ChatGPT and Gemini read retrieved context.
     for strip in strips:
         if strip in kept or not re.search(r"\b(Capture|Memory|Source):", strip):
             continue
@@ -619,9 +714,12 @@ def refine_to_slot(question: str, subjects: list[Entity], blocks: list[str]) -> 
             continue
         low = strip.lower()
         if subject_names and not only_self and not any(name in low for name in subject_names):
+            if not re.search(r"\b(he|she|they|him|her|his|their)\b", low):
+                continue
+        if only_self and not _self_memory_fills_slot(question, subjects, strip):
             continue
         words = {word for word in re.findall(r"[a-z0-9]+", _strip_body(strip)) if len(word) >= 5}
-        if words & kept_words or _strip_fills_slot(question, subjects, strip):
+        if words & kept_words or _strip_fills_slot(question, subjects, strip) or not only_self:
             kept.append(strip)
     return kept
 
@@ -633,22 +731,31 @@ def context_is_sufficient(question: str, subjects: list[Entity], blocks: list[st
     terms = slot_terms(question, subjects)
     if not terms:
         return True
-    if _BROAD_ASK.search(question) and subjects and not asked_roles(question):
-        distinctive = [term for term in terms if term not in {"personality", "trait", "traits"}]
-        if not distinctive:
-            blob = "\n".join(blocks)
-            return any(_category_hit(term, blob) or _term_in_text(blob, term) for term in terms)
+    if _BROAD_ASK.search(question) and subjects:
+        return True
     blob = "\n".join(blocks)
     roles = asked_roles(question)
+    named = [subject for subject in subjects if not subject.is_self]
     if roles:
-        return all(
+        if all(
             _term_in_text(blob, role) or all(_term_in_text(blob, word) for word in role.split())
             for role in roles
-        )
+        ):
+            return True
+        return bool(named) and bool(re.search(r"\brelationship:", blob, flags=re.IGNORECASE))
     required = [term for term in terms if term not in {"type", "kind", "name"}]
     if not required:
         return True
-    return all(_term_in_text(blob, term) or _category_hit(term, blob) for term in required)
+    if all(_term_in_text(blob, term) or _category_hit(term, blob) for term in required):
+        return True
+    predicate_terms = [term for term in required if len(_word_group(term)) > 1]
+    value_terms = [term for term in required if term not in predicate_terms]
+    return bool(
+        named
+        and predicate_terms
+        and value_terms
+        and all(_term_in_text(blob, term) or _category_hit(term, blob) for term in predicate_terms)
+    )
 
 
 def unknown_name_missing(question: str, known_names: list[str], blocks: list[str]) -> bool:
@@ -717,8 +824,11 @@ def answer_is_attributable(
             return False
         asked = set(slot_terms(question, subjects) + asked_roles(question))
         asserted = [word for word in words if word in asked or any(word in role.split() for role in asked)]
-        if asserted and any(word not in supported for word in asserted):
-            return False
+        missing_asked = [word for word in asserted if word not in supported]
+        if missing_asked:
+            denies = bool(re.search(r"\b(no|not|never|n't)\b", answer.lower()))
+            if not denies or any(word not in question.lower() for word in missing_asked):
+                return False
 
     for number in re.findall(r"\b\d+(?:\.\d+)?\b", answer):
         if number not in evidence:
@@ -733,13 +843,19 @@ def answer_is_attributable(
         "by", "so", "as", "if", "or", "in", "on", "at", "to", "of",
         "my", "me", "we", "our", "an", "it",
     }
-    for name in re.findall(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]+)*\b", answer):
+    for match in re.finditer(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]+)*\b", answer):
+        name = match.group()
         if name.lower() in skip_names:
+            continue
+        before = answer[: match.start()].rstrip()
+        if not before or before[-1] in ".!?":
             continue
         if name.lower() in evidence:
             continue
         parts = [part for part in re.findall(r"[a-z0-9]+", name.lower()) if len(part) >= 4]
         if parts and all(part in evidence for part in parts):
+            continue
+        if name.lower() in question.lower() and re.search(r"\b(no|not|never|n't)\b", answer.lower()):
             continue
         return False
     return True
@@ -790,6 +906,56 @@ def citation_excerpt(
         if scoped:
             return scoped[:280]
     return text[:280]
+
+
+def add_asked_role_records(
+    db: Session,
+    user_id: str,
+    question: str,
+    pack: GroundedPack,
+) -> GroundedPack:
+    """Add the speaker's holders of an asked role so a yes/no role question can be answered."""
+    roles = asked_roles(question)
+    named = [subject for subject in pack.subjects if not subject.is_self]
+    if not roles or not named:
+        return pack
+    visible = visible_source_ids(db, user_id)
+    self_ent = _self_entity(db, user_id)
+    if self_ent is None:
+        return pack
+    seen_blocks = set(pack.blocks)
+    seen_sources = {source.id for source in pack.sources}
+    for role in roles:
+        for holder in _people_in_role(db, user_id, role):
+            rels = db.scalars(
+                select(Relationship).where(
+                    Relationship.user_id == user_id,
+                    Relationship.valid_until.is_(None),
+                    or_(
+                        Relationship.from_entity_id == self_ent.id,
+                        Relationship.to_entity_id == self_ent.id,
+                    ),
+                )
+            ).all()
+            for rel in rels:
+                if rel.source_id not in visible or not _roles_align(rel.relation_type, role):
+                    continue
+                other_id = rel.to_entity_id if rel.from_entity_id == self_ent.id else rel.from_entity_id
+                if other_id != holder.id:
+                    continue
+                source = db.get(Source, rel.source_id)
+                if source is None:
+                    continue
+                line = (
+                    f"[{source.id}] Relationship: You {rel.relation_type.replace('_', ' ')} {holder.canonical_name}."
+                )
+                if line not in seen_blocks:
+                    seen_blocks.add(line)
+                    pack.blocks.append(line)
+                if source.id not in seen_sources and source.deleted_at is None:
+                    seen_sources.add(source.id)
+                    pack.sources.append(source)
+    return pack
 
 
 def _named_in_question(question: str, subjects: list[Entity]) -> bool:
