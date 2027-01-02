@@ -392,6 +392,20 @@ def _evidenced_relation(rel_type: str, record_text: str) -> str | None:
     return None
 
 
+def _pronoun_person(db: Session, source: Source, record_text: str):
+    from app.services.learning import bound_pronoun_person
+
+    return bound_pronoun_person(db, source.user_id, record_text, source.id)
+
+
+def _pronoun_binds_name(db: Session, source: Source, name: str, record_text: str) -> bool:
+    person = _pronoun_person(db, source, record_text)
+    if person is None:
+        return False
+    labels = [person.canonical_name, *(person.aliases or [])]
+    return name.strip().lower() in {label.strip().lower() for label in labels if label}
+
+
 def _subject_named_in_record(db: Session, user_id: str, name: str, record_text: str) -> bool:
     """True when the note says this name, or a nickname already stored for that person."""
     if re.search(rf"\b{re.escape(name)}\b", record_text or "", flags=re.IGNORECASE):
@@ -969,7 +983,10 @@ def extract_source_knowledge(
         entity_map: dict[str, Entity] = {}
         for ent_data in unit_data.get("entities") or []:
             ent_name = _clean_str(ent_data.get("name"))
-            if not ent_name or not _supported_by_record(ent_name, record_text):
+            if not ent_name or not (
+                _supported_by_record(ent_name, record_text)
+                or _pronoun_binds_name(db, source, ent_name, record_text)
+            ):
                 continue
             raw_type = ent_data.get("type") or "other"
             if raw_type == "person" and ent_data.get("personally_known") is False:
@@ -1053,10 +1070,17 @@ def extract_source_knowledge(
                 rel_prefix = poss_match.group(2).strip().lower().replace(" ", "_")
                 if not predicate.lower().startswith(rel_prefix):
                     predicate = f"{rel_prefix}_{predicate}"
+            if subj_name.upper() in {"SHE", "HER", "HE", "HIM", "THEY", "THEM"}:
+                bound = _pronoun_person(db, source, record_text or "")
+                if bound is None:
+                    continue
+                subj_name = bound.canonical_name
             # A fact stays on a person only when this recording says their name
             # or a nickname already saved for them. A shared shop is not a nickname.
-            if subj_name.upper() not in {"SELF", "USER", "ME", "I", "MYSELF"} and not _subject_named_in_record(
-                db, source.user_id, subj_name, record_text or ""
+            # A pronoun note may use the one person named in the capture just before it.
+            if subj_name.upper() not in {"SELF", "USER", "ME", "I", "MYSELF"} and not (
+                _subject_named_in_record(db, source.user_id, subj_name, record_text or "")
+                or _pronoun_binds_name(db, source, subj_name, record_text or "")
             ):
                 continue
             subj_ent = get_or_resolve(subj_name, "other", role="subject")

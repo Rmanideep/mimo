@@ -37,16 +37,19 @@ from app.database import (
     vec_search_unit_ids,
 )
 from app.services.ask_grounding import (
+    add_asked_role_records,
     answer_is_attributable,
+    asks_about_self,
     citation_excerpt,
     context_is_sufficient,
     refine_to_slot,
     resolve_subjects,
+    slot_terms,
     subject_evidence,
     unknown_name_missing,
     uses_subject_gate,
 )
-from app.services.ask_grounding import _category_hit, _DISCOURSE
+from app.services.ask_grounding import _BROAD_ASK, _category_hit, _DISCOURSE, _term_in_text
 from app.services.profile_canon import fully_supported, self_portrait_lines
 from app.models import (
     Entity,
@@ -481,6 +484,8 @@ def _answer_conflicts_with_record(
             parts = [part for part in re.findall(r"[a-z0-9]+", clean.lower()) if len(part) >= 4]
             if parts and all(part in evidence_lower for part in parts):
                 continue
+            if clean.lower() in question.lower() and re.search(r"\b(no|not|never|n't)\b", answer.lower()):
+                continue
             return True
     question_years = set(re.findall(r"\b(?:19|20)\d{2}\b", question))
     for year in re.findall(r"\b(?:19|20)\d{2}\b", answer):
@@ -592,6 +597,118 @@ def _polish_answer(text: str) -> str:
     return cleaned
 
 
+def _broad_question(question: str) -> bool:
+    return bool(
+        _BROAD_ASK.search(question)
+        or re.search(
+            r"\b(who are|who am i|what do you know|everything about|personality|friends|about me)\b",
+            question.lower(),
+        )
+    )
+
+
+def _sentence_fills_slot(sentence: str, question: str) -> bool:
+    terms = slot_terms(question, [])
+    if not terms:
+        return True
+    return any(_term_in_text(sentence, term) or _category_hit(term, sentence) for term in terms)
+
+
+def _neat_answer(text: str, question: str) -> str:
+    """Keep a short answer built from the records already retrieved."""
+    cleaned = _polish_answer(text)
+    if re.search(r"\b(Fact|Relationship|Capture|Memory|Source):", cleaned):
+        return cleaned
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", cleaned) if part.strip()]
+    if not sentences:
+        return cleaned
+    broad = _broad_question(question)
+    limit = 4 if broad else 2
+    kept = sentences[:limit]
+    if not broad and len(kept) > 1:
+        kept = [kept[0], *[sentence for sentence in kept[1:] if _sentence_fills_slot(sentence, question)]]
+        kept = [
+            sentence
+            for index, sentence in enumerate(kept)
+            if index == 0
+            or not re.search(
+                r"that's the only|nothing else|nothing in your memories|no other|the records do not",
+                sentence,
+                flags=re.IGNORECASE,
+            )
+        ]
+    neat = " ".join(kept).strip()
+    if neat and neat[-1] not in ".!?":
+        neat += "."
+    return neat
+
+
+def _slot_citation_excerpt(excerpt: str, question: str, subjects: list | None = None) -> str:
+    """Show the part of a cited note that fills the asked slot."""
+    text = (excerpt or "").strip()
+    if not text or _broad_question(question):
+        return text
+    if subjects and any(not getattr(subject, "is_self", False) for subject in subjects):
+        return text
+    terms = slot_terms(question, subjects or [])
+    if not terms:
+        return text
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
+    kept = [
+        sentence
+        for sentence in sentences
+        if any(_term_in_text(sentence, term) or _category_hit(term, sentence) for term in terms)
+    ]
+    scoped = " ".join(kept) if kept else text
+    if len(scoped) > 180:
+        low = scoped.lower()
+        hit_at = -1
+        for term in terms:
+            for synonym in (term,):
+                pos = low.find(synonym)
+                if pos >= 0:
+                    hit_at = pos
+                    break
+            if hit_at >= 0:
+                break
+        if hit_at < 0:
+            for term in terms:
+                for token in re.findall(r"[a-z0-9]+", low):
+                    if _term_in_text(token, term):
+                        hit_at = low.find(token)
+                        break
+                if hit_at >= 0:
+                    break
+        if hit_at >= 0:
+            start = max(0, hit_at - 40)
+            scoped = scoped[start:start + 220].strip()
+    return scoped[:280]
+
+
+def _rank_citations(
+    citations: list[EvidenceCitation],
+    question: str,
+    answer_text: str,
+    subjects: list | None = None,
+) -> list[EvidenceCitation]:
+    terms = slot_terms(question, subjects or []) or _extract_query_terms(question)
+    answer_terms = _extract_query_terms(answer_text)
+    rescoped = [
+        citation.model_copy(
+            update={"excerpt": _slot_citation_excerpt(citation.excerpt, question, subjects)}
+        )
+        for citation in citations
+    ]
+    rescoped.sort(
+        key=lambda citation: (
+            sum(1 for term in terms if _term_in_text(citation.excerpt, term) or _category_hit(term, citation.excerpt)),
+            _text_term_hits(citation.excerpt, answer_terms),
+        ),
+        reverse=True,
+    )
+    return rescoped
+
+
 
 
 def _portrait(db: Session, user_id: str) -> list[tuple[str, str]]:
@@ -661,6 +778,24 @@ def _source_body(source: Source) -> str:
     return (source.original_text or source.raw_text or source.transcript_text or "").strip()
 
 
+def _archive_names(db: Session, user_id: str) -> list[str]:
+    """Canonical names and saved nicknames, so a known alias is not treated as a stranger."""
+    names: list[str] = []
+    for entity in db.scalars(
+        select(Entity).where(
+            Entity.user_id == user_id,
+            Entity.merged_into_id.is_(None),
+            Entity.is_self.is_(False),
+        )
+    ).all():
+        if entity.canonical_name:
+            names.append(entity.canonical_name)
+        for alias in entity.aliases or []:
+            if alias:
+                names.append(str(alias))
+    return names
+
+
 def _cite_sources(
     sources: list[Source],
     epistemic_status: str = "stated",
@@ -724,16 +859,6 @@ _MONTHS = {
 
 
 
-def _and_join(parts: list[str]) -> str:
-    if not parts:
-        return ""
-    if len(parts) == 1:
-        return parts[0]
-    if len(parts) == 2:
-        return f"{parts[0]}, and {parts[1]}"
-    return f"{', '.join(parts[:-1])}, and {parts[-1]}"
-
-
 # Words that mean the same thing across a new note. The groups are meanings, not people's names.
 _WORD_GROUPS = (
     {"phone", "mobile", "nokia"},
@@ -742,6 +867,9 @@ _WORD_GROUPS = (
     {"laptop", "macbook", "computer"},
     {"call", "called", "calling"},
     {"book", "books", "novel"},
+    {"job", "jobs", "employed", "employment", "unemployed", "jobless"},
+    {"work", "works", "working", "worked"},
+    {"stay", "stays", "staying", "stayed", "live", "lives", "living", "lived"},
 )
 
 
@@ -761,47 +889,6 @@ def _term_recorded(text: str, term: str) -> bool:
 
 
 
-
-
-def _fact_sentence(subject: str, predicate: str, value: str) -> str:
-    """One sentence that keeps a graph fact on the person it was recorded for."""
-    text = value.strip().rstrip(".")
-    if not text:
-        return ""
-    who = "You" if subject.upper() in {"SELF", "USER"} else subject
-    pred = predicate.lower()
-    if pred in {"occupation", "works_as", "profession", "rank", "role"}:
-        if re.match(r"^(?:a|an)\b", text, flags=re.IGNORECASE):
-            verb = "are" if who == "You" else "is"
-            return f"{who} {verb} {text}."
-        article = "an" if text[0].lower() in "aeiou" else "a"
-        verb = "are" if who == "You" else "is"
-        return f"{who} {verb} {article} {text}."
-    if pred == "owns":
-        verb = "have" if who == "You" else "has"
-        return f"{who} {verb} {text}."
-    if pred in {"flies", "flies_aircraft", "aircraft"}:
-        return f"{who} flies {text}."
-    if pred == "birthday":
-        return f"{who}'s birthday is {text}."
-    if pred in {"likes", "like"}:
-        verb = "like" if who == "You" else "likes"
-        return f"{who} {verb} {text}."
-    if pred in {"location", "current_location", "hometown", "staying_at", "based_in"}:
-        if who == "You":
-            return f"You're in {text}."
-        return f"{who} is in {text}."
-    if pred in {"background", "description"}:
-        return f"{who}: {text}."
-    if pred in {"relationship_note", "recent_note"}:
-        bit = text[0].lower() + text[1:] if text[0].isupper() else text
-        if who == "You":
-            return bit[0].upper() + bit[1:] + "."
-        return f"{who} {bit}."
-    label = pred.replace("_", " ")
-    if who == "You":
-        return f"Your {label} is {text}."
-    return f"{who}'s {label} is {text}."
 
 
 def _graph_facts(blocks: list[str]) -> list[tuple[str, str, str]]:
@@ -981,29 +1068,13 @@ def _evidence_about_people(blocks: list[str], people: list[Entity]) -> list[str]
     return kept
 
 
-def _ground_user_answer(answer: str, blocks: list[str]) -> str:
-    """Drop a sentence about you that uses words the record does not contain."""
-    evidence = " ".join(blocks).lower()
-    skip = {"based", "records", "record", "there", "about", "which", "would", "could", "their"}
-    kept: list[str] = []
-    for sentence in re.split(r"(?<=[.!?])\s+", answer.strip()):
-        words = [word for word in re.findall(r"[a-z]{5,}", sentence.lower()) if word not in skip]
-        if not words or all(word in evidence for word in words):
-            kept.append(sentence)
-    if kept:
-        return " ".join(kept)
-    return _speak_record(blocks)
-
-
-def _repair_mixed_graph_answer(question: str, blocks: list[str], answer: str) -> str | None:
-    """If a reply uses someone's fact without their name, put the fact back on them."""
+def _answer_mixes_graph_facts(blocks: list[str], answer: str) -> bool:
+    """True when a reply uses someone's fact without naming that person."""
     facts = _graph_facts(blocks)
     if not facts:
-        return None
+        return False
     lowered = answer.lower()
-    about_self = bool(re.search(r"\b(am i|do i|did i|have i)\b", question.lower()))
-    sentences: list[str] = []
-    for subject, predicate, value in facts:
+    for subject, _predicate, value in facts:
         if subject.upper() in {"SELF", "USER"}:
             continue
         words = [word for word in re.findall(r"[a-z0-9]+", value.lower()) if len(word) >= 5]
@@ -1014,80 +1085,8 @@ def _repair_mixed_graph_answer(question: str, blocks: list[str], answer: str) ->
             continue
         if re.search(rf"\b{re.escape(subject.lower())}\b", lowered):
             continue
-        sentence = _fact_sentence(subject, predicate, value)
-        if not sentence:
-            continue
-        if about_self:
-            sentence = f"No. {sentence}"
-        if sentence not in sentences:
-            sentences.append(sentence)
-        if len(sentences) == 2:
-            break
-    if not sentences:
-        return None
-    return " ".join(sentences)
-
-
-def _speak_record(evidence_blocks: list[str]) -> str:
-    """Turn retrieved lines into a short answer without graph syntax."""
-    lines: list[str] = []
-    for block in evidence_blocks:
-        if block.startswith(("[corridor:", "[directory:", "[profile:", "[pattern:")):
-            text = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
-            if text.startswith("Nothing was recorded") or "memories are filed" in text[:90]:
-                continue
-        else:
-            text = re.sub(r"^\[[^\]]+\]\s*", "", block).strip()
-            while text.startswith("("):
-                depth = 0
-                end = None
-                for index, char in enumerate(text):
-                    if char == "(":
-                        depth += 1
-                    elif char == ")":
-                        depth -= 1
-                        if depth == 0:
-                            end = index
-                            break
-                if end is None:
-                    break
-                text = text[end + 1 :].strip()
-        relation = re.match(r"Relationship:\s*(.+?)\s*--\[(.+?)\]-->\s*(.+)", text)
-        if relation:
-            left, role, right = relation.groups()
-            role_words = role.replace("_", " ")
-            if left == "SELF":
-                text = f"{right} is your {role_words}."
-            elif right == "SELF":
-                text = f"{left} is your {role_words}."
-            else:
-                text = f"{left} — {role_words} — {right}."
-        elif text.startswith("Fact:"):
-            fact = re.match(r"Fact:\s+(\S+)\s+(.+?)\s*=\s*(.+)", text)
-            if fact:
-                subject, predicate, value = fact.groups()
-                sentence = _fact_sentence(subject, predicate, value)
-                if sentence:
-                    text = sentence
-        elif text.startswith("Memory:"):
-            text = text[len("Memory:") :].strip()
-        if text and text not in lines:
-            lines.append(text[:400])
-        if len(lines) >= 4:
-            break
-    lines = [line for line in lines if not re.search(r":\s+\w[\w\s]+ is ", line)]
-    kept: list[str] = []
-    for line in sorted(lines, key=len, reverse=True):
-        if any(line[:48].lower() in other.lower() for other in kept):
-            continue
-        kept.append(line)
-    lines = kept[:2]
-    if not lines:
-        return "I couldn't find a record of that in your memories."
-    spoken = [line if line.endswith((".", "!", "?")) else f"{line}." for line in lines]
-    if len(spoken) == 1:
-        return spoken[0]
-    return " ".join(spoken)
+        return True
+    return False
 
 
 def _palace_route(
@@ -1541,15 +1540,6 @@ def _recorded_name(text: str) -> str | None:
     return name
 
 
-def _missing_name_reply(question: str) -> str:
-    q = question.lower()
-    if re.search(r"\b(she|her|hers)\b", q):
-        return "There's no name recorded for her."
-    if re.search(r"\b(they|them|their)\b", q):
-        return "There's no name recorded for them."
-    return "There's no name recorded for him."
-
-
 _CLARIFY = "I didn't understand that. Could you ask the question again?"
 _NOT_FOUND = "I couldn't find a record of that in your memories."
 
@@ -1862,17 +1852,26 @@ def _focus_evidence(
     if not _lock_to_cited(question, cited):
         return None
     source = cited[0]
-    citation = [_citation_for(source)]
+    citation = [_citation_for(item) for item in cited]
     body = (source.raw_text or source.transcript_text or "").strip()
     if _asks_when_recorded(question) and source.recorded_at is not None:
-        return [_note_evidence(source, f"This memory was recorded on {_recorded_clock(source)}.")], citation
+        return [_note_evidence(source, f"This memory was recorded on {_recorded_clock(source)}.")], [_citation_for(source)]
     if _asks_for_a_name(question):
         recorded = _recorded_name(body)
         extra = f"The name recorded in this note is {recorded}." if recorded else "No name is recorded in this note."
-        return [_note_evidence(source, extra)], citation
-    spoken = _sentences_about(body, _topic_words(question))
+        return [_note_evidence(source, extra)], [_citation_for(source)]
+    topic = _topic_words(question)
+    chosen = source
+    spoken = _sentences_about(body, topic)
+    if not spoken:
+        for item in cited[1:]:
+            other = (item.raw_text or item.transcript_text or "").strip()
+            spoken = _sentences_about(other, topic)
+            if spoken:
+                chosen = item
+                break
     extra = "" if spoken else "That detail is not in this note."
-    return [_note_evidence(source, extra)], citation
+    return [_note_evidence(chosen, extra)], [_citation_for(chosen)]
 
 
 def _named_source_for_focus(
@@ -2600,8 +2599,11 @@ def _answer_supported(answer: str, evidence_text: str, question: str = "") -> bo
 
         asked = set(slot_terms(question, []) + asked_roles(question))
         asserted = [word for word in words if word in asked or any(word in role.split() for role in asked)]
-        if asserted and any(word not in supported for word in asserted):
-            return False
+        missing_asked = [word for word in asserted if word not in supported]
+        if missing_asked:
+            denies = bool(re.search(r"\b(no|not|never|n't)\b", answer.lower()))
+            if not denies or any(word not in question.lower() for word in missing_asked):
+                return False
     for number in re.findall(r"\b\d+(?:\.\d+)?\b", answer):
         if number not in evidence:
             return False
@@ -2613,11 +2615,18 @@ def _answer_supported(answer: str, evidence_text: str, question: str = "") -> bo
         "some", "any", "all", "both", "each", "every", "many", "much",
         "more", "most", "other", "another", "such", "not",
     }
-    for name in re.findall(r"\b[A-Z][a-z]{2,}\b", answer):
+    for match in re.finditer(r"\b[A-Z][a-z]{2,}\b", answer):
+        name = match.group()
         if name.lower() in skip_names:
             continue
-        if name.lower() not in evidence:
-            return False
+        before = answer[: match.start()].rstrip()
+        if not before or before[-1] in ".!?":
+            continue
+        if name.lower() in evidence:
+            continue
+        if name.lower() in question.lower() and re.search(r"\b(no|not|never|n't)\b", answer.lower()):
+            continue
+        return False
     return True
 
 
@@ -2648,7 +2657,13 @@ def _phrase_records(
 ) -> AskResponse:
     """Ask the model to answer from these records. Do not write the sentence here."""
     historical = _parse_temporal_intent(question).mode in {"year_scoped", "evolution"}
-    profile_block = None if historical else _standing_profile_block(db, user_id)
+    only_self = bool(subjects) and all(getattr(subject, "is_self", False) for subject in subjects)
+    self_ask = asks_about_self(question) or only_self
+    profile_block = (
+        None
+        if historical or not self_ask or not _broad_question(question)
+        else _standing_profile_block(db, user_id)
+    )
     if profile_block and profile_block not in evidence_blocks:
         evidence_blocks = [profile_block] + list(evidence_blocks)
     _name, provider, model = _owner_llm(db, user_id)
@@ -2660,11 +2675,22 @@ def _phrase_records(
         provider=provider,
         model=model,
     ) or ""
+    if not answer_text or answer_text.startswith("Based on your recorded memories"):
+        answer_text = call_accepting(
+            synthesize_grounded_answer,
+            question,
+            evidence_blocks,
+            history=_history_dicts(history),
+            provider=provider,
+            model=model,
+        ) or answer_text
+    if answer_text and not (_is_abstention(answer_text) or _answer_says_missing(answer_text)):
+        answer_text = _neat_answer(answer_text, question)
     evidence_text = "\n".join(evidence_blocks)
     conflicted = bool(
         answer_text and _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text)
     )
-    mixed = bool(answer_text and _repair_mixed_graph_answer(question, evidence_blocks, answer_text))
+    mixed = bool(answer_text and _answer_mixes_graph_facts(evidence_blocks, answer_text))
     unsupported = bool(answer_text and not _answer_supported(answer_text, evidence_text, question))
     unattributed = bool(
         answer_text
@@ -2691,8 +2717,9 @@ def _phrase_records(
         for citation in citations
         if not used_source_ids or citation.source_id in used_source_ids
     ]
+    cited = _rank_citations(cited or citations, question, answer_text, subjects)
     return AskResponse(
-        answer=_polish_answer(answer_text),
+        answer=answer_text,
         status="answered",
         citations=cited or citations,
     )
@@ -2792,9 +2819,13 @@ def answer_question(
     )
     if followup:
         blocks, citations = followup
+        missing_from_cited = any("That detail is not in this note." in block for block in blocks)
+        follow_subjects = resolve_subjects(db, user_id, question, matched_entities)
+        person_followup = missing_from_cited and any(not subject.is_self for subject in follow_subjects)
         if not blocks:
             return AskResponse(answer=_NOT_FOUND, status="not_found", citations=[])
-        return _phrase_records(db, user_id, question, blocks, citations, history)
+        if not person_followup:
+            return _phrase_records(db, user_id, question, blocks, citations, history)
     described = _describe_person_reply(db, user_id, question, history)
     if described:
         return described
@@ -2818,6 +2849,7 @@ def answer_question(
     ):
         subjects = resolve_subjects(db, user_id, question, matched_entities)
         pack = subject_evidence(db, user_id, subjects)
+        pack = add_asked_role_records(db, user_id, question, pack)
         pack.blocks = refine_to_slot(question, subjects, pack.blocks)
         kept_ids = {
             match.group(1)
@@ -2825,16 +2857,7 @@ def answer_question(
             if (match := re.match(r"^\[([^\]]+)\]", block))
         }
         pack.sources = [source for source in pack.sources if source.id in kept_ids]
-        known_names = [
-            entity.canonical_name
-            for entity in db.scalars(
-                select(Entity).where(
-                    Entity.user_id == user_id,
-                    Entity.merged_into_id.is_(None),
-                    Entity.is_self.is_(False),
-                )
-            ).all()
-        ]
+        known_names = _archive_names(db, user_id)
         if (
             pack.blocks
             and not unknown_name_missing(question, known_names, pack.blocks)
@@ -3619,16 +3642,7 @@ def answer_question(
         return AskResponse(answer=_CLARIFY, status="not_found", citations=[])
 
     remaining_subjects = resolve_subjects(db, user_id, question, matched_entities)
-    known_names = [
-        entity.canonical_name
-        for entity in db.scalars(
-            select(Entity).where(
-                Entity.user_id == user_id,
-                Entity.merged_into_id.is_(None),
-                Entity.is_self.is_(False),
-            )
-        ).all()
-    ]
+    known_names = _archive_names(db, user_id)
     if unknown_name_missing(question, known_names, evidence_blocks):
         return AskResponse(answer=_NOT_FOUND, status="not_found", citations=[])
     temporal_now = _parse_temporal_intent(question)
@@ -3702,7 +3716,16 @@ def answer_question(
     ):
         return AskResponse(answer=_NOT_FOUND, status="not_found", citations=[])
 
-    profile_block = None if temporal_now.mode in {"year_scoped", "evolution"} else _standing_profile_block(db, user_id)
+    only_self = bool(remaining_subjects) and all(entity.is_self for entity in remaining_subjects)
+    profile_block = (
+        None
+        if (
+            temporal_now.mode in {"year_scoped", "evolution"}
+            or (remaining_subjects and not only_self)
+            or not _broad_question(question)
+        )
+        else _standing_profile_block(db, user_id)
+    )
     if profile_block:
         evidence_blocks = [profile_block] + evidence_blocks
 
@@ -3716,12 +3739,23 @@ def answer_question(
         provider=provider,
         model=model,
     ) or ""
+    if not answer_text or answer_text.startswith("Based on your recorded memories"):
+        answer_text = call_accepting(
+            synthesize_grounded_answer,
+            question,
+            evidence_blocks,
+            history=history_dicts,
+            provider=provider,
+            model=model,
+        ) or answer_text
+    if answer_text and not (_is_abstention(answer_text) or _answer_says_missing(answer_text)):
+        answer_text = _neat_answer(answer_text, question)
 
     conflicted = bool(
         answer_text
         and _answer_conflicts_with_record(db, user_id, question, answer_text, evidence_text)
     )
-    mixed = bool(answer_text and _repair_mixed_graph_answer(question, evidence_blocks, answer_text))
+    mixed = bool(answer_text and _answer_mixes_graph_facts(evidence_blocks, answer_text))
     unsupported = bool(answer_text and not _answer_supported(answer_text, evidence_text, question))
     unattributed = bool(
         answer_text
@@ -3753,7 +3787,7 @@ def answer_question(
         or unattributed
     ):
         return AskResponse(answer=_NOT_FOUND, status="not_found", citations=[])
-    answer_text = _polish_answer(answer_text)
+    answer_text = _neat_answer(answer_text, question)
 
     used_source_ids = set(re.findall(r"\[([0-9a-fA-F-]{36})\]", evidence_text))
     for source_id in used_source_ids:
@@ -3783,14 +3817,7 @@ def answer_question(
             excerpt = citation_excerpt(_source_body(source), remaining_subjects, known_names)
             rescoped.append(citation.model_copy(update={"excerpt": excerpt or citation.excerpt}))
         cited = rescoped
-    answer_terms = _extract_query_terms(answer_text)
-    cited.sort(
-        key=lambda citation: (
-            _text_term_hits(citation.excerpt, answer_terms),
-            _text_term_hits(citation.excerpt, terms),
-        ),
-        reverse=True,
-    )
+    cited = _rank_citations(cited, question, answer_text, remaining_subjects)
     sources_by_id = {
         citation.source_id: src
         for citation in cited

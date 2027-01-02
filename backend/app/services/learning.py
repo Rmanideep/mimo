@@ -468,11 +468,54 @@ def file_named_roles(db: Session, user_id: str, text: str, source_id: str) -> li
     return filed
 
 
+def _source_text(source: Source) -> str:
+    return (source.original_text or source.raw_text or source.transcript_text or "").strip()
+
+
+def _people_named_in(db: Session, user_id: str, text: str) -> list[Entity]:
+    found: list[Entity] = []
+    blob = text or ""
+    for person in _active_people(db, user_id):
+        labels = [person.canonical_name, *(person.aliases or [])]
+        if any(label and re.search(rf"\b{re.escape(label)}\b", blob, flags=re.IGNORECASE) for label in labels):
+            found.append(person)
+    return found
+
+
+def bound_pronoun_person(db: Session, user_id: str, text: str, source_id: str) -> Entity | None:
+    """'She is short too' belongs to the one person named in the note just before it."""
+    if not text or not re.search(r"\b(she|her|hers|he|him|his)\b", text, flags=re.IGNORECASE):
+        return None
+    if _people_named_in(db, user_id, text):
+        return None
+    current = db.get(Source, source_id)
+    if current is None:
+        return None
+    previous = db.scalar(
+        select(Source)
+        .where(
+            Source.user_id == user_id,
+            Source.deleted_at.is_(None),
+            Source.superseded_by_id.is_(None),
+            Source.source_type != "chat",
+            Source.id != source_id,
+            Source.recorded_at <= current.recorded_at,
+        )
+        .order_by(Source.recorded_at.desc(), Source.id.desc())
+    )
+    if previous is None:
+        return None
+    named = _people_named_in(db, user_id, _source_text(previous))
+    if len(named) != 1:
+        return None
+    return named[0]
+
+
 def file_person_qualities(db: Session, user_id: str, text: str, source_id: str) -> None:
     """'She's beautiful. She's five feet six inches.' belongs to the person just named."""
     if not text:
         return
-    current: Entity | None = None
+    current: Entity | None = bound_pronoun_person(db, user_id, text, source_id)
     for sentence in re.split(r"(?<=[.!?])\s+", text):
         named = re.search(
             r"\bmy (?:girlfriend|boyfriend|wife|husband),?\s+((?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*))",
@@ -480,6 +523,10 @@ def file_person_qualities(db: Session, user_id: str, text: str, source_id: str) 
         )
         if named:
             current = find_person(db, user_id, named.group(1)) or _ensure_person(db, user_id, named.group(1))
+        else:
+            named_people = _people_named_in(db, user_id, sentence)
+            if len(named_people) == 1:
+                current = named_people[0]
         described = re.search(r"\b(?:she|he)(?:'s| is)\s+(.+)", sentence, flags=re.IGNORECASE)
         if described is None or current is None:
             smell = re.search(r"\bhow (?:she|he) used to smell\b", sentence, flags=re.IGNORECASE)
@@ -514,17 +561,9 @@ def absorb_record(db: Session, user_id: str, text: str, source_id: str) -> list[
 
 
 def statement_reply(statements: list[dict]) -> str:
-    parts: list[str] = []
-    for item in statements:
-        if item["kind"] == "nickname":
-            parts.append(f"{item['alias']} is {item['person']}'s nickname, so I'll treat them as the same person")
-        elif item["predicate"] == "birthday":
-            parts.append(f"{item['person']}'s birthday is {item['value']}")
-        else:
-            parts.append(f"{item['person']}'s {item['predicate']} is {item['value']}")
-    if not parts:
+    if not statements:
         return ""
-    return "Got it. " + ". ".join(parts) + "."
+    return "Got it."
 
 
 def ensure_manual_source(db: Session, user_id: str) -> Source:

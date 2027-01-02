@@ -175,8 +175,14 @@ def test_ask_injects_standing_profile_without_answering_unknowns(client: TestCli
         known = client.post("/api/v1/ask", json={"question": "What tea do I drink?"})
         assert known.json()["status"] == "answered"
         joined = "\n".join(captured[-1])
-        assert "Standing context" in joined
-        assert "Mani" in joined
+        assert "ginger tea" in joined.lower()
+        assert "Fact:" in joined
+
+        about = client.post("/api/v1/ask", json={"question": "Tell me about myself"})
+        assert about.json()["status"] == "answered"
+        about_joined = "\n".join(captured[-1])
+        assert "Standing context" in about_joined
+        assert "Mani" in about_joined
 
         missing = client.post("/api/v1/ask", json={"question": "What is my favorite spacecraft?"})
         assert missing.json()["status"] == "not_found"

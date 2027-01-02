@@ -16,7 +16,7 @@ import { getServerUrl } from "../db/localQueue";
 import { askMimoText, askMimoVoice } from "../services/api";
 import { Rise } from "../components/Rise";
 import { theme } from "../theme";
-import { AskResponse, EvidenceCitation } from "../types";
+import { AskResponse } from "../types";
 import { feel } from "../utils/feel";
 
 export interface ChatMessage {
@@ -30,7 +30,6 @@ export interface ChatMessage {
 interface Props {
   messages: ChatMessage[];
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
-  onOpenSourceId: (sourceId: string) => void;
 }
 
 function recentHistory(messages: ChatMessage[]) {
@@ -39,15 +38,6 @@ function recentHistory(messages: ChatMessage[]) {
     text: message.text,
     source_ids: (message.response?.citations ?? []).slice(0, 3).map((citation) => citation.source_id),
   }));
-}
-
-function uniqueCitations(citations: EvidenceCitation[]): EvidenceCitation[] {
-  const seen = new Set<string>();
-  return citations.filter((citation) => {
-    if (seen.has(citation.source_id)) return false;
-    seen.add(citation.source_id);
-    return true;
-  });
 }
 
 function Thinking() {
@@ -79,7 +69,7 @@ function Thinking() {
   );
 }
 
-export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) {
+export function AskMimoScreen({ messages, setMessages }: Props) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
@@ -258,30 +248,6 @@ export function AskMimoScreen({ messages, setMessages, onOpenSourceId }: Props) 
                     </View>
                   </View>
                 ) : null}
-
-                {m.response && m.response.citations.length > 0 ? (
-                  <View style={styles.citationsBox}>
-                    <Text style={styles.sectionLabel}>From your memories</Text>
-                    {uniqueCitations(m.response.citations).slice(0, 4).map((cit) => (
-                      <Pressable
-                        key={cit.source_id}
-                        style={styles.citationItem}
-                        onPress={() => onOpenSourceId(cit.source_id)}
-                      >
-                        <Text style={styles.citationMeta}>
-                          {new Date(cit.recorded_at).toLocaleDateString(undefined, {
-                            month: "short",
-                            day: "numeric",
-                            year: "numeric",
-                          })}
-                        </Text>
-                        <Text style={styles.citationExcerpt} numberOfLines={2}>
-                          {cit.excerpt}
-                        </Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                ) : null}
               </View>
               </Rise>
             )
@@ -422,15 +388,6 @@ const styles = StyleSheet.create({
     borderRadius: theme.radius.pill,
   },
   chipText: { color: theme.colors.accent, fontWeight: "600", fontSize: 13 },
-  citationsBox: { gap: 6, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 8 },
-  citationItem: {
-    backgroundColor: theme.colors.surfaceMuted,
-    padding: 9,
-    borderRadius: 10,
-    gap: 2,
-  },
-  citationMeta: { fontSize: 11, fontWeight: "600", color: theme.colors.accentSage },
-  citationExcerpt: { fontSize: 12, color: theme.colors.textSecondary },
   composer: {
     flexDirection: "row",
     alignItems: "center",

@@ -91,7 +91,7 @@ def test_answer_graph_uses_the_format_prompt():
 
     assert answer == "Kasak Gohil is your girlfriend."
     assert "Their question can be anything" in seen["system"]
-    assert "Let the question decide" in seen["system"]
+    assert "Those records were already selected for this question" in seen["system"]
     assert "records and captures are the only source" in seen["system"]
     assert "Question: Who is my girlfriend?" in seen["user"]
     assert "Records and captures:" in seen["user"]
