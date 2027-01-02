@@ -784,7 +784,14 @@ def get_self_profile(
                 record = (proof.raw_text or proof.transcript_text or "") if proof else ""
                 if not fully_supported(f.object_value, record):
                     continue
-            if pred in {"personality_trait", "has_trait", "trait", "personality", "character"}:
+            if pred in {
+                "personality_trait",
+                "has_trait",
+                "trait",
+                "personality",
+                "character",
+                "describes_self_as",
+            }:
                 val = f.object_value.strip()
                 if val and val.lower() not in {p.lower() for p in personality}:
                     personality.append(val)
